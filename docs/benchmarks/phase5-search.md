@@ -282,3 +282,35 @@ The fake embedder isolates internal system overhead by removing external provide
 The eval harness reports labels that appear in no chunk (they would be impossible to
 retrieve by any method). In the 2026-11-17 run: **none** (`unmatched_labels: []`). All 50
 queries have at least one achievable label.
+
+---
+
+## Option B.1 Addendum (2026-12-15): Dedicated Schema & Generic-Plan Fix
+
+After implementing dedicated schema routing (Tasks 9–11) and provisioning (`009_provision_dedicated_schema_fn.sql` with `m = 24, ef_construction = 128`, Task 12), the evaluation and benchmark suites were re-verified:
+
+### 1. Real-Provider Eval Rerun (`text-embedding-3-small`)
+Artifact: `target/search-eval/report-20261214T193118Z.json` (50 queries, 31 chunks, 0 unmatched labels):
+- **Hybrid ALL:** `R@5 = 0.960`, `R@10 = 0.980`, `MRR = 0.903`, `nDCG@10 = 0.930`
+- **Lexical ALL:** `R@10 = 0.440` | **Vector ALL:** `R@10 = 0.980`
+
+### 2. Dedicated Schema `bench_search` (10k Chunks, `tenant_isolated` with `m=24, ef_construction=128`)
+- **Representative queries (top-30):**
+  - Shared table (`ef=300`): Recall@30 = `1.0000`, P50 = `701.04 ms` (B-tree + exact sort)
+  - Dedicated `tenant_isolated` (`ef=100`): Recall@30 = `0.8233`, P50 = `12.38 ms`
+  - Dedicated `tenant_isolated` (`ef=300`): Recall@30 = `0.9850`, P50 = `16.36 ms` (~43× faster than shared)
+
+### 3. PostgreSQL Generic-Plan Fix & `k6` Load Test (`tenant_isolated`, 20-conn pool)
+Under sustained `k6` load (`tests/performance/search.js`), PostgreSQL switched SQLx's cached `vector_candidates` statement to a **generic plan** after 5 executions per connection due to `($3::uuid[] IS NULL OR document_id = ANY($3))` and bound `LIMIT $4`, causing it to abandon HNSW for a full `Seq Scan` + `top-N heapsort`.
+
+Fix in `apps/tenant-saas/src/repositories/search_repo.rs`:
+1. Added `set_config('plan_cache_mode', 'force_custom_plan', true)` in `apply_settings()`.
+2. Split `doc_filter: None` vs `Some(ids)` into separate SQL statements and inlined `LIMIT` as a validated integer literal.
+
+| Metric | Before Fix | After Fix |
+|---|---|---|
+| **Requests (3 stages)** | 1,766 (8.97 req/s) | **27,068 (142.12 req/s)** |
+| **Error Rate** | 26.55% (469 timeouts) | **0.00% (0 / 27,068)** |
+| **10 VUs (P50 / P95)** | 1,740 ms / 2,050 ms | **84.6 ms / 103.1 ms** (PASS `<500ms`) |
+| **50 VUs (P50 / P95)** | 7,740 ms / 8,990 ms | **298.8 ms / 387.1 ms** (PASS `<500ms`) |
+| **100 VUs (P50 / P95)** | 6,500 ms / 9,380 ms | **584.2 ms / 659.0 ms** (max 828.5 ms) |

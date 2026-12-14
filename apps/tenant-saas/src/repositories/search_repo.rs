@@ -41,14 +41,20 @@ pub struct HitRow {
     pub snippet: String,
 }
 
-/// Sets `hnsw.ef_search`, `hnsw.iterative_scan` and `statement_timeout` for
-/// this transaction only (S7). The valid iterative-scan values are `off`,
-/// `strict_order` and `relaxed_order`; `relaxed` is silently ignored (F1).
+/// Sets `hnsw.ef_search`, `hnsw.iterative_scan`, `statement_timeout`, and
+/// `plan_cache_mode` for this transaction only (S7).
+///
+/// * The valid iterative-scan values are `off`, `strict_order` and
+///   `relaxed_order`; `relaxed` is silently ignored (F1).
+/// * `plan_cache_mode = 'force_custom_plan'` prevents PostgreSQL from switching
+///   pooled prepared statements to a generic plan after 5 executions, which
+///   would misestimate skewed `tenant_id` cardinality and drop HNSW scans.
 pub async fn apply_settings(tx: &mut Tx, cfg: &SearchConfig) -> Result<(), AppError> {
     sqlx::query(
         "SELECT set_config('hnsw.ef_search', $1, true), \
                 set_config('hnsw.iterative_scan', 'relaxed_order', true), \
-                set_config('statement_timeout', $2, true)",
+                set_config('statement_timeout', $2, true), \
+                set_config('plan_cache_mode', 'force_custom_plan', true)",
     )
     .bind(cfg.ef_search.to_string())
     .bind(cfg.statement_timeout_ms.to_string())
@@ -60,6 +66,11 @@ pub async fn apply_settings(tx: &mut Tx, cfg: &SearchConfig) -> Result<(), AppEr
 
 /// Nearest chunks by cosine distance. The CTE is MATERIALIZED and re-sorted so
 /// the order is deterministic when distances tie (F2).
+///
+/// Unfiltered vs `document_id`-filtered shapes are kept as separate statements
+/// and `LIMIT` is inlined as a validated integer literal rather than a bound
+/// parameter, avoiding PostgreSQL's generic-plan optional-filter and 10%-table
+/// `LIMIT` misestimates that otherwise abandon the HNSW index.
 pub async fn vector_candidates(
     tx: &mut Tx,
     target: &ChunkTarget,
@@ -69,25 +80,48 @@ pub async fn vector_candidates(
     n: i64,
 ) -> Result<Vec<Candidate>, AppError> {
     let chunk_table = target.table();
-    let sql = format!(
-        "WITH nearest AS MATERIALIZED ( \
-             SELECT id, embedding <=> $2::vector AS distance \
-               FROM {chunk_table} \
-              WHERE tenant_id = $1 \
-                AND ($3::uuid[] IS NULL OR document_id = ANY($3)) \
-              ORDER BY embedding <=> $2::vector \
-              LIMIT $4 \
-         ) \
-         SELECT id FROM nearest ORDER BY distance, id"
-    );
-    let rows: Vec<(Uuid,)> = sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str()))
-        .bind(tenant_id)
-        .bind(vector_literal(query_vec))
-        .bind(doc_filter)
-        .bind(n)
-        .fetch_all(&mut **tx)
-        .await
-        .map_err(map_db_error)?;
+    let limit = n.max(0);
+    let vec_lit = vector_literal(query_vec);
+    let rows: Vec<(Uuid,)> = match doc_filter {
+        None => {
+            let sql = format!(
+                "WITH nearest AS MATERIALIZED ( \
+                     SELECT id, embedding <=> $2::vector AS distance \
+                       FROM {chunk_table} \
+                      WHERE tenant_id = $1 \
+                      ORDER BY embedding <=> $2::vector \
+                      LIMIT {limit} \
+                 ) \
+                 SELECT id FROM nearest ORDER BY distance, id"
+            );
+            sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str()))
+                .bind(tenant_id)
+                .bind(vec_lit)
+                .fetch_all(&mut **tx)
+                .await
+                .map_err(map_db_error)?
+        }
+        Some(ids) => {
+            let sql = format!(
+                "WITH nearest AS MATERIALIZED ( \
+                     SELECT id, embedding <=> $2::vector AS distance \
+                       FROM {chunk_table} \
+                      WHERE tenant_id = $1 \
+                        AND document_id = ANY($3) \
+                      ORDER BY embedding <=> $2::vector \
+                      LIMIT {limit} \
+                 ) \
+                 SELECT id FROM nearest ORDER BY distance, id"
+            );
+            sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str()))
+                .bind(tenant_id)
+                .bind(vec_lit)
+                .bind(ids)
+                .fetch_all(&mut **tx)
+                .await
+                .map_err(map_db_error)?
+        }
+    };
     Ok(to_candidates(rows))
 }
 
@@ -102,23 +136,43 @@ pub async fn lexical_candidates(
     n: i64,
 ) -> Result<Vec<Candidate>, AppError> {
     let chunk_table = target.table();
-    let sql = format!(
-        "SELECT c.id \
-           FROM {chunk_table} c, websearch_to_tsquery('english', $2) AS q \
-          WHERE c.tenant_id = $1 \
-            AND ($3::uuid[] IS NULL OR c.document_id = ANY($3)) \
-            AND c.tsv_content @@ q \
-          ORDER BY ts_rank_cd(c.tsv_content, q) DESC, c.id \
-          LIMIT $4"
-    );
-    let rows: Vec<(Uuid,)> = sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str()))
-        .bind(tenant_id)
-        .bind(query)
-        .bind(doc_filter)
-        .bind(n)
-        .fetch_all(&mut **tx)
-        .await
-        .map_err(map_db_error)?;
+    let limit = n.max(0);
+    let rows: Vec<(Uuid,)> = match doc_filter {
+        None => {
+            let sql = format!(
+                "SELECT c.id \
+                   FROM {chunk_table} c, websearch_to_tsquery('english', $2) AS q \
+                  WHERE c.tenant_id = $1 \
+                    AND c.tsv_content @@ q \
+                  ORDER BY ts_rank_cd(c.tsv_content, q) DESC, c.id \
+                  LIMIT {limit}"
+            );
+            sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str()))
+                .bind(tenant_id)
+                .bind(query)
+                .fetch_all(&mut **tx)
+                .await
+                .map_err(map_db_error)?
+        }
+        Some(ids) => {
+            let sql = format!(
+                "SELECT c.id \
+                   FROM {chunk_table} c, websearch_to_tsquery('english', $2) AS q \
+                  WHERE c.tenant_id = $1 \
+                    AND c.document_id = ANY($3) \
+                    AND c.tsv_content @@ q \
+                  ORDER BY ts_rank_cd(c.tsv_content, q) DESC, c.id \
+                  LIMIT {limit}"
+            );
+            sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str()))
+                .bind(tenant_id)
+                .bind(query)
+                .bind(ids)
+                .fetch_all(&mut **tx)
+                .await
+                .map_err(map_db_error)?
+        }
+    };
     Ok(to_candidates(rows))
 }
 

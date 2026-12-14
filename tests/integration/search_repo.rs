@@ -73,6 +73,12 @@ async fn apply_settings_enables_relaxed_order_iterative_scan() {
         .await
         .unwrap();
     assert_eq!(shown, "relaxed_order");
+
+    let plan_cache_mode: String = sqlx::query_scalar("SHOW plan_cache_mode")
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    assert_eq!(plan_cache_mode, "force_custom_plan");
 }
 
 #[tokio::test]
