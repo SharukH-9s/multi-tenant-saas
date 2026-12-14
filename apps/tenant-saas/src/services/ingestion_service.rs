@@ -467,37 +467,47 @@ async fn persist(
             Stop::Unavailable
         })?;
 
-    let chunk_target =
-        match crate::repositories::tenant_repo::get_dedicated_schema(&mut tx, claimed.tenant_id)
-            .await
-        {
-            Ok(target) => target,
-            Err(AppError::NotFound) => {
-                warn!(
-                    tenant_id = %claimed.tenant_id,
-                    "tenant no longer exists; ingestion job superseded"
-                );
-                let _ = tx.rollback().await;
-                return Err(Stop::Superseded);
-            }
-            Err(AppError::Internal(detail)) => {
-                warn!(
-                    tenant_id = %claimed.tenant_id,
-                    error = %detail,
-                    "invalid dedicated schema invariant in database"
-                );
-                let _ = tx.rollback().await;
-                return Err(failed(
-                    FailureCode::Internal,
-                    format!("invalid dedicated schema invariant: {detail}"),
-                ));
-            }
-            Err(e) => {
-                warn!(error = %e, "database unavailable for dedicated schema resolution");
-                let _ = tx.rollback().await;
-                return Err(Stop::Unavailable);
-            }
-        };
+    let chunk_target = match crate::repositories::tenant_repo::acquire_chunk_write_target(
+        &mut tx,
+        claimed.tenant_id,
+    )
+    .await
+    {
+        Ok(crate::repositories::tenant_repo::ChunkWriteTarget::Ready(target)) => target,
+        Ok(crate::repositories::tenant_repo::ChunkWriteTarget::Fenced) => {
+            warn!(
+                tenant_id = %claimed.tenant_id,
+                "tenant is promotion-fenced; deferring chunk persistence"
+            );
+            let _ = tx.rollback().await;
+            return Err(Stop::Unavailable);
+        }
+        Err(AppError::NotFound) => {
+            warn!(
+                tenant_id = %claimed.tenant_id,
+                "tenant no longer exists; ingestion job superseded"
+            );
+            let _ = tx.rollback().await;
+            return Err(Stop::Superseded);
+        }
+        Err(AppError::Internal(detail)) => {
+            warn!(
+                tenant_id = %claimed.tenant_id,
+                error = %detail,
+                "invalid dedicated schema invariant in database"
+            );
+            let _ = tx.rollback().await;
+            return Err(failed(
+                FailureCode::Internal,
+                format!("invalid dedicated schema invariant: {detail}"),
+            ));
+        }
+        Err(e) => {
+            warn!(error = %e, "database unavailable for dedicated schema resolution");
+            let _ = tx.rollback().await;
+            return Err(Stop::Unavailable);
+        }
+    };
 
     let completed = ingestion_repo::complete(
         &mut tx,

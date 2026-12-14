@@ -11,11 +11,30 @@
 use std::borrow::Cow;
 
 use common_errors::AppError;
+use uuid::Uuid;
 
 /// Maximum allowed length of the suffix that follows `tenant_` in a schema name.
 /// PostgreSQL's identifier limit (NAMEDATALEN - 1) is 63 bytes total; `tenant_`
 /// is 7 bytes, leaving at most 56 bytes for the suffix.
 const MAX_SCHEMA_SUFFIX_LEN: usize = 56;
+
+/// Fixed domain tag ("PROMTENT") XORed into the 64-bit PostgreSQL advisory
+/// lock key so promotion write-fence locks live in their own namespace.
+const PROMOTION_LOCK_TAG: i64 = 0x5052_4F4D_5445_4E54;
+
+/// Deterministic 64-bit PostgreSQL advisory lock key for a tenant's chunk
+/// promotion write fence.
+///
+/// Chunk writers (`ingestion_service::persist`, `document_service::delete`)
+/// take a shared lock (`pg_advisory_xact_lock_shared`) on this key, while
+/// `promotion_service` takes an exclusive lock (`pg_advisory_xact_lock`)
+/// during cutover and rollback to drain in-flight writes cleanly.
+pub fn promotion_lock_key(tenant_id: Uuid) -> i64 {
+    let b = tenant_id.as_bytes();
+    let hi = i64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+    let lo = i64::from_be_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]);
+    hi ^ lo ^ PROMOTION_LOCK_TAG
+}
 
 // ── ValidatedSchema ──────────────────────────────────────────────────────────
 
@@ -47,6 +66,14 @@ impl ValidatedSchema {
                 raw
             )))
         }
+    }
+
+    /// Default dedicated schema name for a tenant: `"tenant_<32 lowercase hex>"`
+    /// (39 bytes total, always <= PostgreSQL's 63-byte identifier limit).
+    pub fn default_for_tenant(tenant_id: Uuid) -> Self {
+        let name = format!("tenant_{}", tenant_id.simple());
+        debug_assert!(is_valid_schema(&name));
+        Self(name)
     }
 
     /// The raw schema name, guaranteed safe to interpolate into a SQL query.
@@ -198,5 +225,24 @@ mod tests {
     fn from_db_opt_some_invalid_is_internal_error() {
         let err = ChunkTarget::from_db_opt(Some("'; DROP TABLE tenants; --")).unwrap_err();
         assert!(matches!(err, AppError::Internal(_)));
+    }
+
+    // ── Promotion helpers ──
+
+    #[test]
+    fn default_for_tenant_produces_valid_39_byte_schema() {
+        let tenant_id = Uuid::parse_str("018f1a2b-3c4d-5e6f-7a8b-9c0d1e2f3a4b").unwrap();
+        let schema = ValidatedSchema::default_for_tenant(tenant_id);
+        assert_eq!(schema.as_str(), "tenant_018f1a2b3c4d5e6f7a8b9c0d1e2f3a4b");
+        assert_eq!(schema.as_str().len(), 39);
+        assert!(ValidatedSchema::from_db(schema.as_str()).is_ok());
+    }
+
+    #[test]
+    fn promotion_lock_key_is_deterministic_and_distinct() {
+        let a = Uuid::parse_str("018f1a2b-3c4d-5e6f-7a8b-9c0d1e2f3a4b").unwrap();
+        let b = Uuid::parse_str("deadbeef-0000-0000-0000-00000000002a").unwrap();
+        assert_eq!(promotion_lock_key(a), promotion_lock_key(a));
+        assert_ne!(promotion_lock_key(a), promotion_lock_key(b));
     }
 }

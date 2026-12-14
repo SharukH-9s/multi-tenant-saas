@@ -32,6 +32,7 @@ use crate::{
         chunk_repo,
         document_repo::{self, Cursor, DocumentRow, InsertOutcome, NewDocument},
         ingestion_repo,
+        tenant_repo::{self, ChunkWriteTarget},
     },
     services::{object_key, upload_validator::UploadValidator},
 };
@@ -254,6 +255,19 @@ pub async fn delete(state: &AppState, ctx: &RequestContext, id: Uuid) -> Result<
 
     // ── Step 1: mark_deleting (sets status + deleted_at in one UPDATE) ───
     let mut tx = begin_tenant_tx(&state.db, ctx).await?;
+
+    // Acquire the shared promotion advisory lock FIRST (lock order D4) and
+    // resolve the fresh chunk target inside this transaction so a concurrent
+    // promotion cutover cannot route the delete to the wrong table.
+    let chunk_target =
+        match tenant_repo::acquire_chunk_write_target(&mut tx, ctx.tenant_id()).await? {
+            ChunkWriteTarget::Ready(target) => target,
+            ChunkWriteTarget::Fenced => {
+                tx.rollback().await?;
+                return Err(AppError::ExternalService("tenant_promotion".into()));
+            }
+        };
+
     let document = document_repo::mark_deleting(&mut tx, id).await?;
 
     // Ownership check for delete-own callers.
@@ -267,7 +281,7 @@ pub async fn delete(state: &AppState, ctx: &RequestContext, id: Uuid) -> Result<
     // Chunks go in the same commit as `deleting`. The job is left alone (D9):
     // the worker's persist step requires `processing`, so a late worker writes
     // nothing, and the claim or the sweeper cancels the job.
-    chunk_repo::delete_for_document(&mut tx, &ctx.chunk_target, id).await?;
+    chunk_repo::delete_for_document(&mut tx, &chunk_target, id).await?;
     tx.commit().await?;
 
     // ── Step 2: delete the object from storage ──────────────────────────

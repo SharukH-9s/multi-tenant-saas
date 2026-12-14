@@ -55,8 +55,8 @@ async fn dedicated_schema_end_to_end_and_rls() {
         format!(
             "CREATE TABLE {schema_name}.document_chunks ( \
                 id uuid PRIMARY KEY DEFAULT gen_random_uuid(), \
-                tenant_id uuid NOT NULL REFERENCES public.tenants(id) ON DELETE CASCADE, \
-                document_id uuid NOT NULL REFERENCES public.documents(id) ON DELETE CASCADE, \
+                tenant_id uuid NOT NULL, \
+                document_id uuid NOT NULL, \
                 chunk_index integer NOT NULL, \
                 content text NOT NULL, \
                 token_count integer NOT NULL, \
@@ -66,7 +66,9 @@ async fn dedicated_schema_end_to_end_and_rls() {
                 metadata jsonb NOT NULL DEFAULT '{{}}'::jsonb, \
                 tsv_content tsvector GENERATED ALWAYS AS (to_tsvector('english', content)) STORED, \
                 created_at timestamptz NOT NULL DEFAULT now(), \
-                CONSTRAINT {schema_name}_doc_chunk_idx UNIQUE (tenant_id, document_id, chunk_index) \
+                CONSTRAINT {schema_name}_doc_chunk_idx UNIQUE (tenant_id, document_id, chunk_index), \
+                CONSTRAINT {schema_name}_doc_fk FOREIGN KEY (tenant_id, document_id) \
+                    REFERENCES public.documents (tenant_id, id) ON DELETE CASCADE \
             )"
         )
         .as_str(),

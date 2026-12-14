@@ -233,24 +233,98 @@ pub async fn schema_exists(owner_pool: &PgPool, schema_name: &str) -> Result<boo
     Ok(exists)
 }
 
-/// Returns `true` if the HNSW index on `<schema>.document_chunks` exists in
-/// `pg_indexes`.  Used by the CLI to report Phase B status.
+/// Runs ONLY the transactional DDL step (`provision_dedicated_schema_ddl`,
+/// migration 010): creates the schema, `document_chunks` table, RLS policies,
+/// grants, and GIN index **without** modifying `public.tenants`.
+///
+/// Used by Phase 0 of the 5-phase live promotion protocol (`promotion_service`)
+/// so live search and ingestion remain on `public.document_chunks` while data
+/// is pre-copied and indexed.
+pub async fn provision_schema_ddl(
+    owner_pool: &PgPool,
+    tenant_id: Uuid,
+    schema_name: &str,
+) -> Result<(), AppError> {
+    let validated = ValidatedSchema::from_db(schema_name).map_err(|_| {
+        AppError::Validation(format!(
+            "Invalid schema name '{schema_name}': must match ^tenant_[a-z0-9_]{{1,56}}$"
+        ))
+    })?;
+    let schema = validated.as_str();
+
+    let mut tx = begin_owner_tenant_tx(owner_pool, tenant_id, "provision DDL").await?;
+
+    let result = sqlx::query("SELECT provision_dedicated_schema_ddl($1::uuid, $2::text)")
+        .bind(tenant_id)
+        .bind(schema)
+        .execute(&mut *tx)
+        .await;
+
+    match result {
+        Ok(_) => {
+            tx.commit().await.map_err(|e| {
+                AppError::Internal(format!(
+                    "provision DDL: commit failed for schema {schema}: {e}"
+                ))
+            })?;
+            Ok(())
+        }
+        Err(e) => {
+            let _ = tx.rollback().await;
+            Err(map_provision_sql_error(e, tenant_id, schema))
+        }
+    }
+}
+
+/// Builds the dedicated HNSW index (`m = 24, ef_construction = 128`) outside
+/// any transaction block (`CREATE INDEX CONCURRENTLY`).
+///
+/// Idempotent and self-healing:
+/// - If a **valid** index already exists (`pg_index.indisvalid = true`), skips.
+/// - If an interrupted previous run left an **invalid** index (`indisvalid = false`),
+///   drops it concurrently before rebuilding.
+pub async fn build_hnsw_index(owner_pool: &PgPool, schema_name: &str) -> Result<(), AppError> {
+    let validated = ValidatedSchema::from_db(schema_name).map_err(|_| {
+        AppError::Validation(format!(
+            "Invalid schema name '{schema_name}': must match ^tenant_[a-z0-9_]{{1,56}}$"
+        ))
+    })?;
+    phase_b_hnsw_index(owner_pool, validated.as_str()).await
+}
+
+/// Returns `true` if the HNSW index on `<schema>.document_chunks` exists and is
+/// **valid** (`pg_index.indisvalid = true`).
+///
+/// Used by the CLIs and `promotion_service` to verify Phase B / Phase 1b status
+/// without falsely treating a leftover `INVALID` index from an interrupted
+/// `CREATE INDEX CONCURRENTLY` as ready.
 pub async fn hnsw_index_exists(owner_pool: &PgPool, schema_name: &str) -> Result<bool, AppError> {
-    let exists: bool = sqlx::query_scalar(
-        "SELECT EXISTS (
-             SELECT 1 FROM pg_indexes
-              WHERE schemaname = $1
-                AND tablename  = 'document_chunks'
-                AND indexname  = $2
-         )",
+    Ok(hnsw_index_state(owner_pool, schema_name).await? == Some(true))
+}
+
+/// Reads `pg_index.indisvalid` for `DEDICATED_HNSW_INDEX_NAME` in `schema_name`.
+///
+/// Returns `Ok(None)` if no index exists, `Ok(Some(true))` if valid, or
+/// `Ok(Some(false))` if a previous concurrent build left an invalid index.
+async fn hnsw_index_state(
+    owner_pool: &PgPool,
+    schema_name: &str,
+) -> Result<Option<bool>, AppError> {
+    let state: Option<(bool,)> = sqlx::query_as(
+        "SELECT i.indisvalid
+           FROM pg_index i
+           JOIN pg_class c     ON c.oid = i.indexrelid
+           JOIN pg_namespace n ON n.oid = c.relnamespace
+          WHERE n.nspname = $1
+            AND c.relname = $2",
     )
     .bind(schema_name)
     .bind(DEDICATED_HNSW_INDEX_NAME)
-    .fetch_one(owner_pool)
+    .fetch_optional(owner_pool)
     .await
-    .map_err(|e| AppError::Internal(format!("hnsw_index_exists query failed: {e}")))?;
+    .map_err(|e| AppError::Internal(format!("hnsw_index_state query failed: {e}")))?;
 
-    Ok(exists)
+    Ok(state.map(|(valid,)| valid))
 }
 
 // ── Private phase helpers ─────────────────────────────────────────────────────
@@ -258,7 +332,7 @@ pub async fn hnsw_index_exists(owner_pool: &PgPool, schema_name: &str) -> Result
 /// Opens an owner-pool transaction scoped to `tenant_id` via transaction-local
 /// `app.current_tenant_id`. Required for any SELECT/UPDATE against
 /// `public.tenants`, which enforces `FORCE ROW LEVEL SECURITY` even on `db_owner`.
-async fn begin_owner_tenant_tx(
+pub(crate) async fn begin_owner_tenant_tx(
     owner_pool: &PgPool,
     tenant_id: Uuid,
     op: &str,
@@ -321,13 +395,34 @@ async fn phase_a_transactional_ddl(
 async fn phase_b_hnsw_index(owner_pool: &PgPool, schema_name: &str) -> Result<(), AppError> {
     let index_name = DEDICATED_HNSW_INDEX_NAME;
 
-    // Check if the index already exists (idempotency for retries).
-    if hnsw_index_exists(owner_pool, schema_name).await? {
-        warn!(
-            schema_name,
-            index_name, "provision Phase B: HNSW index already exists, skipping"
-        );
-        return Ok(());
+    // Inspect pg_index.indisvalid (idempotency + self-healing on retry).
+    match hnsw_index_state(owner_pool, schema_name).await? {
+        Some(true) => {
+            warn!(
+                schema_name,
+                index_name, "provision Phase B: valid HNSW index already exists, skipping"
+            );
+            return Ok(());
+        }
+        Some(false) => {
+            warn!(
+                schema_name,
+                index_name,
+                "provision Phase B: found INVALID HNSW index from an interrupted build; dropping before rebuild"
+            );
+            let drop_sql = format!("DROP INDEX CONCURRENTLY IF EXISTS {schema_name}.{index_name}");
+            // SAFETY: `schema_name` was validated by `ValidatedSchema::from_db`
+            // and `index_name` is a compile-time constant.
+            sqlx::query(sqlx::AssertSqlSafe(drop_sql.as_str()))
+                .execute(owner_pool)
+                .await
+                .map_err(|e| {
+                    AppError::Internal(format!(
+                        "provision Phase B: failed to drop invalid HNSW index on {schema_name}: {e}"
+                    ))
+                })?;
+        }
+        None => {}
     }
 
     // `CREATE INDEX CONCURRENTLY` is a DDL statement that PostgreSQL refuses

@@ -12,6 +12,7 @@ mod invitations;
 mod multi_tenant_membership;
 mod orphans;
 mod outbox_publisher;
+mod promotion;
 mod provision_dedicated_schema;
 mod rate_limit;
 mod search;

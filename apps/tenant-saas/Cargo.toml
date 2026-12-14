@@ -19,6 +19,10 @@ path = "src/bin/worker.rs"
 name = "provision-schema"
 path = "src/bin/provision.rs"
 
+[[bin]]
+name = "promote-tenant"
+path = "src/bin/promote.rs"
+
 [dependencies]
 common-auth = { path = "../../crates/common-auth" }
 common-config = { path = "../../crates/common-config" }

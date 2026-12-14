@@ -314,3 +314,58 @@ Fix in `apps/tenant-saas/src/repositories/search_repo.rs`:
 | **10 VUs (P50 / P95)** | 1,740 ms / 2,050 ms | **84.6 ms / 103.1 ms** (PASS `<500ms`) |
 | **50 VUs (P50 / P95)** | 7,740 ms / 8,990 ms | **298.8 ms / 387.1 ms** (PASS `<500ms`) |
 | **100 VUs (P50 / P95)** | 6,500 ms / 9,380 ms | **584.2 ms / 659.0 ms** (max 828.5 ms) |
+
+---
+
+## Task 13 Benchmark: Live 5-Phase Promotion Under Concurrent Load (95k Chunks)
+
+Executed via `tests/performance/bench_promotion.rs` (`cargo run --release -p integration-tests --bin bench_promotion`) against `tenant_saas_bench` seeded with **100,000 chunks** (1 large tenant with **95,000 chunks**, 50 small tenants with 100 chunks each; PostgreSQL 16.10 + pgvector 0.8.0; `shared_buffers = 128MB`, `maintenance_work_mem = 1GB`, `max_parallel_maintenance_workers = 0`).
+
+While `promotion_service::promote_tenant()` and `cleanup_public_chunks()` ran as `db_owner`, two `app_runtime` background tasks ran continuously against the large tenant:
+- **Search reader:** full 4-statement hybrid search transaction (`ef_search = 100`, `relaxed_order`, lexical query `"compliance retention policy"`) every 50 ms, resolving `dedicated_schema` per query.
+- **Chunk writer:** transactional document + chunk insert via `tenant_repo::acquire_chunk_write_target()` (`pg_advisory_xact_lock_shared`) every 400 ms.
+
+### 1. Phase Timings & Throughput (`batch_size = 5,000`)
+
+| Phase | Duration | Work Done | Throughput / Notes |
+|---|---:|---:|---|
+| **Phase 0 — Provision DDL** | **250 ms** | Schema, table, RLS, grants, GIN | `tenants.dedicated_schema` remains `NULL` |
+| **Phase 1 — Online Pre-Copy** | **43.43 s** | 95,026 rows (20 batches) | **2,188 rows/s** (includes `tsv_content` + GIN) |
+| **Phase 1b — HNSW Build (`m=24, ef=128`)** | **282.53 s** | 95,026 vectors (`CONCURRENTLY`) | 742.62 MiB HNSW index; 100% online |
+| **Phase 2+3 — Fence, Delta Sync & Flip** | **1,474 ms** | 505 delta rows inserted, 0 pruned | Exact `NOT EXISTS` parity (`95,531 == 95,531`) + atomic flip |
+| **Total Phases 0–4** | **327.69 s** | Full online promotion | Zero search downtime; `public` rows kept intact |
+| **Phase 5 — Dry-Run Parity Guard** | **56 ms** | Verified 95,531 live rows | Confirms `NOT EXISTS` anti-join cost over 95k UUIDs is ~56 ms |
+| **Phase 5 — Deferred Cleanup** | **29.38 s** | 95,531 rows deleted (20 batches) | **3,251 rows/s** (100 ms pause/batch); `0` remaining |
+
+> [!NOTE]
+> Almost all of the **1,474 ms** Phase 2+3 write-fence window was inserting the **505** live chunks accumulated during the 282 s HNSW build into the `m=24/ef=128` HNSW graph (~2.7 ms/vector). The `NOT EXISTS` set-diff and parity check itself took only **~56 ms** (confirmed by the Phase 5 dry-run over the same 95,531 rows).
+
+### 2. Dedicated Schema Relation Sizes (95,541 Chunks)
+
+| Relation | Size |
+|---|---:|
+| `document_chunks_embedding_hnsw_idx` (HNSW `m=24, ef=128`) | **742.62 MiB** |
+| `document_chunks` (heap) | 111.12 MiB |
+| `document_chunks_tsv_idx` (GIN) | 11.41 MiB |
+| `document_chunks_position_unique` (B-tree) | 5.36 MiB |
+| `document_chunks_pkey` (B-tree) | 4.05 MiB |
+
+### 3. Live Concurrency & Integrity Results
+
+| Metric | Measured Result |
+|---|---:|
+| **Search queries during promotion & cleanup** | **1,937 total** (1,734 pre-cutover, 27 post-cutover, 176 during Phase 5 cleanup) |
+| **Search errors / empty result sets** | **0 / 0** (0.00% error rate) |
+| **Search P50 / P95 / P99 (pre-cutover shared)** | 133.40 ms / 154.54 ms / 190.75 ms |
+| **Search P50 / P95 / P99 (post-cutover dedicated)** | **127.07 ms / 132.93 ms / 137.72 ms** |
+| **Search P50 / P95 / P99 (during Phase 5 cleanup)** | **126.78 ms / 134.15 ms / 140.35 ms** (zero degradation during bulk deletes) |
+| **Concurrent writes committed** | **541 total** (531 pre-cutover to `public` + 10 post-cutover directly to dedicated) |
+| **Writes preserved after cutover** | **541 / 541 (`0` lost)** · final dedicated count `95,541 == 95,541` |
+| **Writer latency P50 / P95 / Max** | 112.67 ms / 524.23 ms / 7,947.69 ms (0 errors, 0 fenced skips) |
+
+### 4. Operational Finding (`/dev/shm` Sizing for Parallel HNSW Builds)
+
+Running `CREATE INDEX CONCURRENTLY ... USING hnsw` with `maintenance_work_mem = 1GB` and `max_parallel_maintenance_workers = 2` inside Docker's default `64 MiB` `/dev/shm` failed with:
+`ERROR: could not resize shared memory segment "/PostgreSQL.…" to 1070632512 bytes: No space left on device`, leaving an `INVALID` HNSW index (`pg_index.indisvalid = false`).
+
+**Mitigation:** In containerized Postgres, either mount `/dev/shm` at least as large as `maintenance_work_mem` (`shm_size: 2gb`) or set `max_parallel_maintenance_workers = 0` so HNSW builds use normal container heap memory. `provision_service::build_hnsw_index()` automatically detects and drops any `INVALID` HNSW index on retry.

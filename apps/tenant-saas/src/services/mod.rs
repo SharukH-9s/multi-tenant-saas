@@ -6,6 +6,7 @@ pub mod document_service;
 pub mod ingestion_service;
 pub mod membership_service;
 pub mod object_key;
+pub mod promotion_service;
 pub mod provision_service;
 pub mod rate_limiter;
 pub mod search_service;

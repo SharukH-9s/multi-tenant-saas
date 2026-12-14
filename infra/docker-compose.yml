@@ -1,6 +1,7 @@
 services:
   postgres:
     image: pgvector/pgvector:0.8.0-pg16 # Pinned: Phase 5 needs pgvector iterative scans
+    shm_size: 2gb # Lazy tmpfs ceiling (0 idle overhead); prevents /dev/shm exhaustion during parallel HNSW builds
     environment:
       POSTGRES_DB: tenant_saas
       POSTGRES_USER: postgres # Bootstrap superuser only (executes /docker-entrypoint-initdb.d)

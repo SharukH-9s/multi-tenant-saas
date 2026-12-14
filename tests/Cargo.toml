@@ -28,6 +28,11 @@ path = "performance/seed_search.rs"
 name = "bench_search"
 path = "performance/bench_search.rs"
 
+# Promotion benchmark: measures 5-phase live promotion timings under concurrent reads/writes
+[[bin]]
+name = "bench_promotion"
+path = "performance/bench_promotion.rs"
+
 [dependencies]
 tenant-saas      = { path = "../apps/tenant-saas" }
 common-auth      = { path = "../crates/common-auth" }

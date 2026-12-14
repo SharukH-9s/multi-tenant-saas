@@ -11,7 +11,7 @@ use sqlx::FromRow;
 use uuid::Uuid;
 
 use super::db_error::map_db_error;
-use crate::domain::chunk::ChunkTarget;
+use crate::domain::chunk::{promotion_lock_key, ChunkTarget};
 
 // ── Row types ────────────────────────────────────────────────────────────────
 
@@ -198,6 +198,56 @@ pub async fn update(
 }
 
 // ── Schema routing (worker path) ─────────────────────────────────────────────
+
+/// Chunk write destination acquired under the tenant's shared promotion
+/// advisory lock (`pg_advisory_xact_lock_shared`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChunkWriteTarget {
+    /// Safe to insert or delete chunks in `target` within this transaction.
+    Ready(ChunkTarget),
+    /// `tenants.promotion_fenced` is `true`; caller must abort its write and
+    /// retry after promotion completes.
+    Fenced,
+}
+
+/// Acquires the shared transaction-scoped promotion advisory lock for
+/// `tenant_id`, then reads `(dedicated_schema, promotion_fenced)`.
+///
+/// Must be called **first** in any transaction that mutates `document_chunks`
+/// (before locking `documents` or `ingestion_jobs` rows) to preserve the
+/// deadlock-free lock order (Plan D4).
+///
+/// - Normal concurrent writers share the lock and do not block each other.
+/// - During a promotion cutover, writers wait briefly for the exclusive lock
+///   to commit, then see the newly committed `dedicated_schema` under
+///   PostgreSQL's `READ COMMITTED` snapshot rules.
+pub async fn acquire_chunk_write_target(
+    tx: &mut Tx,
+    tenant_id: Uuid,
+) -> Result<ChunkWriteTarget, AppError> {
+    sqlx::query("SELECT pg_advisory_xact_lock_shared($1)")
+        .bind(promotion_lock_key(tenant_id))
+        .execute(&mut **tx)
+        .await
+        .map_err(map_db_error)?;
+
+    let (raw_schema, fenced): (Option<String>, bool) = sqlx::query_as(
+        "SELECT dedicated_schema, promotion_fenced FROM public.tenants WHERE id = $1",
+    )
+    .bind(tenant_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(map_db_error)?
+    .ok_or(AppError::NotFound)?;
+
+    if fenced {
+        return Ok(ChunkWriteTarget::Fenced);
+    }
+
+    Ok(ChunkWriteTarget::Ready(ChunkTarget::from_db_opt(
+        raw_schema.as_deref(),
+    )?))
+}
 
 /// Returns the `ChunkTarget` for the given tenant, for use by the ingestion
 /// worker path.
