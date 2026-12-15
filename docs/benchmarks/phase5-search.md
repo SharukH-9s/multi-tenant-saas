@@ -97,6 +97,29 @@ RRF consistently promotes the best candidate to rank 1 more often than either br
 The seven-point MRR gain of hybrid over vector-only demonstrates that the lexical branch
 contributes useful ranking signal even when vector recall is already high.
 
+### Follow-up (2026-12-15): Ranked-OR Lexical Retrieval Update
+
+The 2026-11-17 table above reflects the original strict-AND `websearch_to_tsquery` lexical branch.
+On 2026-12-15, `search_repo::lexical_candidates` (and `hydrate`'s `ts_headline`) switched to
+ranked-OR `websearch_to_tsquery` scored by `ts_rank(tsv_content, q_or) + ts_rank_cd(tsv_content, q_and)`
+while preserving quoted phrases, compound identifiers (`SKU-4471`), and `-excluded` clauses (ADR-008 S6, S10).
+
+Measured on the same 50-query corpus via `EVAL_MODE=smoke` (`target/search-eval/report-20261215T105146Z.json`, PostgreSQL 16 lexical-only branch — independent of the fake embedder):
+
+| Kind | n | Strict-AND Lexical R@10 | Ranked-OR Lexical R@5 | Ranked-OR Lexical R@10 | Ranked-OR Lexical MRR | Ranked-OR nDCG@10 | Avg ms |
+|---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
+| **ALL** | **50** | 0.440 | **0.980** | **1.000** | **0.901** | **0.938** | **4.9** |
+| `exact_keyword` | 6 | 1.000 | 1.000 | 1.000 | 1.000 | 1.000 | 5.6 |
+| `identifier` | 6 | 1.000 | 1.000 | 1.000 | 1.000 | 1.000 | 4.1 |
+| `paraphrase` | 7 | 0.143 | 0.857 | 1.000 | 0.780 | 0.831 | 4.8 |
+| `acronym` | 6 | 0.167 | 1.000 | 1.000 | 0.639 | 0.727 | 4.1 |
+| `multi_chunk` | 6 | 0.000 | 1.000 | 1.000 | 1.000 | 1.075 | 5.6 |
+| `similar_docs` | 6 | 0.833 | 1.000 | 1.000 | 1.000 | 1.000 | 4.9 |
+| `ambiguous` | 5 | 0.600 | 1.000 | 1.000 | 0.900 | 0.971 | 5.0 |
+| `boundary` | 8 | 0.000 | 1.000 | 1.000 | 0.906 | 0.929 | 5.0 |
+
+*Note:* Hybrid and vector numbers from this smoke run used `EMBEDDING_PROVIDER=fake` and are therefore omitted per `tests/eval/search/README.md`; re-run with `EMBEDDING_PROVIDER=openai` to record updated real-provider hybrid metrics.
+
 ---
 
 ## T9: Chunk-Boundary Analysis

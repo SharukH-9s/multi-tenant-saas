@@ -24,7 +24,7 @@ Requires `Authorization: Bearer <token>` and a membership with the `DocumentsSea
 | `limit` | integer | no | 1 to 50. Default 10. Out-of-range values are rejected, never clamped. |
 | `document_ids` | array of UUID | no | At most 100. Duplicates are removed. `[]` means no filter. Ids of other tenants' documents match nothing. |
 
-Unknown fields are rejected. Query syntax is forgiving: `"exact phrase"`, `-excluded` and `OR` work, and malformed syntax never causes an error.
+Unknown fields are rejected. Multi-word lexical matching uses ranked-OR semantics (chunks matching any term qualify, while chunks matching more distinct and closer terms rank higher). Query syntax is forgiving: `"exact phrase"`, compound identifiers (`SKU-4471`), `-excluded` and `OR` work, and malformed syntax never causes an error.
 
 ## 2. Response `200 OK`
 
@@ -65,7 +65,7 @@ Cite a result by **`(document_id, chunk_index)`**. `chunk_id` is returned for de
 
 ### Ranking note
 
-Lexical ranking uses PostgreSQL `ts_rank_cd`. It is **not** BM25.
+Lexical search uses ranked-OR matching over PostgreSQL `websearch_to_tsquery('english', ...)` and scores candidates with `ts_rank(tsv_content, q_or) + ts_rank_cd(tsv_content, q_and)` (distinct-term coverage with sublinear term-frequency dampening on the OR query, plus a cover-density proximity boost when all positive terms match). It is **not** BM25.
 
 ## 3. Errors
 

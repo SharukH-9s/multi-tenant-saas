@@ -2,10 +2,12 @@
 //! Each test ingests a real document through the Phase 4 pipeline (fake
 //! embedder), then calls the repository under `begin_tenant_tx`.
 
+use axum::http::StatusCode;
 use common_auth::{TenantContext, TenantRole};
 use common_config::SearchConfig;
 use common_database::{begin_tenant_tx, Tx};
 use common_errors::AppError;
+use common_messaging::IngestionEvent;
 use tenant_saas::{
     domain::chunk::ChunkTarget,
     repositories::search_repo,
@@ -55,6 +57,37 @@ async fn chunk_id(f: &Fixture) -> (Uuid, String) {
         .fetch_one(f.app.owner())
         .await
         .unwrap()
+}
+
+/// Uploads and ingests an additional single-chunk document into the same
+/// tenant, returning `(document_id, chunk_id)`.
+async fn ingest_extra(f: &Fixture, filename: &str, content: &[u8]) -> (Uuid, Uuid) {
+    let (status, body) = f
+        .app
+        .upload_file(f.tenant_id, &f.token, filename, content, Some(filename))
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let document_id: Uuid = body["id"].as_str().unwrap().parse().unwrap();
+    let (job_id,): (Uuid,) =
+        sqlx::query_as("SELECT id FROM ingestion_jobs WHERE tenant_id = $1 AND document_id = $2")
+            .bind(f.tenant_id)
+            .bind(document_id)
+            .fetch_one(f.app.owner())
+            .await
+            .unwrap();
+    let out = ingestion_service::process(
+        &f.deps,
+        &IngestionEvent::new(job_id, f.tenant_id, document_id),
+    )
+    .await;
+    assert!(matches!(out, ProcessOutcome::Succeeded { .. }), "{out:?}");
+    let (cid,): (Uuid,) =
+        sqlx::query_as("SELECT id FROM document_chunks WHERE document_id = $1 LIMIT 1")
+            .bind(document_id)
+            .fetch_one(f.app.owner())
+            .await
+            .unwrap();
+    (document_id, cid)
 }
 
 #[tokio::test]
@@ -271,4 +304,209 @@ async fn statement_timeout_maps_to_service_unavailable() {
         .unwrap_err();
     let mapped = tenant_saas::repositories::db_error::classify_sqlx_error(err);
     assert!(matches!(mapped, AppError::ExternalService(_)), "{mapped:?}");
+}
+
+#[tokio::test]
+async fn lexical_ranked_or_matches_partial_queries_and_ranks_fuller_closer_matches_first() {
+    let Some(f) = ingested().await else { return };
+
+    let (_, exact_close) = ingest_extra(
+        &f,
+        "exact_close.txt",
+        b"The annual leave policy allows twenty five days each year.",
+    )
+    .await;
+    let spread_text = format!(
+        "Annual budget summary. {} Employees may leave early. {} See the security policy.",
+        "Neutral filler words here. ".repeat(25),
+        "More neutral filler words. ".repeat(25),
+    );
+    let (_, all_spread) = ingest_extra(&f, "all_spread.txt", spread_text.as_bytes()).await;
+    let (_, two_terms) = ingest_extra(
+        &f,
+        "two_terms.txt",
+        b"Annual leave accrues monthly for full-time staff.",
+    )
+    .await;
+    let (_, one_repeated) = ingest_extra(
+        &f,
+        "one_repeated.txt",
+        b"Policy policy policy policy policy policy policy policy policy policy overview.",
+    )
+    .await;
+
+    let mut tx = tx_for(&f, f.tenant_id).await;
+
+    // Ranked OR ordering: all terms close > all terms spread > 2 of 3 terms > 1 term repeated 10x.
+    let hits = search_repo::lexical_candidates(
+        &mut tx,
+        SHARED_TARGET,
+        f.tenant_id,
+        "annual leave policy",
+        None,
+        10,
+    )
+    .await
+    .unwrap();
+    let pos = |id: Uuid| {
+        hits.iter()
+            .position(|c| c.chunk_id == id)
+            .unwrap_or_else(|| panic!("expected chunk {id} in {hits:?}"))
+    };
+    assert!(pos(exact_close) < pos(all_spread), "{hits:?}");
+    assert!(pos(all_spread) < pos(two_terms), "{hits:?}");
+    assert!(pos(two_terms) < pos(one_repeated), "{hits:?}");
+
+    // Natural-language question with terms absent from the corpus ("many", "vacation", "roll")
+    // still matches chunks containing the overlapping terms ("annual", "leave", "days").
+    let partial = search_repo::lexical_candidates(
+        &mut tx,
+        SHARED_TARGET,
+        f.tenant_id,
+        "How many vacation annual leave days roll over?",
+        None,
+        10,
+    )
+    .await
+    .unwrap();
+    let ids: Vec<Uuid> = partial.iter().map(|c| c.chunk_id).collect();
+    assert!(ids.contains(&exact_close), "{partial:?}");
+    assert!(ids.contains(&two_terms), "{partial:?}");
+}
+
+#[tokio::test]
+async fn lexical_ranked_or_preserves_negations_phrases_and_compound_identifiers() {
+    let Some(f) = fixture(
+        "valve.txt",
+        b"SKU-4471 is a stainless steel valve. Annual leave policy applies.",
+    )
+    .await
+    else {
+        return;
+    };
+    let out = ingestion_service::process(&f.deps, &f.event).await;
+    assert!(matches!(out, ProcessOutcome::Succeeded { .. }), "{out:?}");
+    let (valve_chunk, _) = chunk_id(&f).await;
+
+    let (_, pump_sick_chunk) = ingest_extra(
+        &f,
+        "pump.txt",
+        b"SKU-5120 is a circulation pump. Annual leave and sick leave rules.",
+    )
+    .await;
+    let (leave_doc, leave_only_chunk) = ingest_extra(
+        &f,
+        "carryover.txt",
+        b"Employees may carry over unused leave into the next quarter.",
+    )
+    .await;
+
+    let mut tx = tx_for(&f, f.tenant_id).await;
+
+    // Compound identifier stays atomic: SKU-4471 matches only the SKU-4471 chunk, not SKU-5120.
+    let sku =
+        search_repo::lexical_candidates(&mut tx, SHARED_TARGET, f.tenant_id, "SKU-4471", None, 10)
+            .await
+            .unwrap();
+    let sku_ids: Vec<Uuid> = sku.iter().map(|c| c.chunk_id).collect();
+    assert_eq!(sku_ids, vec![valve_chunk]);
+
+    // Ranked OR with `-excluded`: matches chunks with `annual` OR `leave`, excludes `sick`,
+    // and ranks the 2-term match strictly above the 1-term match.
+    let excl = search_repo::lexical_candidates(
+        &mut tx,
+        SHARED_TARGET,
+        f.tenant_id,
+        "annual leave -sick",
+        None,
+        10,
+    )
+    .await
+    .unwrap();
+    let excl_ids: Vec<Uuid> = excl.iter().map(|c| c.chunk_id).collect();
+    assert_eq!(excl_ids, vec![valve_chunk, leave_only_chunk]);
+    assert!(!excl_ids.contains(&pump_sick_chunk));
+
+    // Document filter combined with `-excluded` negation.
+    let filtered = search_repo::lexical_candidates(
+        &mut tx,
+        SHARED_TARGET,
+        f.tenant_id,
+        "annual leave -sick",
+        Some(&[leave_doc]),
+        10,
+    )
+    .await
+    .unwrap();
+    let filtered_ids: Vec<Uuid> = filtered.iter().map(|c| c.chunk_id).collect();
+    assert_eq!(filtered_ids, vec![leave_only_chunk]);
+
+    // Quoted phrase combined with `-excluded`.
+    let phrase = search_repo::lexical_candidates(
+        &mut tx,
+        SHARED_TARGET,
+        f.tenant_id,
+        "\"annual leave\" -sick",
+        None,
+        10,
+    )
+    .await
+    .unwrap();
+    let phrase_ids: Vec<Uuid> = phrase.iter().map(|c| c.chunk_id).collect();
+    assert_eq!(phrase_ids, vec![valve_chunk]);
+
+    // Standalone separator dash in a pasted title does not exclude the following word.
+    let dashed = search_repo::lexical_candidates(
+        &mut tx,
+        SHARED_TARGET,
+        f.tenant_id,
+        "Valve - Annual",
+        None,
+        10,
+    )
+    .await
+    .unwrap();
+    assert_eq!(dashed[0].chunk_id, valve_chunk);
+
+    // Pure negation does not error and excludes matching chunks.
+    let neg_only =
+        search_repo::lexical_candidates(&mut tx, SHARED_TARGET, f.tenant_id, "-sick", None, 10)
+            .await
+            .unwrap();
+    let neg_ids: Vec<Uuid> = neg_only.iter().map(|c| c.chunk_id).collect();
+    assert!(!neg_ids.contains(&pump_sick_chunk));
+    assert!(neg_ids.contains(&valve_chunk));
+}
+
+#[tokio::test]
+async fn hydrate_extracts_snippet_around_partial_match_in_long_chunk() {
+    let long_body = format!(
+        "{}Employees accrue 20 days of annual leave and may roll over up to 10 days. {}",
+        "Introductory background boilerplate paragraph without relevant keywords. ".repeat(12),
+        "Concluding administrative appendix without matching terminology. ".repeat(12),
+    );
+    let Some(f) = fixture("long.txt", long_body.as_bytes()).await else {
+        return;
+    };
+    let out = ingestion_service::process(&f.deps, &f.event).await;
+    assert!(matches!(out, ProcessOutcome::Succeeded { .. }), "{out:?}");
+    let (id, _) = chunk_id(&f).await;
+
+    let mut tx = tx_for(&f, f.tenant_id).await;
+    let rows = search_repo::hydrate(
+        &mut tx,
+        SHARED_TARGET,
+        f.tenant_id,
+        &[id],
+        "How many vacation days roll over?",
+    )
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 1);
+    let snippet = rows[0].snippet.to_lowercase();
+    assert!(!snippet.contains('<'), "{snippet}");
+    assert!(
+        snippet.contains("roll") && snippet.contains("days"),
+        "expected snippet around partial match, got: {snippet}"
+    );
 }
