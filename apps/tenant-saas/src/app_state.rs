@@ -5,9 +5,11 @@ use common_config::AppConfig;
 use common_errors::AppError;
 use common_storage::FileStorage;
 use sqlx::PgPool;
+use tiktoken_rs::CoreBPE;
+use tokio::sync::Semaphore;
 
-use crate::ai::{build_embedder, EmbeddingProvider};
-use crate::services::rate_limiter::RateLimiter;
+use crate::ai::{build_embedder, build_llm, EmbeddingProvider, LlmProvider};
+use crate::services::{circuit_breaker::CircuitBreaker, rate_limiter::RateLimiter};
 
 /// Shared state handed to every request handler.
 #[derive(Clone)]
@@ -28,6 +30,14 @@ pub struct AppState {
     pub storage: Arc<dyn FileStorage>,
     /// Embedding backend (offline fake by default, OpenAI-compatible when configured).
     pub embedder: Arc<dyn EmbeddingProvider>,
+    /// LLM backend for Phase 6 RAG (offline fake by default, OpenAI-compatible when configured).
+    pub llm: Arc<dyn LlmProvider>,
+    /// Atomic circuit breaker guarding outbound LLM calls.
+    pub llm_breaker: CircuitBreaker,
+    /// Caps simultaneous active SSE RAG streams to prevent socket/memory exhaustion.
+    pub rag_stream_slots: Arc<Semaphore>,
+    /// Cached BPE tokenizer reused for RAG context token budgeting.
+    pub rag_tokenizer: Arc<CoreBPE>,
 }
 
 impl AppState {
@@ -58,6 +68,13 @@ impl AppState {
             .map_err(|e| AppError::Internal(format!("storage init failed: {e}")))?;
 
         let embedder = build_embedder(&config.ingestion)?;
+        let llm = build_llm(&config.rag)?;
+        let llm_breaker = CircuitBreaker::new();
+        let rag_stream_slots = Arc::new(Semaphore::new(config.rag.max_concurrent_streams));
+        let rag_tokenizer = Arc::new(
+            tiktoken_rs::cl100k_base()
+                .map_err(|e| AppError::Internal(format!("rag tokenizer init failed: {e}")))?,
+        );
 
         Ok(Self {
             db,
@@ -67,6 +84,10 @@ impl AppState {
             rate_limiter: Arc::new(rate_limiter),
             storage,
             embedder,
+            llm,
+            llm_breaker,
+            rag_stream_slots,
+            rag_tokenizer,
             config,
         })
     }
@@ -92,6 +113,18 @@ impl AppState {
     /// Replaces the embedding provider (e.g. for tests with a scripted embedder).
     pub fn with_embedder(mut self, embedder: Arc<dyn EmbeddingProvider>) -> Self {
         self.embedder = embedder;
+        self
+    }
+
+    /// Replaces the LLM provider (e.g. for tests with a scripted LLM).
+    pub fn with_llm(mut self, llm: Arc<dyn LlmProvider>) -> Self {
+        self.llm = llm;
+        self
+    }
+
+    /// Replaces the concurrent RAG stream semaphore (e.g. for concurrency cap tests).
+    pub fn with_rag_stream_slots(mut self, slots: usize) -> Self {
+        self.rag_stream_slots = Arc::new(Semaphore::new(slots.max(1)));
         self
     }
 }

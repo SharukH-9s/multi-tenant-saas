@@ -34,11 +34,29 @@ impl EmbeddingError {
     }
 }
 
+/// Vectors plus optional provider-reported prompt token count (used by Phase 6
+/// RAG usage tracking).
+#[derive(Debug, Clone)]
+pub struct EmbedOutput {
+    pub vectors: Vec<Vec<f32>>,
+    pub prompt_tokens: Option<u64>,
+}
+
 #[async_trait]
 pub trait EmbeddingProvider: Send + Sync {
     fn model(&self) -> &str;
     fn dim(&self) -> usize;
     async fn embed(&self, inputs: &[String]) -> Result<Vec<Vec<f32>>, EmbeddingError>;
+
+    /// Like [`embed`], also returning provider-reported prompt tokens when
+    /// available. Default delegates to [`embed`] so existing mocks need no changes.
+    async fn embed_with_usage(&self, inputs: &[String]) -> Result<EmbedOutput, EmbeddingError> {
+        let vectors = self.embed(inputs).await?;
+        Ok(EmbedOutput {
+            vectors,
+            prompt_tokens: None,
+        })
+    }
 }
 
 /// Count matches inputs, every vector has `dim` entries, every value is finite, and no

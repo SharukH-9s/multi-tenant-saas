@@ -14,4 +14,5 @@ pub mod outbox_repo;
 pub mod refresh_token_repo;
 pub mod search_repo;
 pub mod tenant_repo;
+pub mod usage_repo;
 pub mod user_repo;

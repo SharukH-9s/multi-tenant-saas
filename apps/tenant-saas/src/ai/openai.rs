@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use reqwest::StatusCode;
 use serde::Deserialize;
 
-use super::embedding::{validate_vectors, EmbeddingError, EmbeddingProvider};
+use super::embedding::{validate_vectors, EmbedOutput, EmbeddingError, EmbeddingProvider};
 
 const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -126,8 +126,15 @@ impl EmbeddingProvider for OpenAiEmbedder {
     }
 
     async fn embed(&self, inputs: &[String]) -> Result<Vec<Vec<f32>>, EmbeddingError> {
+        Ok(self.embed_with_usage(inputs).await?.vectors)
+    }
+
+    async fn embed_with_usage(&self, inputs: &[String]) -> Result<EmbedOutput, EmbeddingError> {
         if inputs.is_empty() {
-            return Ok(Vec::new());
+            return Ok(EmbedOutput {
+                vectors: Vec::new(),
+                prompt_tokens: Some(0),
+            });
         }
 
         let resp = self
@@ -172,7 +179,8 @@ impl EmbeddingProvider for OpenAiEmbedder {
         let mut parsed: ResponseBody = serde_json::from_slice(&bytes)
             .map_err(|_| EmbeddingError::invalid("malformed response body"))?;
 
-        if let Some(tokens) = parsed.usage.and_then(|u| u.prompt_tokens) {
+        let prompt_tokens = parsed.usage.and_then(|u| u.prompt_tokens);
+        if let Some(tokens) = prompt_tokens {
             tracing::debug!(
                 usage_tokens = tokens,
                 inputs = inputs.len(),
@@ -195,7 +203,10 @@ impl EmbeddingProvider for OpenAiEmbedder {
         }
         let vectors: Vec<Vec<f32>> = parsed.data.into_iter().map(|i| i.embedding).collect();
         validate_vectors(inputs.len(), self.dim, &vectors)?;
-        Ok(vectors)
+        Ok(EmbedOutput {
+            vectors,
+            prompt_tokens,
+        })
     }
 }
 

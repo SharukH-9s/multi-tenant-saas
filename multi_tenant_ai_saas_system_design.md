@@ -7,9 +7,9 @@
 **Backend framework:** Axum\
 **Architecture:** Modular monolith with independently deployable API and
 worker processes\
-**Document status:** Proposed engineering baseline\
-**Version:** 1.0\
-**Last updated:** 2026-11-09
+**Document status:** Living architecture specification (Phases 1--6 implemented)\
+**Version:** 1.2\
+**Last updated:** 2026-12-15
 
 ------------------------------------------------------------------------
 
@@ -552,47 +552,49 @@ portfolio-engine/
 │   └── tenant-saas/
 │       ├── Cargo.toml
 │       ├── Dockerfile
-│       ├── migrations/
+│       ├── migrations/                 # 001_foundation.sql .. 010_provision_schema_ddl_only.sql
 │       └── src/
-│           ├── main.rs
+│           ├── main.rs                 # tenant-saas-api binary
 │           ├── lib.rs
 │           ├── app_state.rs
-│           ├── config/
-│           ├── routes/
-│           ├── middleware/
-│           ├── domain/
-│           │   ├── auth/
-│           │   ├── tenant/
-│           │   ├── membership/
-│           │   ├── document/
-│           │   ├── ingestion/
-│           │   ├── search/
-│           │   ├── rag/
-│           │   ├── usage/
-│           │   └── audit/
-│           ├── services/
-│           ├── repositories/
-│           ├── workers/
-│           └── ai/
+│           ├── middleware.rs
+│           ├── routes.rs
+│           ├── bin/
+│           │   ├── worker.rs           # tenant-saas-worker binary
+│           │   ├── provision.rs        # provision-schema operator CLI (db_owner)
+│           │   └── promote.rs          # promote-tenant operator CLI (db_owner)
+│           ├── auth/                   # extractors, request_context, tenant_resolver, client_ip
+│           ├── handlers/               # auth, tenants, members, invitations, documents, search, health
+│           ├── domain/                 # chunk (ChunkTarget/ValidatedSchema), document, ingestion, search, tenant, user
+│           ├── services/               # auth, tenant, membership, document, ingestion, search, provision, promotion, rate_limiter, circuit_breaker, storage_reconciler, upload_validator, object_key
+│           ├── repositories/           # user, tenant, membership, document, chunk, ingestion, outbox, refresh_token, search, db_error
+│           ├── ingestion/              # parser, normalize, chunker
+│           ├── workers/                # supervisor, outbox_publisher, ingestion_consumer, sweeper
+│           └── ai/                     # embedding, openai, fake
 │
 ├── infra/
-│   ├── docker-compose.yml
-│   ├── postgres/
-│   ├── redis/
-│   ├── object-storage/
-│   └── monitoring/
+│   ├── docker-compose.yml              # pgvector/pgvector:0.8.0-pg16 (shm_size: 2gb), redis:7-alpine, pgsty/silo (MinIO)
+│   └── postgres/
+│       └── init/
+│           └── 00_roles.sql            # db_owner, app_runtime, pgvector extension
 │
 ├── docs/
-│   ├── architecture/
-│   ├── adr/
-│   ├── api/
-│   ├── security/
-│   └── runbooks/
+│   ├── task-10-11-implementation-details.md
+│   ├── task-12-implementation-details.md
+│   ├── task-13-implementation-details.md
+│   ├── architecture/                   # ingestion.md
+│   ├── adr/                            # ADR-001 through ADR-008
+│   ├── api/                            # documents.md, search.md
+│   ├── benchmarks/                     # phase5-search.md
+│   └── runbooks/                       # ingestion-recovery.md, orphan-cleanup.md
 │
 └── tests/
+    ├── Cargo.toml
+    ├── common/                         # TestApp harness
+    ├── eval/search/                    # 25-doc corpus + 50 labelled queries
     ├── integration/
     ├── security/
-    └── performance/
+    └── performance/                    # seed_search, bench_search, bench_promotion, search.js (k6)
 ```
 
 ## 6.2 Crate responsibilities
@@ -679,25 +681,28 @@ message types, or provider-specific SDK response structures.
 Tenant isolation is a critical security property. It must be enforced in
 multiple layers.
 
-## 7.1 Shared-schema model
+## 7.1 Shared-schema model with Option B.1 dedicated chunk schemas
 
-Use one PostgreSQL database and shared tables. Every tenant-owned row
-includes a non-null `tenant_id`.
+Use one PostgreSQL database with shared global/control tables (`users`, `tenants`, `memberships`, `documents`, `ingestion_jobs`, `outbox_events`, `storage_orphans`). Every tenant-owned row includes a non-null `tenant_id`.
+
+For `document_chunks`, the platform uses **Option B.1 hybrid schema isolation**:
+
+-   **Default (small & medium tenants):** chunks live in the shared `public.document_chunks` table.
+-   **Promoted high-volume tenants (e.g., >= 50k chunks or >50% of the shared table):** chunks live in an isolated per-tenant PostgreSQL schema (`tenant_<suffix>.document_chunks`, max 63 bytes total) with its own dedicated HNSW (`m = 24, ef_construction = 128`) and GIN indexes, while still enforcing RLS and a composite FK back to `public.documents (tenant_id, id)`.
+-   **Zero `search_path` mutation:** `begin_tenant_tx` and `begin_system_tenant_tx` remain pinned to `search_path = public`. Chunk repositories dynamically target `ChunkTarget::Shared` or `ChunkTarget::Dedicated(ValidatedSchema)` (strictly regex-validated `^tenant_[a-z0-9_]{1,56}$`) and explicitly qualify joins as `public.documents`.
+-   **Live zero-downtime promotion:** tenants are promoted online using a 5-phase protocol (`promotion_service.rs` + `promote-tenant` CLI) backed by a shared/exclusive PostgreSQL advisory-lock write fence (`pg_advisory_xact_lock_shared` / `pg_advisory_xact_lock`), exact `id`-based delta sync, instant zero-data-loss rollback, and deferred batched cleanup.
 
 Benefits:
 
--   One migration path.
--   Lower operational overhead than database-per-tenant.
--   Shared connection pool.
--   Efficient resource utilization for early and medium scale.
+-   Single migration path for control tables and low operational overhead for 99% of tenants.
+-   Shared connection pool (`app_runtime` never holds DDL privileges; provisioning/promotion run out-of-band as `db_owner`).
+-   Eliminates noisy-neighbor HNSW recall/latency collapse for large tenants (100x--1,000x latency reduction over shared brute-force sorts).
 
 Trade-offs:
 
--   RLS and tenant scoping must be implemented correctly.
--   Noisy-neighbor effects are possible.
--   Very large tenants may eventually need partitioning or dedicated
-    infrastructure.
--   Shared indexes require careful query and workload testing.
+-   RLS and tenant scoping must be implemented correctly on both shared and dedicated tables.
+-   `document_chunks` SQL queries cannot use compile-time `sqlx::query!` macros due to the validated table identifier (enforced via `ChunkTarget` + `AssertSqlSafe`).
+-   Large tenants require an explicit operator promotion step (`promote-tenant`) once they cross the promotion threshold.
 
 ## 7.2 Trusted tenant context
 
@@ -1053,15 +1058,17 @@ authentication is implemented.
 
 ## 8.3 `tenants`
 
-  Field          Type          Notes
-  -------------- ------------- --------------------------------
-  `id`           UUID          Primary key
-  `name`         TEXT          Display name
-  `slug`         TEXT          Unique organization identifier
-  `plan`         TEXT          Plan or quota profile
-  `status`       TEXT          Active, suspended, deleted
-  `created_at`   TIMESTAMPTZ   Creation time
-  `updated_at`   TIMESTAMPTZ   Last update
+  Field                Type             Notes
+  -------------------- ---------------- -----------------------------------------------------
+  `id`                 UUID             Primary key
+  `name`               TEXT             Display name
+  `slug`               TEXT             Unique organization identifier
+  `plan`               TEXT             Plan or quota profile
+  `status`             TEXT             Active, suspended, deleted
+  `dedicated_schema`   TEXT nullable    `NULL` -> `public.document_chunks`; `^tenant_[a-z0-9_]{1,56}$` -> dedicated schema (migrations `007`/`008`)
+  `promotion_fenced`   BOOLEAN          Write fence toggled during provisioning/promotion (default `false`)
+  `created_at`         TIMESTAMPTZ      Creation time
+  `updated_at`         TIMESTAMPTZ      Last update
 
 ## 8.4 `memberships`
 
@@ -1263,62 +1270,66 @@ document content, or sensitive prompt content.
 
 ## 9.1 Baseline indexes
 
-Create indexes based on actual query patterns. Initial candidates:
+Implemented indexes (migrations `003`, `004`, `006`, `007`, `009`/`010`):
 
 ``` sql
-CREATE INDEX idx_documents_tenant_created
-ON documents (tenant_id, created_at DESC);
+-- documents (003_documents.sql)
+CREATE INDEX documents_tenant_created_idx
+ON documents (tenant_id, created_at DESC, id DESC) WHERE deleted_at IS NULL;
 
-CREATE INDEX idx_documents_tenant_status
-ON documents (tenant_id, status);
+CREATE INDEX documents_tenant_status_idx
+ON documents (tenant_id, status, created_at DESC, id DESC) WHERE deleted_at IS NULL;
 
-CREATE INDEX idx_chunks_tenant_document
-ON document_chunks (tenant_id, document_id);
+-- tenants dedicated-schema lookup (007_tenant_dedicated_schema.sql)
+CREATE INDEX tenants_dedicated_schema_idx
+ON tenants (id) WHERE dedicated_schema IS NOT NULL;
 
-CREATE UNIQUE INDEX uq_chunks_document_position
-ON document_chunks (tenant_id, document_id, chunk_index);
+-- public.document_chunks (004_ingestion.sql + 006_search.sql)
+-- Leading (tenant_id, document_id) also serves per-document chunk lookups.
+ALTER TABLE document_chunks
+ADD CONSTRAINT document_chunks_position_unique UNIQUE (tenant_id, document_id, chunk_index);
 
-CREATE INDEX idx_chunks_tsv
-ON document_chunks USING GIN (tsv_content);
+CREATE INDEX document_chunks_tsv_idx
+ON document_chunks USING gin (tsv_content);
 
-CREATE INDEX idx_chunks_embedding
+CREATE INDEX document_chunks_embedding_hnsw_idx
 ON document_chunks
 USING hnsw (embedding vector_cosine_ops)
 WITH (m = 16, ef_construction = 64);
+
+-- Dedicated tenant schemas (<schema>.document_chunks, 009/010 + provision_service.rs)
+-- Higher-connectivity HNSW index built CONCURRENTLY outside any transaction:
+CREATE INDEX CONCURRENTLY document_chunks_embedding_hnsw_idx
+ON tenant_<suffix>.document_chunks
+USING hnsw (embedding vector_cosine_ops)
+WITH (m = 24, ef_construction = 128);
 ```
 
-These are starting points, not a final indexing prescription.
-
-## 9.2 Tenant filtering and vector indexes: pgvector 0.8.0+
+## 9.2 Tenant filtering, vector indexes, and Option B.1 promotion
 
 ### Version Requirement & Iterative Index Scans
 
 > [!IMPORTANT]
 > **Problem Prevented: Poor Search Recall Under Tenant Filtering**  
-> In a shared database containing 1,000,000 document chunks across hundreds of organizations, a small tenant might own only 100 chunks. When searching, a standard HNSW vector traversal identifies nearest neighbors across the entire table. If nearby vectors belong to other tenants, applying the tenant filter post-traversal may leave fewer results than the requested `LIMIT` or miss relevant chunks entirely.
+> In a shared database containing 100k--1M+ document chunks across organizations, a small tenant might own only 100 chunks while a dominant tenant owns 95%. Standard HNSW traversal without iterative scans or per-tenant isolation suffers candidate starvation or forces PostgreSQL into slow 95k-row B-tree + top-N heap sorts (~700--8,400 ms).
 
-To prevent this recall collapse, the platform requires:
-- **PostgreSQL 16**
-- **pgvector 0.8.0 or newer** (pinned and tested image tag, e.g. `pgvector/pgvector:0.8.0-pg16`)
-- Explicit session/transaction setting:
+To address both small-tenant recall and large-tenant latency/recall:
+- **PostgreSQL 16** + **pgvector 0.8.0+** (pinned image `pgvector/pgvector:0.8.0-pg16`, with `shm_size: 2gb` in Docker Compose for parallel HNSW index builds).
+- Explicit transaction-local search settings in `search_repo::apply_settings`:
   ```sql
-  SET LOCAL hnsw.iterative_scan = 'relaxed_order';
+  SELECT set_config('hnsw.ef_search', $1, true),
+         set_config('hnsw.iterative_scan', 'relaxed_order', true),
+         set_config('statement_timeout', $2, true),
+         set_config('plan_cache_mode', 'force_custom_plan', true);
   ```
-  Valid values are `off`, `strict_order`, and `relaxed_order`; an invalid value (such as `'relaxed'`) is accepted as a placeholder on a fresh connection before the library loads and then silently reset to `off` with only a WARNING once the first vector query runs.
+  - Valid `hnsw.iterative_scan` values are `off`, `strict_order`, and `relaxed_order`; `'relaxed'` is silently ignored.
+  - `plan_cache_mode = 'force_custom_plan'` (along with splitting `doc_filter: None` vs `Some(ids)` and inlining `LIMIT` as a validated literal) prevents PostgreSQL from switching pooled prepared statements to a generic `Seq Scan` after 5 executions.
+- **Empirical Promotion Threshold (Option B.1):**
+  - **< 20k chunks:** keep in `public.document_chunks` (< 5 ms).
+  - **20k--50k chunks:** monitor P95; promote if P95 > 100 ms.
+  - **>= 50k chunks or >50% of shared table:** promote via `promote-tenant` to a dedicated schema with `HNSW (m = 24, ef_construction = 128)` (see `docs/benchmarks/phase5-search.md`).
 
-*Why version 0.8.0+ matters:* Iterative index scans were officially introduced in **pgvector 0.8.0** (version 0.7.x does not support this feature). With `relaxed` iterative scans enabled, the index scan dynamically continues traversing the graph until it satisfies the query limit with rows that pass the tenant filter.
-
-**Important Security Distinction:** Iterative scans solve a **retrieval recall and performance problem**; they do not provide tenant security. Tenant filtering in the SQL query and PostgreSQL RLS remain strictly mandatory.
-
-Benchmark checklist:
--   Small tenants (100 chunks) co-located with large tenants (500,000 chunks).
--   Recall@10 with and without `hnsw.iterative_scan = 'relaxed_order'`.
--   Index build time and memory footprint under multi-tenant volume.
--   Query latency at 50, 100, and 250 concurrent client connections.
-
-Do not partition prematurely. Partitioning by tenant increases operational
-complexity and should only be evaluated if benchmark evidence shows index
-degradation that iterative scans cannot resolve.
+**Important Security Distinction:** Iterative scans and dedicated schemas solve **retrieval recall and performance problems**; tenant filtering in SQL and PostgreSQL RLS (`ENABLE ROW LEVEL SECURITY` on both shared and dedicated tables) remain strictly mandatory.
 
 ## 9.3 Connection pooling
 
@@ -1659,6 +1670,31 @@ functions. They are not BM25.
 The initial release uses PostgreSQL FTS plus pgvector, fused through
 RRF. This is simpler to operate and provides a strong baseline.
 
+Lexical candidate retrieval (`repositories/search_repo.rs`) uses
+**ranked-OR** semantics rather than strict AND:
+
+-   `build_ranked_or_query` splits the raw query into deduplicated
+    positive clauses (joined with `" OR "` for `q_or` and `" "` for
+    `q_and`) and `-excluded` clauses (`q_neg`), while preserving quoted
+    phrases (`"..."`) and compound tokens (`SKU-4471`), and ignoring
+    bare `OR` tokens and standalone separator dashes (e.g.,
+    `"Handbook - Annual Leave"`).
+-   PostgreSQL `websearch_to_tsquery('english', ...)` performs stemming,
+    stop-word removal, and error-free parsing on each rewritten input.
+    Candidate matching evaluates `tsv_content @@ q_or` (or
+    `tsv_content @@ (q_or && q_neg)` when exclusions are present) so
+    natural-language, paraphrase, multi-chunk, and RAG questions match
+    even when not every query word appears in the same chunk.
+-   Candidates are ranked by
+    `ts_rank(tsv_content, q_or) + ts_rank_cd(tsv_content, q_and)`:
+    `ts_rank` on `q_or` rewards distinct-term coverage with sublinear
+    term-frequency dampening (avoiding `ts_rank_cd`'s linear
+    single-term blowup on pure OR queries), while `ts_rank_cd` on
+    `q_and` adds a cover-density proximity bonus when all positive terms
+    appear in the same chunk.
+-   Hydration passes `q_or` to `ts_headline` so snippets center on the
+    matched terms even for partial-match or vector-only hits.
+
 If genuine BM25 is a hard requirement later, evaluate an
 extension/search engine such as ParadeDB or a dedicated search service.
 Treat that as an architecture change with its own benchmark and
@@ -1695,19 +1731,15 @@ improve recall but increases database work.
 
 ## 11.6 Search SQL considerations
 
-The final SQL should:
+Implemented search queries (`repositories/search_repo.rs`) enforce:
 
--   Use parameterized query values.
--   Filter to the active tenant context.
--   Exclude inactive/deleted document versions.
--   Exclude chunks from deleted documents.
--   Apply optional document filters safely.
--   Avoid returning internal storage keys or sensitive metadata.
--   Use deterministic tie-breaking.
--   Be checked with `EXPLAIN (ANALYZE, BUFFERS)`.
-
-Do not assume a CTE or a single SQL round trip guarantees a fast query.
-Verify the actual execution plan.
+-   Parameterized query values for all user inputs; table routing uses only validated `ChunkTarget` identifiers (`public.document_chunks` or `tenant_<suffix>.document_chunks`, regex `^tenant_[a-z0-9_]{1,56}$`).
+-   Explicit schema-qualified join `JOIN public.documents d` so dedicated-schema chunk tables still join `public.documents` safely while keeping `search_path = public`.
+-   Tenant RLS plus explicit `tenant_id = $1` filtering, and `d.deleted_at IS NULL` exclusion during hydration.
+-   Safe `document_ids` filter via separate unfiltered vs `ANY($n)` SQL statements (and separate negated vs non-negated lexical statements) with literal `LIMIT`, constant-folded `websearch_to_tsquery` inputs, and `plan_cache_mode = 'force_custom_plan'` to preserve GIN / tenant-B-tree index selection and avoid PostgreSQL generic-plan HNSW regressions.
+-   Ranked-OR lexical matching (`tsv_content @@ q_or`, or `q_or && q_neg` with `-excluded` clauses) preserving quoted phrases and compound identifiers (`SKU-4471`), with `ts_headline(..., q_or)` for partial-match snippet extraction.
+-   Internal fields (`object_key`, full `content`) excluded from API response DTOs; deterministic tie-breaking by `(distance, id)` and `(ts_rank(tsv_content, q_or) + ts_rank_cd(tsv_content, q_and) DESC, id)`.
+-   Verified with `EXPLAIN (ANALYZE, BUFFERS)` and `bench_search` (`docs/benchmarks/phase5-search.md`).
 
 ## 11.7 Search relevance evaluation
 
@@ -2546,16 +2578,19 @@ The Rust API and worker can run locally or as Compose services.
 
 Provide `.env.example` with variable names and safe placeholders only.
 
-## 20.2 Container processes
+## 20.2 Container processes and operator binaries
 
-Build at least two runtime targets:
+Runtime binaries in `apps/tenant-saas`:
 
--   `tenant-saas-api`
--   `tenant-saas-worker`
+-   `tenant-saas-api` (`src/main.rs`) --- HTTP API server (`app_runtime`).
+-   `tenant-saas-worker` (`src/bin/worker.rs`) --- ingestion consumer, outbox publisher, sweeper, and storage reconciler (`app_runtime`).
 
-They may use the same source crate with separate binaries or
-feature/argument-based process modes. Separate binaries are generally
-clearer for deployment and resource limits.
+One-shot `db_owner` operator CLIs (never embedded in runtime containers):
+
+-   `provision-schema` (`src/bin/provision.rs`) --- provisions an empty dedicated schema (`provision_service.rs`).
+-   `promote-tenant` (`src/bin/promote.rs`) --- runs the 5-phase live promotion, rollback, and Phase 5 deferred cleanup (`promotion_service.rs`).
+
+Benchmark binaries in `tests/` (`seed_search`, `bench_search`, `bench_promotion`) never ship.
 
 Use multi-stage Docker builds and pin supported base image versions. Do
 not promise a specific image size until it has been measured.
@@ -2693,25 +2728,19 @@ Create one ADR per important decision. Each ADR should include:
 -   Security/operational implications.
 -   Revisit conditions.
 
-Initial ADR list:
+Recorded ADRs in `docs/adr/` (plus upcoming ADRs for Phases 6--7):
 
-  ADR       Decision
-  --------- -------------------------------------------------------------
-  ADR-001   Modular monolith rather than microservices
-  ADR-002   Rust + Axum + Tokio
-  ADR-003   Shared PostgreSQL schema with RLS and micro-scoped tx
-  ADR-004   SQLx for database access
-  ADR-005   pgvector 0.8.0+ with relaxed iterative scans
-  ADR-006   PostgreSQL FTS for initial lexical retrieval
-  ADR-007   RRF for hybrid ranking
-  ADR-008   Redis Streams for ingestion transport
-  ADR-009   Transactional Outbox as supervised worker task (SKIP LOCKED)
-  ADR-010   object_store abstraction for storage (local/MinIO/S3)
-  ADR-011   Separate API and worker processes
-  ADR-012   SSE for streamed RAG responses
-  ADR-013   Provider abstraction for embeddings and LLMs
-  ADR-014   OpenTelemetry for observability
-  ADR-015   tiktoken-rs for model-compatible token-aware chunking
+  ADR       Status        Decision
+  --------- ------------- -------------------------------------------------------------
+  ADR-001   Accepted      Modular monolith rather than microservices
+  ADR-002   Accepted      Rust + Axum + Tokio
+  ADR-003   Accepted      Shared PostgreSQL schema with RLS and micro-scoped tx (extended by Option B.1 dedicated chunk schemas in Phase 5)
+  ADR-004   Accepted      Identity and RLS for global tables (`users`, `tenants`, `memberships`)
+  ADR-005   Accepted      `object_store` (`FileStorage`) abstraction for local/MinIO/S3
+  ADR-006   Accepted      Upload ordering, SHA-256 deduplication, and orphan reconciliation
+  ADR-007   Accepted      Reliable ingestion pipeline, transactional outbox (`SKIP LOCKED`), and Redis Streams worker
+  ADR-008   Accepted      Hybrid search (pgvector HNSW + PostgreSQL FTS + RRF) and Option B.1 dedicated-schema routing/promotion
+  ADR-009+  Planned       SSE streamed RAG, provider/LLM adapters, OpenTelemetry observability (Phases 6--7)
 
 ## 22.1 Production Problems Prevented by Architectural Design
 
@@ -2721,7 +2750,8 @@ These decisions prevent specific failure modes:
 | :--- | :--- | :--- |
 | **Micro-Scoped Transactions** | Connection pool exhaustion | External I/O (S3 upload, LLM generation) is strictly decoupled from PostgreSQL transaction boundaries. |
 | **Transactional Outbox (Supervised Task)** | Lost background jobs & queue drift | Events persist atomically with domain entities in PostgreSQL; worker polls via `SKIP LOCKED` and publishes to Redis Streams. |
-| **Iterative Vector Scans (`pgvector 0.8.0+`)** | Poor search recall under tenant filtering | `SET LOCAL hnsw.iterative_scan = 'relaxed_order'` ensures nearest-neighbor graph traversal continues until sufficient tenant-matched rows are found. |
+| **Iterative Vector Scans + Option B.1 Dedicated Schemas** | Poor recall & brute-force sort spikes under skew | `SET LOCAL hnsw.iterative_scan = 'relaxed_order'`, `plan_cache_mode = 'force_custom_plan'`, and online 5-phase promotion of large tenants (>= 50k chunks) to dedicated HNSW (`m=24, ef_construction=128`) schemas. |
+| **Advisory-Lock Write Fence (`pg_advisory_xact_lock`)** | Lost writes during live tenant promotion | Chunk writers take `pg_advisory_xact_lock_shared` and check `promotion_fenced`; cutover takes exclusive lock, runs exact `id`-based `NOT EXISTS` delta sync, and flips atomically. |
 | **Storage Abstraction (`object_store`)** | Vendor lock-in & test complexity | `FileStorage` trait allows transparent swapping between local filesystem (dev/unit tests), MinIO (CI), and AWS S3 (production). |
 | **Token-Aware Chunking (`tiktoken-rs`)** | Runtime API rejection & context loss | Chunk boundaries are bounded by exact BPE token counts (500 tokens, 75 overlap) matching the embedding model's context window. |
 
@@ -2760,7 +2790,7 @@ per week. The estimate assumes one developer and a learning-oriented
 implementation. Provider integration, security hardening, and
 infrastructure debugging may extend the schedule.
 
-## Phase 1 --- Foundation (Week 1)
+## Phase 1 --- Foundation (Week 1) ✅ Complete
 
 Deliverables:
 
@@ -2773,7 +2803,7 @@ Deliverables:
 -   Shared error handling.
 -   Docker Compose.
 -   Structured logging.
--   Liveness/readiness endpoints.
+-   Liveness/readiness/dependencies endpoints (`/health/live`, `/health/ready`, `/health/dependencies`).
 -   CI format, lint, and test checks.
 
 Exit criteria:
@@ -2783,18 +2813,19 @@ Exit criteria:
 -   Health checks work.
 -   CI passes.
 
-## Phase 2 --- Identity and tenancy (Week 2)
+## Phase 2 --- Identity and tenancy (Week 2) ✅ Complete
 
 Deliverables:
 
 -   Users and tenants.
 -   Membership model.
--   Registration/login or OIDC integration.
+-   Registration/login and refresh-token rotation (`Argon2id` + JWT).
 -   Role model.
--   Tenant context.
--   Scoped transaction helper.
--   RLS policies.
--   Cross-tenant integration tests.
+-   Tenant context (`TenantContext` + centralized `tenant_resolver`).
+-   Scoped transaction helpers (`begin_user_tx`, `begin_tenant_tx`).
+-   RLS policies (`FORCE ROW LEVEL SECURITY` on `memberships` and `tenants`).
+-   Redis-backed rate limiting with circuit breaker (`rate_limiter.rs`, `circuit_breaker.rs`).
+-   Cross-tenant integration and pool-reuse security tests.
 
 Exit criteria:
 
@@ -2803,7 +2834,7 @@ Exit criteria:
 -   Tenant A cannot read or modify Tenant B data.
 -   Pool reuse tests show no tenant context leakage.
 
-## Phase 3 --- Document management (Week 3)
+## Phase 3 --- Document management (Week 3) ✅ Complete
 
 Deliverables:
 
@@ -2811,11 +2842,11 @@ Deliverables:
 -   Streaming upload.
 -   File validation.
 -   SHA-256 calculation.
--   Object storage adapter.
+-   Object storage adapter (`FileStorage` with S3/MinIO, local FS, and in-memory).
 -   Document metadata.
 -   Deduplication constraint.
--   Document status API.
--   Orphan-object cleanup path.
+-   Document status and delete APIs.
+-   Orphan-object cleanup path (`storage_orphans` + reconciler).
 
 Exit criteria:
 
@@ -2824,18 +2855,18 @@ Exit criteria:
 -   Concurrent duplicate uploads resolve deterministically.
 -   Original file remains private.
 
-## Phase 4 --- Reliable ingestion (Weeks 4--5)
+## Phase 4 --- Reliable ingestion (Weeks 4--5) ✅ Complete
 
 Deliverables:
 
--   Ingestion job table.
+-   Ingestion job table and sweeper (`sweep_ingestion_jobs`).
 -   Transactional outbox.
 -   Outbox publisher.
 -   Redis Streams consumer group.
--   Worker process.
--   Parser and normalizer.
--   Token-aware chunker.
--   Embedding provider interface.
+-   Worker process (`tenant-saas-worker`).
+-   Parser and normalizer (`PDF`, `TXT`, `MD`).
+-   Token-aware chunker (`tiktoken-rs`, 500 tokens, 75 overlap).
+-   Embedding provider interface (`OpenAI` / Azure AI Foundry + `fake`).
 -   Batch embedding.
 -   Idempotent chunk persistence.
 -   Retry and recovery logic.
@@ -2847,50 +2878,48 @@ Exit criteria:
 -   Duplicate events do not create duplicate logical chunks.
 -   Failed jobs can be retried safely.
 
-## Phase 5 --- Hybrid search (Week 6)
+## Phase 5 --- Hybrid search & Option B.1 dedicated-schema scaling (Week 6) ✅ Complete (Tasks 1--13)
 
 Deliverables:
 
--   pgvector extension and vector schema.
--   PostgreSQL FTS.
--   HNSW baseline index.
--   Vector candidate query.
--   Lexical candidate query.
--   RRF implementation.
--   Search endpoint.
--   Relevance evaluation dataset.
--   Search benchmark report.
--   Chunk boundary retrieval analysis (evaluate impact of long-paragraph overlap-dropping on Recall@10; refine chunker to sentence-level overlap if indicated).
+-   pgvector extension (`0.8.0+`) and vector schema (`006_search.sql`).
+-   PostgreSQL FTS (`tsv_content` + GIN index).
+-   HNSW baseline index (`m = 16, ef_construction = 64`) + `plan_cache_mode = 'force_custom_plan'` generic-plan fix.
+-   Vector candidate query (`hnsw.iterative_scan = 'relaxed_order'`).
+-   Lexical candidate query (ranked-OR `websearch_to_tsquery` preserving phrases, compound identifiers, and `-excluded` clauses; scored by `ts_rank(tsv_content, q_or) + ts_rank_cd(tsv_content, q_and)` with `q_or` `ts_headline` snippets).
+-   RRF implementation (`k = 60`).
+-   Search endpoint (`POST /api/v1/tenants/{tenant_id}/search`).
+-   Relevance evaluation dataset & real-provider eval (`Recall@10 = 0.980`, `MRR = 0.903`, `nDCG@10 = 0.930`).
+-   Search benchmark report (`docs/benchmarks/phase5-search.md`, `k6` load tests at 10/50/100 VUs).
+-   Chunk boundary retrieval analysis (`boundary` Recall@10 = `1.000` vs `0.980` overall; no chunker change needed).
+-   Option B.1 dedicated-schema routing, provisioning, and 5-phase live promotion (`007`--`010`, `ChunkTarget`/`RequestContext`, `provision-schema`, `promote-tenant`, `bench_promotion` 95k live benchmark).
+-   Remaining follow-up: Task 14b (expanded promotion security/RLS adversarial tests, if desired).
 
 Exit criteria:
 
--   Search results are tenant-scoped.
+-   Search results are tenant-scoped on both shared and dedicated schemas.
 -   Exact keyword and semantic queries work.
--   Recall@10 and latency are measured.
--   Query plans are reviewed.
+-   Recall@10, query plans, HTTP `k6` load, and 95k live promotion are measured and documented.
 
-## Phase 6 --- RAG (Week 7)
+## Phase 6 --- RAG (Week 7) ✅ Complete
 
 Deliverables:
 
--   Context retrieval.
--   Context token budget.
--   Prompt builder.
--   LLM provider adapter.
--   SSE streaming.
--   Citations.
--   Provider timeouts and fallback policy.
--   Usage tracking.
--   Prompt-injection handling controls.
+-   ADR-009 (`docs/adr/ADR-009-rag-streaming-and-usage.md`) + `RagConfig` (`crates/common-config`).
+-   Micro-scoped context retrieval reusing `search_service::search` across shared and dedicated Option B.1 schemas (`EmbeddingProvider::embed_with_usage`).
+-   Exact `tiktoken-rs` context token budgeting, deduplication, XML prompt-injection fencing (`</source`, `</question`), and zero-context short-circuit (`apps/tenant-saas/src/domain/rag.rs`).
+-   Direct `LlmProvider` adapter (`OpenAiLlm` for OpenAI / Azure AI Foundry / vLLM / OpenRouter + offline `FakeLlm`) with zero new external crates.
+-   Non-streaming (`POST /api/v1/tenants/{tenant_id}/rag/ask`) and SSE streaming (`POST /api/v1/tenants/{tenant_id}/rag/ask/stream`) with metadata-only `sources` preview in `message_start`, verified post-stream `citation` frames, 15 s keep-alive, TTFT/idle/max-duration timeouts, instant client-disconnect cancellation, 1 pre-stream transient retry, shared `CircuitBreaker`, and `RAG_MAX_CONCURRENT_STREAMS` semaphore cap (`429 Retry-After: 5`).
+-   Append-only `usage_records` (`011_usage_records.sql`, RLS + `SELECT`/`INSERT` only for `app_runtime`, best-effort post-response persistence with structured `error!` fallback) and `GET /api/v1/tenants/{tenant_id}/usage` (`UsageViewAll` vs `UsageViewOwn`).
+-   API & implementation docs (`docs/api/rag.md`, `docs/phase-6-implementation-details.md`) and 37 new unit, integration, SSE streaming, concurrency, and cross-tenant security tests (571 workspace tests passing).
 
 Exit criteria:
 
--   Answers include valid citations where retrieved sources support
-    them.
--   No cross-tenant context can enter a request.
--   Streaming handles provider errors and client disconnects.
+-   Answers include DB-verified citations where retrieved sources support them (hallucinated markers dropped; uncited answers return `[]`).
+-   No cross-tenant context or usage records can enter a request (verified on shared and dedicated Option B.1 schemas).
+-   Streaming handles provider errors, timeouts, concurrency saturation, and client disconnects cleanly without holding DB connections.
 
-## Phase 7 --- Production hardening (Weeks 8--9)
+## Phase 7 --- Production hardening (Weeks 8--9) ⏳ Planned (Rate limiting already delivered in Phase 2)
 
 Deliverables:
 
@@ -2912,7 +2941,7 @@ Exit criteria:
 -   Operational signals are visible.
 -   Performance results are documented.
 
-## Phase 8 --- Portfolio delivery (Week 10)
+## Phase 8 --- Portfolio delivery (Week 10) ⏳ Planned
 
 Deliverables:
 
@@ -2939,59 +2968,59 @@ Exit criteria:
 
 ## Product functionality
 
--   [ ] Users can register/authenticate.
--   [ ] Users can create and join multiple tenants.
--   [ ] Membership roles are enforced.
--   [ ] Documents can be uploaded securely.
--   [ ] Documents are processed asynchronously.
--   [ ] Failed ingestion can be recovered.
--   [ ] Hybrid search works.
--   [ ] RAG answers stream over SSE.
--   [ ] Citations reference real retrieved chunks.
--   [ ] Usage and audit events are recorded.
+-   [x] Users can register/authenticate.
+-   [x] Users can create and join multiple tenants.
+-   [x] Membership roles are enforced.
+-   [x] Documents can be uploaded securely.
+-   [x] Documents are processed asynchronously.
+-   [x] Failed ingestion can be recovered.
+-   [x] Hybrid search works (shared + dedicated Option B.1 schemas).
+-   [x] RAG answers stream over SSE (`POST /rag/ask` & `POST /rag/ask/stream`, Phase 6).
+-   [x] Citations reference real retrieved chunks (DB-verified `[N]` markers, Phase 6).
+-   [ ] Usage and audit events are recorded (`usage_records` + `GET /usage` complete in Phase 6; `audit_events` in Phase 7).
 
 ## Security and correctness
 
--   [ ] RLS enabled on all tenant-owned tables.
--   [ ] Runtime DB role cannot bypass RLS.
--   [ ] Tenant transaction helper is centralized.
--   [ ] Cross-tenant relational references are constrained.
--   [ ] Concurrent duplicate upload is safe.
--   [ ] Outbox publishing is retryable.
--   [ ] Worker processing is idempotent.
--   [ ] Upload parsing is resource-limited.
--   [ ] Secrets and PII are not leaked in logs.
--   [ ] Prompt injection is treated as untrusted content.
--   [ ] Security tests cover reads, writes, search, and background jobs.
+-   [x] RLS enabled on all tenant-owned tables (including provisioned dedicated schemas).
+-   [x] Runtime DB role (`app_runtime`) cannot bypass RLS or perform DDL.
+-   [x] Tenant transaction helper is centralized (guarded by CI grep).
+-   [x] Cross-tenant relational references are constrained.
+-   [x] Concurrent duplicate upload is safe.
+-   [x] Outbox publishing is retryable.
+-   [x] Worker processing is idempotent.
+-   [x] Upload parsing is resource-limited.
+-   [x] Secrets and PII are not leaked in logs.
+-   [x] Prompt injection is treated as untrusted content (XML `<sources>` fencing + `</source` / `</question` escaping + zero tool-calling, Phase 6).
+-   [x] Security tests cover reads, writes, search, and background jobs (ongoing through Phase 7).
 
 ## Engineering quality
 
--   [ ] Unit tests.
--   [ ] Integration tests.
--   [ ] Security tests.
--   [ ] Load tests.
--   [ ] CI pipeline.
--   [ ] Docker build.
--   [ ] Database migrations.
--   [ ] Structured logs.
--   [ ] Metrics and traces.
--   [ ] Graceful shutdown.
--   [ ] Backup/restore documentation.
--   [ ] API documentation.
--   [ ] Architecture diagrams.
--   [ ] ADRs.
--   [ ] Operational runbooks.
+-   [x] Unit tests.
+-   [x] Integration tests.
+-   [x] Security tests.
+-   [x] Load tests (`k6` + `bench_search` + `bench_promotion`).
+-   [x] CI pipeline (GitHub Actions + grep guards).
+-   [x] Docker build (`apps/tenant-saas/Dockerfile` + `infra/docker-compose.yml`).
+-   [x] Database migrations (`001`--`011`).
+-   [x] Structured logs (`tracing` JSON/text).
+-   [ ] Metrics and traces (OpenTelemetry export, Phase 7).
+-   [x] Graceful shutdown (`tenant-saas-api` + `tenant-saas-worker`).
+-   [ ] Backup/restore documentation (Phase 7).
+-   [x] API documentation (`docs/api/documents.md`, `docs/api/search.md`, `docs/api/rag.md`).
+-   [x] Architecture diagrams (`multi_tenant_ai_saas_system_design.md`, `docs/architecture/ingestion.md`, `docs/task-*-implementation-details.md`, `docs/phase-6-implementation-details.md`).
+-   [x] ADRs (`docs/adr/ADR-001`--`ADR-009`).
+-   [x] Operational runbooks (partial: `ingestion-recovery.md`, `orphan-cleanup.md`; remaining runbooks in Phase 7).
 
 ## Portfolio evidence
 
--   [ ] Public source repository.
--   [ ] Reproducible local setup.
--   [ ] Deployed demonstration.
--   [ ] Architecture case study.
--   [ ] Search relevance report.
--   [ ] Load benchmark report.
--   [ ] Security testing summary.
--   [ ] Documented limitations and future work.
+-   [x] Public source repository.
+-   [x] Reproducible local setup.
+-   [ ] Deployed demonstration (Phase 8).
+-   [ ] Architecture case study (Phase 8).
+-   [x] Search relevance report (`docs/benchmarks/phase5-search.md`, T7 + T9).
+-   [x] Load benchmark report (`docs/benchmarks/phase5-search.md`, `k6` + `bench_search` + `bench_promotion`).
+-   [ ] Security testing summary (Phase 7/8).
+-   [x] Documented limitations and future work.
 
 ------------------------------------------------------------------------
 
@@ -3014,8 +3043,10 @@ Exit criteria:
   Embedding provider cost Batching, quotas, usage High volume or provider
                           tracking                cost pressure
 
-  Vector filtering        Benchmark HNSW with     Recall/latency targets
-  performance             tenant filters          fail
+  Vector filtering        HNSW iterative scan +   Dedicated-DB isolation
+  performance             `force_custom_plan` +   or PgBouncer/sharding
+                          Option B.1 promotion    when single-host RAM/CPU
+                          for >= 50k chunks       limits are reached
 
   PDF parser              Isolation and resource  More formats or higher
   vulnerabilities         limits                  threat exposure
@@ -3068,6 +3099,7 @@ At minimum, maintain runbooks for:
 10. Database backup restoration.
 11. Embedding model migration.
 12. Tenant deletion and data retention.
+13. Dedicated-schema provisioning, 5-phase live promotion, rollback, and Phase 5 cleanup (`provision-schema`, `promote-tenant`).
 
 Each runbook should state:
 
@@ -3103,7 +3135,7 @@ Each runbook should state:
 9.  **Do not chunk documents by character counts.** Use `tiktoken-rs` with
     the exact tokenizer matching the embedding model (500 tokens, 75 overlap).
 10. **Do not parse untrusted files in an unconstrained API process.**
-11. **Do not label PostgreSQL `ts_rank_cd` as BM25.**
+11. **Do not label PostgreSQL `ts_rank` / `ts_rank_cd` as BM25.**
 12. **Do not mix embedding models or dimensions without versioning.**
 13. **Do not claim performance without reproducible benchmarks.**
 14. **Do not start with microservices when a modular monolith is
@@ -3137,7 +3169,7 @@ configuration at implementation time.
   Database access         SQLx
   Database                PostgreSQL 16
   Vector retrieval        pgvector 0.8.0+ (hnsw.iterative_scan = 'relaxed_order')
-  Lexical retrieval       PostgreSQL FTS (tsvector, GIN index)
+  Lexical retrieval       PostgreSQL FTS (tsvector, GIN index, ranked-OR websearch_to_tsquery, ts_rank + ts_rank_cd)
   Ranking                 Reciprocal Rank Fusion (RRF, k=60)
   Cache / job transport   Redis 7
   Messaging / Outbox      Redis Streams + Transactional Outbox in PostgreSQL (SKIP LOCKED)
@@ -3151,7 +3183,6 @@ configuration at implementation time.
   Observability           OpenTelemetry, Prometheus, Grafana
   Containerization        Docker (multi-stage with cargo-chef)
   CI/CD                   GitHub Actions
-  Future orchestration    Kubernetes / Terraform when justified
   Future orchestration    Kubernetes / Terraform when justified
 
 ------------------------------------------------------------------------

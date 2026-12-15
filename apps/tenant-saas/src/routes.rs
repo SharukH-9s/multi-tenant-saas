@@ -26,7 +26,9 @@ fn api_v1(state: &AppState) -> Router<AppState> {
     let tenant_sub = handlers::members::router()
         .merge(handlers::invitations::tenant_invitations_router())
         .merge(handlers::documents::router(state))
-        .merge(handlers::search::router());
+        .merge(handlers::search::router())
+        .merge(handlers::rag::router())
+        .merge(handlers::usage::router());
 
     Router::new()
         .nest("/auth", handlers::auth::router())

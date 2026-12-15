@@ -8,6 +8,7 @@ pub mod membership_service;
 pub mod object_key;
 pub mod promotion_service;
 pub mod provision_service;
+pub mod rag_service;
 pub mod rate_limiter;
 pub mod search_service;
 pub mod storage_reconciler;

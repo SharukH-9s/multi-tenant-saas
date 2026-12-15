@@ -185,10 +185,49 @@ impl TestApp {
         })
     }
 
+    /// Replaces the app's `AppState` and rebuilds its router (e.g. to swap in a
+    /// scripted LLM or custom stream concurrency cap).
+    pub fn with_state(mut self, state: AppState) -> Self {
+        self.router = build_router(state.clone());
+        self.state = state;
+        self
+    }
+
     /// Adds test-only routes that share this app's state (and so its database).
     pub fn with_routes(mut self, routes: Router<AppState>) -> Self {
         self.router = self.router.merge(routes.with_state(self.state.clone()));
         self
+    }
+
+    /// Sends a request and returns the raw Axum `Response` without buffering the
+    /// body — needed for incremental SSE streaming and client-disconnect tests.
+    pub async fn request_response(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+        bearer: Option<&str>,
+    ) -> axum::response::Response {
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("x-forwarded-for", format!("{}, 10.0.0.1", self.client_ip));
+        if let Some(token) = bearer {
+            builder = builder.header("authorization", format!("Bearer {token}"));
+        }
+        let request = match body {
+            Some(json) => builder
+                .header("content-type", "application/json")
+                .body(Body::from(json.to_string())),
+            None => builder.body(Body::empty()),
+        }
+        .expect("valid request");
+
+        self.router
+            .clone()
+            .oneshot(request)
+            .await
+            .expect("router is infallible")
     }
 
     /// POSTs a raw string body with a JSON content type, for malformed-input tests.

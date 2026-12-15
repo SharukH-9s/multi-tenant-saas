@@ -1,3 +1,4 @@
+use std::fmt;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -9,7 +10,7 @@ pub enum ConfigError {
     Validation(String, String),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct AppConfig {
     pub app: AppSettings,
     pub database: DatabaseConfig,
@@ -18,6 +19,7 @@ pub struct AppConfig {
     pub auth: AuthConfig,
     pub ingestion: IngestionConfig,
     pub search: SearchConfig,
+    pub rag: RagConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -365,6 +367,198 @@ impl SearchConfig {
     }
 }
 
+#[derive(Clone, PartialEq)]
+pub struct RagConfig {
+    pub provider: String,
+    pub base_url: Option<String>,
+    pub api_key: Option<String>,
+    pub api_version: Option<String>,
+    pub model: String,
+    pub question_max_chars: usize,
+    pub default_top_k: usize,
+    pub max_top_k: usize,
+    pub max_context_tokens: usize,
+    pub max_output_tokens: u32,
+    /// `None` omits `temperature` from the LLM request (required by models that
+    /// only accept their built-in default, e.g. GPT-5+/GPT-6+/reasoning models).
+    pub temperature: Option<f32>,
+    pub llm_timeout_secs: u64,
+    pub stream_ttft_timeout_secs: u64,
+    pub stream_idle_timeout_secs: u64,
+    pub stream_max_duration_secs: u64,
+    pub max_concurrent_streams: usize,
+    pub input_cost_per_1m_usd: f64,
+    pub output_cost_per_1m_usd: f64,
+    pub embed_cost_per_1m_usd: f64,
+}
+
+impl fmt::Debug for RagConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RagConfig")
+            .field("provider", &self.provider)
+            .field("base_url", &self.base_url)
+            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .field("api_version", &self.api_version)
+            .field("model", &self.model)
+            .field("question_max_chars", &self.question_max_chars)
+            .field("default_top_k", &self.default_top_k)
+            .field("max_top_k", &self.max_top_k)
+            .field("max_context_tokens", &self.max_context_tokens)
+            .field("max_output_tokens", &self.max_output_tokens)
+            .field("temperature", &self.temperature)
+            .field("llm_timeout_secs", &self.llm_timeout_secs)
+            .field("stream_ttft_timeout_secs", &self.stream_ttft_timeout_secs)
+            .field("stream_idle_timeout_secs", &self.stream_idle_timeout_secs)
+            .field("stream_max_duration_secs", &self.stream_max_duration_secs)
+            .field("max_concurrent_streams", &self.max_concurrent_streams)
+            .field("input_cost_per_1m_usd", &self.input_cost_per_1m_usd)
+            .field("output_cost_per_1m_usd", &self.output_cost_per_1m_usd)
+            .field("embed_cost_per_1m_usd", &self.embed_cost_per_1m_usd)
+            .finish()
+    }
+}
+
+impl Default for RagConfig {
+    fn default() -> Self {
+        Self {
+            provider: "fake".into(),
+            base_url: None,
+            api_key: None,
+            api_version: None,
+            model: "gpt-4o-mini".into(),
+            question_max_chars: 2000,
+            default_top_k: 8,
+            max_top_k: 20,
+            max_context_tokens: 3000,
+            max_output_tokens: 800,
+            temperature: Some(0.1),
+            llm_timeout_secs: 25,
+            stream_ttft_timeout_secs: 15,
+            stream_idle_timeout_secs: 20,
+            stream_max_duration_secs: 120,
+            max_concurrent_streams: 64,
+            input_cost_per_1m_usd: 0.0,
+            output_cost_per_1m_usd: 0.0,
+            embed_cost_per_1m_usd: 0.0,
+        }
+    }
+}
+
+impl RagConfig {
+    pub fn validate(&self, search_max_limit: usize) -> Result<(), ConfigError> {
+        match self.provider.as_str() {
+            "fake" => {}
+            "openai" => {
+                if self
+                    .api_key
+                    .as_deref()
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .is_empty()
+                {
+                    return Err(ConfigError::Validation(
+                        "rag.api_key".into(),
+                        "LLM_API_KEY is required when LLM_PROVIDER=openai".into(),
+                    ));
+                }
+            }
+            other => {
+                return Err(ConfigError::Validation(
+                    "rag.provider".into(),
+                    format!("must be 'fake' or 'openai'; got '{other}'"),
+                ));
+            }
+        }
+        if self.model.trim().is_empty() || self.model.len() > 200 {
+            return Err(ConfigError::Validation(
+                "rag.model".into(),
+                "must be 1..=200 characters".into(),
+            ));
+        }
+        if !(1..=8000).contains(&self.question_max_chars) {
+            return Err(ConfigError::Validation(
+                "rag.question_max_chars".into(),
+                "must be between 1 and 8000".into(),
+            ));
+        }
+        if self.max_top_k == 0 || self.max_top_k > search_max_limit {
+            return Err(ConfigError::Validation(
+                "rag.max_top_k".into(),
+                format!("must be between 1 and search.max_limit ({search_max_limit})"),
+            ));
+        }
+        if self.default_top_k == 0 || self.default_top_k > self.max_top_k {
+            return Err(ConfigError::Validation(
+                "rag.default_top_k".into(),
+                format!("must be between 1 and rag.max_top_k ({})", self.max_top_k),
+            ));
+        }
+        if !(256..=64_000).contains(&self.max_context_tokens) {
+            return Err(ConfigError::Validation(
+                "rag.max_context_tokens".into(),
+                "must be between 256 and 64000".into(),
+            ));
+        }
+        if !(32..=8192).contains(&self.max_output_tokens) {
+            return Err(ConfigError::Validation(
+                "rag.max_output_tokens".into(),
+                "must be between 32 and 8192".into(),
+            ));
+        }
+        if let Some(t) = self.temperature {
+            if !t.is_finite() || !(0.0..=1.0).contains(&t) {
+                return Err(ConfigError::Validation(
+                    "rag.temperature".into(),
+                    "must be between 0.0 and 1.0 (or 'default'/'none')".into(),
+                ));
+            }
+        }
+        if !(1..=120).contains(&self.llm_timeout_secs) {
+            return Err(ConfigError::Validation(
+                "rag.llm_timeout_secs".into(),
+                "must be between 1 and 120".into(),
+            ));
+        }
+        if !(1..=120).contains(&self.stream_ttft_timeout_secs) {
+            return Err(ConfigError::Validation(
+                "rag.stream_ttft_timeout_secs".into(),
+                "must be between 1 and 120".into(),
+            ));
+        }
+        if !(1..=120).contains(&self.stream_idle_timeout_secs) {
+            return Err(ConfigError::Validation(
+                "rag.stream_idle_timeout_secs".into(),
+                "must be between 1 and 120".into(),
+            ));
+        }
+        if !(5..=600).contains(&self.stream_max_duration_secs) {
+            return Err(ConfigError::Validation(
+                "rag.stream_max_duration_secs".into(),
+                "must be between 5 and 600".into(),
+            ));
+        }
+        if !(1..=1000).contains(&self.max_concurrent_streams) {
+            return Err(ConfigError::Validation(
+                "rag.max_concurrent_streams".into(),
+                "must be between 1 and 1000".into(),
+            ));
+        }
+        for (name, val) in [
+            ("rag.input_cost_per_1m_usd", self.input_cost_per_1m_usd),
+            ("rag.output_cost_per_1m_usd", self.output_cost_per_1m_usd),
+            ("rag.embed_cost_per_1m_usd", self.embed_cost_per_1m_usd),
+        ] {
+            if !val.is_finite() || val < 0.0 {
+                return Err(ConfigError::Validation(
+                    name.into(),
+                    "must be a non-negative finite number".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 impl AppConfig {
     /// Loads configuration from the environment (and an optional `.env` file).
     pub fn load() -> Result<Self, ConfigError> {
@@ -519,6 +713,81 @@ impl AppConfig {
                 statement_timeout_ms: number(&get_env, "SEARCH_STATEMENT_TIMEOUT_MS", 5000u64)?,
                 query_max_chars: number(&get_env, "SEARCH_QUERY_MAX_CHARS", 1000usize)?,
             },
+            rag: {
+                let provider = text("LLM_PROVIDER", "fake");
+                let default_in = if provider == "openai" { 0.15 } else { 0.0 };
+                let default_out = if provider == "openai" { 0.60 } else { 0.0 };
+                let default_emb = if provider == "openai" { 0.02 } else { 0.0 };
+                RagConfig {
+                    provider,
+                    base_url: get_env("LLM_BASE_URL").filter(|s| !s.trim().is_empty()),
+                    api_key: get_env("LLM_API_KEY").filter(|s| !s.trim().is_empty()),
+                    api_version: get_env("LLM_API_VERSION").filter(|s| !s.trim().is_empty()),
+                    model: text("LLM_MODEL", "gpt-4o-mini"),
+                    question_max_chars: number(&get_env, "RAG_QUESTION_MAX_CHARS", 2000usize)?,
+                    default_top_k: number(&get_env, "RAG_DEFAULT_TOP_K", 8usize)?,
+                    max_top_k: number(&get_env, "RAG_MAX_TOP_K", 20usize)?,
+                    max_context_tokens: number(&get_env, "RAG_MAX_CONTEXT_TOKENS", 3000usize)?,
+                    max_output_tokens: number(&get_env, "RAG_MAX_OUTPUT_TOKENS", 800u32)?,
+                    temperature: match get_env("RAG_TEMPERATURE") {
+                        None => Some(0.1f32),
+                        Some(raw) => {
+                            let trimmed = raw.trim();
+                            if trimmed.is_empty() {
+                                Some(0.1f32)
+                            } else if trimmed.eq_ignore_ascii_case("default")
+                                || trimmed.eq_ignore_ascii_case("none")
+                            {
+                                None
+                            } else {
+                                let v = trimmed.parse::<f32>().map_err(|e| {
+                                    ConfigError::Validation(
+                                        "RAG_TEMPERATURE".into(),
+                                        format!("must be a float or 'default'/'none': {e}"),
+                                    )
+                                })?;
+                                Some(v)
+                            }
+                        }
+                    },
+                    llm_timeout_secs: number(&get_env, "RAG_LLM_TIMEOUT_SECS", 25u64)?,
+                    stream_ttft_timeout_secs: number(
+                        &get_env,
+                        "RAG_STREAM_TTFT_TIMEOUT_SECS",
+                        15u64,
+                    )?,
+                    stream_idle_timeout_secs: number(
+                        &get_env,
+                        "RAG_STREAM_IDLE_TIMEOUT_SECS",
+                        20u64,
+                    )?,
+                    stream_max_duration_secs: number(
+                        &get_env,
+                        "RAG_STREAM_MAX_DURATION_SECS",
+                        120u64,
+                    )?,
+                    max_concurrent_streams: number(
+                        &get_env,
+                        "RAG_MAX_CONCURRENT_STREAMS",
+                        64usize,
+                    )?,
+                    input_cost_per_1m_usd: number(
+                        &get_env,
+                        "RAG_INPUT_COST_PER_1M_USD",
+                        default_in,
+                    )?,
+                    output_cost_per_1m_usd: number(
+                        &get_env,
+                        "RAG_OUTPUT_COST_PER_1M_USD",
+                        default_out,
+                    )?,
+                    embed_cost_per_1m_usd: number(
+                        &get_env,
+                        "RAG_EMBED_COST_PER_1M_USD",
+                        default_emb,
+                    )?,
+                }
+            },
         };
 
         config.validate()?;
@@ -631,6 +900,7 @@ impl AppConfig {
         }
         self.ingestion.validate()?;
         self.search.validate()?;
+        self.rag.validate(self.search.max_limit)?;
         Ok(())
     }
 }
@@ -1192,6 +1462,58 @@ mod tests {
         env2.insert("SEARCH_QUERY_MAX_CHARS", "8001");
         assert!(
             matches!(load(&env2), Err(ConfigError::Validation(f, _)) if f == "search.query_max_chars")
+        );
+    }
+
+    #[test]
+    fn rag_defaults_are_valid_and_debug_redacts_api_key() {
+        let cfg = load(&mock_env()).unwrap();
+        assert_eq!(cfg.rag, RagConfig::default());
+
+        let mut env = mock_env();
+        env.insert("LLM_PROVIDER", "openai");
+        env.insert("LLM_API_KEY", "sk-super-secret-value");
+        let cfg = load(&env).unwrap();
+        assert_eq!(cfg.rag.provider, "openai");
+        assert!((cfg.rag.input_cost_per_1m_usd - 0.15).abs() < 1e-9);
+        let debug = format!("{:?}", cfg.rag);
+        assert!(debug.contains("[REDACTED]"), "{debug}");
+        assert!(!debug.contains("sk-super-secret-value"), "{debug}");
+    }
+
+    #[test]
+    fn rag_validation_rejects_bad_values() {
+        let mut env = mock_env();
+        env.insert("LLM_PROVIDER", "openai");
+        assert!(matches!(load(&env), Err(ConfigError::Validation(f, _)) if f == "rag.api_key"));
+
+        let mut env = mock_env();
+        env.insert("LLM_PROVIDER", "bogus");
+        assert!(matches!(load(&env), Err(ConfigError::Validation(f, _)) if f == "rag.provider"));
+
+        let mut env = mock_env();
+        env.insert("RAG_MAX_TOP_K", "51"); // exceeds search.max_limit = 50
+        assert!(matches!(load(&env), Err(ConfigError::Validation(f, _)) if f == "rag.max_top_k"));
+
+        let mut env = mock_env();
+        env.insert("RAG_DEFAULT_TOP_K", "21");
+        assert!(
+            matches!(load(&env), Err(ConfigError::Validation(f, _)) if f == "rag.default_top_k")
+        );
+
+        let mut env = mock_env();
+        env.insert("RAG_TEMPERATURE", "default");
+        let cfg = load(&env).unwrap();
+        assert_eq!(cfg.rag.temperature, None);
+
+        let mut env = mock_env();
+        env.insert("RAG_TEMPERATURE", "1.5");
+        assert!(matches!(load(&env), Err(ConfigError::Validation(f, _)) if f == "rag.temperature"));
+
+        let mut env = mock_env();
+        env.insert("RAG_MAX_CONTEXT_TOKENS", "100");
+        assert!(
+            matches!(load(&env), Err(ConfigError::Validation(f, _)) if f == "rag.max_context_tokens")
         );
     }
 }

@@ -55,6 +55,8 @@ pub struct SearchHit {
 pub struct SearchOutcome {
     pub mode: SearchMode,
     pub hits: Vec<SearchHit>,
+    /// Provider-reported embedding prompt tokens for this query, when available.
+    pub embedding_tokens: Option<u64>,
 }
 
 /// Runs the hybrid search pipeline for the given request context.
@@ -76,7 +78,8 @@ pub async fn search(
 
     // 1. Embed outside any transaction. Any failure degrades to lexical-only (S3).
     let embed_started = Instant::now();
-    let query_vec = embed_query(state, &q.text, Duration::from_millis(cfg.embed_timeout_ms)).await;
+    let (query_vec, embedding_tokens) =
+        embed_query(state, &q.text, Duration::from_millis(cfg.embed_timeout_ms)).await;
     let embed_ms = embed_started.elapsed().as_millis() as u64;
     let mode = if query_vec.is_some() {
         SearchMode::Hybrid
@@ -163,26 +166,35 @@ pub async fn search(
         "search completed"
     );
 
-    Ok(SearchOutcome { mode, hits })
+    Ok(SearchOutcome {
+        mode,
+        hits,
+        embedding_tokens,
+    })
 }
 
-/// Returns the validated query vector, or `None` after logging the failure
-/// class. Never logs the query text.
-async fn embed_query(state: &AppState, text: &str, timeout: Duration) -> Option<Vec<f32>> {
+/// Returns the validated query vector and optional token usage, or `(None, None)`
+/// after logging the failure class. Never logs the query text.
+async fn embed_query(
+    state: &AppState,
+    text: &str,
+    timeout: Duration,
+) -> (Option<Vec<f32>>, Option<u64>) {
     let embedder = &state.embedder;
-    let result = tokio::time::timeout(timeout, embedder.embed(&[text.to_string()])).await;
+    let result =
+        tokio::time::timeout(timeout, embedder.embed_with_usage(&[text.to_string()])).await;
     let reason = match result {
         Err(_) => "timeout",
         Ok(Err(_)) => "provider_error",
-        Ok(Ok(mut vectors)) => {
-            if validate_vectors(1, embedder.dim(), &vectors).is_ok() {
-                return vectors.pop();
+        Ok(Ok(mut out)) => {
+            if validate_vectors(1, embedder.dim(), &out.vectors).is_ok() {
+                return (out.vectors.pop(), out.prompt_tokens);
             }
             "invalid_vector"
         }
     };
     tracing::warn!(target: "search", reason, "query embedding failed; using lexical-only search");
-    None
+    (None, None)
 }
 
 fn meta_u32(metadata: &serde_json::Value, key: &str) -> Option<u32> {

@@ -8,7 +8,7 @@
 use async_trait::async_trait;
 use sha2::{Digest, Sha256};
 
-use super::embedding::{EmbeddingError, EmbeddingProvider};
+use super::embedding::{EmbedOutput, EmbeddingError, EmbeddingProvider};
 
 pub struct FakeEmbedder {
     model: String,
@@ -68,6 +68,18 @@ impl EmbeddingProvider for FakeEmbedder {
     #[allow(clippy::chunks_exact_to_as_chunks)]
     async fn embed(&self, inputs: &[String]) -> Result<Vec<Vec<f32>>, EmbeddingError> {
         Ok(inputs.iter().map(|t| self.vector(t)).collect())
+    }
+
+    async fn embed_with_usage(&self, inputs: &[String]) -> Result<EmbedOutput, EmbeddingError> {
+        let vectors = self.embed(inputs).await?;
+        let prompt_tokens: u64 = inputs
+            .iter()
+            .map(|s| s.split_whitespace().count().max(1) as u64)
+            .sum();
+        Ok(EmbedOutput {
+            vectors,
+            prompt_tokens: Some(prompt_tokens),
+        })
     }
 }
 

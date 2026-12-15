@@ -8,6 +8,7 @@
 pub mod chunk;
 pub mod document;
 pub mod ingestion;
+pub mod rag;
 pub mod search;
 pub mod tenant;
 pub mod user;
