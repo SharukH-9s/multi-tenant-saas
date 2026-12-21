@@ -23,3 +23,8 @@
 .DS_Store
 Thumbs.db
 
+# Real E2E runtime logs, local tokens/state, and generated binary corpus
+tests/real_e2e/state/
+tests/real_e2e/corpus/
+
+
