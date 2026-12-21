@@ -1,5 +1,12 @@
 # Phase 5: Hybrid Search Implementation Plan
 
+> **Status: ✅ Complete & Hardened (2026-12-16)**  
+> This document is the original baseline plan for Tasks 1–8 (`006_search.sql`). Phase 5 was subsequently extended with Option B.1 dedicated-schema scaling (Tasks 9–13, `007`–`010`) and hardened in migrations `013`–`015`:
+> - **Migrations `013`–`015`:** global `tenants_dedicated_schema_unique`, column-level `tenants` grants for `app_runtime`, physical single-tenant `CHECK`, `PARALLEL SAFE` RLS helpers (`014`), and GIN-enabled 2-stage adaptive ranked-OR `public.lexical_search_chunks` (`015`).
+> - **Operator CLI:** `provision-schema` was retired; `promote-tenant` is the sole Option B.1 CLI (Phases 0–4 with deferred GIN + lock-free Phase 1c catch-up, `--status`, `--fence`/`--unfence`, zero-data-loss reverse-sync `--rollback`, and Phase 5 `--cleanup [--dry-run | --reindex-public]`).
+> - **Search & RAG:** pure `domain::search::build_ranked_or_query`, pure-negation short-circuit (`[]`), RAG `SearchOptions { include_snippets: false }` skipping `ts_headline`, `.persistent(target.is_shared())` cache protection, and `plan_cache_mode = 'force_custom_plan'`.
+> - **Current source of truth:** [`docs/adr/ADR-008-hybrid-search.md`](../adr/ADR-008-hybrid-search.md), [`docs/architecture/search.md`](../architecture/search.md), [`docs/benchmarks/phase5-search.md`](../benchmarks/phase5-search.md), [`docs/runbooks/search-indexes.md`](../runbooks/search-indexes.md), and [`docs/runbooks/tenant-promotion.md`](../runbooks/tenant-promotion.md).
+
 > Source of truth: `multi_tenant_ai_saas_system_design.md` §9.1, §9.2, §11, §13.5, §17, §19.5, §23 (Phase 5).
 > Builds on: Phases 1–4 (all complete; Phase 4 = commit `35e7e5b`).
 > Budget: Week 6, about 30–35 focused hours.

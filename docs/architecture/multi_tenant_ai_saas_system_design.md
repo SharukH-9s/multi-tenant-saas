@@ -552,7 +552,7 @@ portfolio-engine/
 │   └── tenant-saas/
 │       ├── Cargo.toml
 │       ├── Dockerfile
-│       ├── migrations/                 # 001_foundation.sql .. 010_provision_schema_ddl_only.sql
+│       ├── migrations/                 # 001_foundation.sql .. 015_lexical_search_gin_fn.sql
 │       └── src/
 │           ├── main.rs                 # tenant-saas-api binary
 │           ├── lib.rs
@@ -561,16 +561,15 @@ portfolio-engine/
 │           ├── routes.rs
 │           ├── bin/
 │           │   ├── worker.rs           # tenant-saas-worker binary
-│           │   ├── provision.rs        # provision-schema operator CLI (db_owner)
-│           │   └── promote.rs          # promote-tenant operator CLI (db_owner)
+│           │   └── promote.rs          # promote-tenant operator CLI (db_owner; sole Option B.1 CLI)
 │           ├── auth/                   # extractors, request_context, tenant_resolver, client_ip
-│           ├── handlers/               # auth, tenants, members, invitations, documents, search, health
-│           ├── domain/                 # chunk (ChunkTarget/ValidatedSchema), document, ingestion, search, tenant, user
-│           ├── services/               # auth, tenant, membership, document, ingestion, search, provision, promotion, rate_limiter, circuit_breaker, storage_reconciler, upload_validator, object_key
-│           ├── repositories/           # user, tenant, membership, document, chunk, ingestion, outbox, refresh_token, search, db_error
+│           ├── handlers/               # auth, tenants, members, invitations, documents, search, rag, usage, audit, metrics, health
+│           ├── domain/                 # audit, chunk (ChunkTarget/ValidatedSchema), document, ingestion, quota, rag, search, tenant, user
+│           ├── services/               # auth, tenant, membership, document, ingestion, search, rag, audit, provision, promotion, embedding_cache, stream_slots, rate_limiter, circuit_breaker, storage_reconciler, upload_validator, object_key
+│           ├── repositories/           # user, tenant, membership, document, chunk, ingestion, outbox, refresh_token, search, usage, audit, db_error
 │           ├── ingestion/              # parser, normalize, chunker
 │           ├── workers/                # supervisor, outbox_publisher, ingestion_consumer, sweeper
-│           └── ai/                     # embedding, openai, fake
+│           └── ai/                     # embedding, openai, fake, llm, openai_llm, fake_llm
 │
 ├── infra/
 │   ├── docker-compose.yml              # pgvector/pgvector:0.8.0-pg16 (shm_size: 2gb), redis:7-alpine, pgsty/silo (MinIO)
@@ -1270,7 +1269,7 @@ document content, or sensitive prompt content.
 
 ## 9.1 Baseline indexes
 
-Implemented indexes (migrations `003`, `004`, `006`, `007`, `009`/`010`):
+Implemented indexes (migrations `003`, `004`, `006`, `007`, `009`/`010`, `013`):
 
 ``` sql
 -- documents (003_documents.sql)
@@ -1280,9 +1279,9 @@ ON documents (tenant_id, created_at DESC, id DESC) WHERE deleted_at IS NULL;
 CREATE INDEX documents_tenant_status_idx
 ON documents (tenant_id, status, created_at DESC, id DESC) WHERE deleted_at IS NULL;
 
--- tenants dedicated-schema lookup (007_tenant_dedicated_schema.sql)
-CREATE INDEX tenants_dedicated_schema_idx
-ON tenants (id) WHERE dedicated_schema IS NOT NULL;
+-- tenants dedicated-schema global uniqueness (013_harden_dedicated_schema.sql)
+CREATE UNIQUE INDEX tenants_dedicated_schema_unique
+ON tenants (dedicated_schema) WHERE dedicated_schema IS NOT NULL;
 
 -- public.document_chunks (004_ingestion.sql + 006_search.sql)
 -- Leading (tenant_id, document_id) also serves per-document chunk lookups.
@@ -1670,30 +1669,44 @@ functions. They are not BM25.
 The initial release uses PostgreSQL FTS plus pgvector, fused through
 RRF. This is simpler to operate and provides a strong baseline.
 
-Lexical candidate retrieval (`repositories/search_repo.rs`) uses
-**ranked-OR** semantics rather than strict AND:
+Lexical candidate retrieval (`repositories/search_repo.rs` →
+`public.lexical_search_chunks`, migration `015`) uses **2-stage adaptive
+ranked-OR** semantics rather than strict AND:
 
--   `build_ranked_or_query` splits the raw query into deduplicated
-    positive clauses (joined with `" OR "` for `q_or` and `" "` for
-    `q_and`) and `-excluded` clauses (`q_neg`), while preserving quoted
-    phrases (`"..."`) and compound tokens (`SKU-4471`), and ignoring
-    bare `OR` tokens and standalone separator dashes (e.g.,
-    `"Handbook - Annual Leave"`).
+-   `domain::search::build_ranked_or_query` (pure, computed once per
+    request) splits the raw query into deduplicated positive clauses
+    (joined with `" OR "` for `q_or` and `" "` for `q_and`) and
+    `-excluded` clauses (`q_neg`), while preserving quoted phrases
+    (`"..."`) and compound tokens (`SKU-4471`), stripping embedded
+    mid-word quotes (`12" pipe`), ignoring bare `OR` tokens and
+    standalone separator dashes (`"Handbook - Annual Leave"`), and
+    returning `[]` on pure-negation queries (`"-sick"`, `"the and -sick"`).
 -   PostgreSQL `websearch_to_tsquery('english', ...)` performs stemming,
     stop-word removal, and error-free parsing on each rewritten input.
-    Candidate matching evaluates `tsv_content @@ q_or` (or
-    `tsv_content @@ (q_or && q_neg)` when exclusions are present) so
-    natural-language, paraphrase, multi-chunk, and RAG questions match
-    even when not every query word appears in the same chunk.
--   Candidates are ranked by
-    `ts_rank(tsv_content, q_or) + ts_rank_cd(tsv_content, q_and)`:
-    `ts_rank` on `q_or` rewards distinct-term coverage with sublinear
-    term-frequency dampening (avoiding `ts_rank_cd`'s linear
-    single-term blowup on pure OR queries), while `ts_rank_cd` on
-    `q_and` adds a cover-density proximity bonus when all positive terms
-    appear in the same chunk.
--   Hydration passes `q_or` to `ts_headline` so snippets center on the
-    matched terms even for partial-match or vector-only hits.
+-   **Stage 1 (Strict-AND via GIN + `ts_rank_cd`):** matches chunks
+    containing every positive clause (`tsv_content @@ q_and`) via
+    `document_chunks_tsv_idx` ordered by `ts_rank_cd(tsv_content, q_and)
+    DESC, c.id`. Single-token/identifier queries (`SKU-1000`) and
+    selective multi-word queries that already fill `limit` return here in
+    `~0.3–2 ms`.
+-   **Stage 2 (Ranked-OR fallback via `ts_rank(..., 32)`):** runs only
+    when Stage 1 returns fewer than `limit` rows on a multi-clause query,
+    appending non-AND partial matches ordered by
+    `ts_rank(tsv_content, q_or, 32) DESC, c.id` (length-normalized
+    distinct-term coverage in `[0, 1)` without running `ts_rank_cd` over
+    tens of thousands of non-AND rows).
+-   `public.lexical_search_chunks` (migration `015`, narrow
+    `SECURITY DEFINER` helper modeled on `tenant_member_directory`) fails
+    closed on `public.app_tenant_id()` + schema ownership and returns
+    only chunk UUIDs — unlocking `document_chunks_tsv_idx` (GIN) under
+    PostgreSQL 16 RLS (`ts_match_vq` has `proleakproof = false`) and
+    using one static `.persistent(true)` call across all schemas.
+    Migration `014` additionally marks `app_tenant_id()` /
+    `app_user_id()` as `PARALLEL SAFE`.
+-   Hydration passes `q_or` to `ts_headline` for Search API requests so
+    snippets center on matched terms; Phase 6 RAG passes
+    `SearchOptions { include_snippets: false }` to skip `ts_headline()`
+    CPU work completely (15×–41× lower P95 hydration latency at 100k).
 
 If genuine BM25 is a hard requirement later, evaluate an
 extension/search engine such as ParadeDB or a dedicated search service.
@@ -1736,9 +1749,9 @@ Implemented search queries (`repositories/search_repo.rs`) enforce:
 -   Parameterized query values for all user inputs; table routing uses only validated `ChunkTarget` identifiers (`public.document_chunks` or `tenant_<suffix>.document_chunks`, regex `^tenant_[a-z0-9_]{1,56}$`).
 -   Explicit schema-qualified join `JOIN public.documents d` so dedicated-schema chunk tables still join `public.documents` safely while keeping `search_path = public`.
 -   Tenant RLS plus explicit `tenant_id = $1` filtering, and `d.deleted_at IS NULL` exclusion during hydration.
--   Safe `document_ids` filter via separate unfiltered vs `ANY($n)` SQL statements (and separate negated vs non-negated lexical statements) with literal `LIMIT`, constant-folded `websearch_to_tsquery` inputs, and `plan_cache_mode = 'force_custom_plan'` to preserve GIN / tenant-B-tree index selection and avoid PostgreSQL generic-plan HNSW regressions.
--   Ranked-OR lexical matching (`tsv_content @@ q_or`, or `q_or && q_neg` with `-excluded` clauses) preserving quoted phrases and compound identifiers (`SKU-4471`), with `ts_headline(..., q_or)` for partial-match snippet extraction.
--   Internal fields (`object_key`, full `content`) excluded from API response DTOs; deterministic tie-breaking by `(distance, id)` and `(ts_rank(tsv_content, q_or) + ts_rank_cd(tsv_content, q_and) DESC, id)`.
+-   Safe `document_ids` filter via separate unfiltered vs `ANY($n)` SQL statements with bound `LIMIT $n`, `.persistent(target.is_shared())` on dynamic dedicated-schema queries (preventing SQLx statement-cache churn), and `plan_cache_mode = 'force_custom_plan'` to preserve HNSW index selection and avoid PostgreSQL generic-plan regressions.
+-   2-stage adaptive ranked-OR lexical matching via `public.lexical_search_chunks` (migration `015`, GIN-enabled under PG 16 RLS, static `.persistent(true)` call across all schemas) preserving quoted phrases and compound identifiers (`SKU-4471`), returning `[]` on pure-negation queries, with `ts_headline(..., q_or)` for Search API snippets and `include_snippets = false` for RAG.
+-   Internal fields (`object_key`, full `content`) excluded from API response DTOs; deterministic tie-breaking by `(distance, id)` and `(rank DESC, id)`.
 -   Verified with `EXPLAIN (ANALYZE, BUFFERS)` and `bench_search` (`docs/benchmarks/phase5-search.md`).
 
 ## 11.7 Search relevance evaluation
@@ -2585,10 +2598,9 @@ Runtime binaries in `apps/tenant-saas`:
 -   `tenant-saas-api` (`src/main.rs`) --- HTTP API server (`app_runtime`).
 -   `tenant-saas-worker` (`src/bin/worker.rs`) --- ingestion consumer, outbox publisher, sweeper, and storage reconciler (`app_runtime`).
 
-One-shot `db_owner` operator CLIs (never embedded in runtime containers):
+One-shot `db_owner` operator CLI (never embedded in runtime containers):
 
--   `provision-schema` (`src/bin/provision.rs`) --- provisions an empty dedicated schema (`provision_service.rs`).
--   `promote-tenant` (`src/bin/promote.rs`) --- runs the 5-phase live promotion, rollback, and Phase 5 deferred cleanup (`promotion_service.rs`).
+-   `promote-tenant` (`src/bin/promote.rs`) --- sole Option B.1 lifecycle CLI covering empty/live 5-phase promotion, `--status`, emergency `--fence`/`--unfence`, zero-data-loss `--rollback`, and Phase 5 `--cleanup [--dry-run | --reindex-public]` (`promotion_service.rs`).
 
 Benchmark binaries in `tests/` (`seed_search`, `bench_search`, `bench_promotion`) never ship.
 
@@ -2886,14 +2898,14 @@ Deliverables:
 -   PostgreSQL FTS (`tsv_content` + GIN index).
 -   HNSW baseline index (`m = 16, ef_construction = 64`) + `plan_cache_mode = 'force_custom_plan'` generic-plan fix.
 -   Vector candidate query (`hnsw.iterative_scan = 'relaxed_order'`).
--   Lexical candidate query (ranked-OR `websearch_to_tsquery` preserving phrases, compound identifiers, and `-excluded` clauses; scored by `ts_rank(tsv_content, q_or) + ts_rank_cd(tsv_content, q_and)` with `q_or` `ts_headline` snippets).
+-   Lexical candidate query (2-stage adaptive ranked-OR `websearch_to_tsquery` via `public.lexical_search_chunks` in migration `015` + `PARALLEL SAFE` RLS helpers in migration `014`: Stage 1 strict-AND via GIN + `ts_rank_cd`, Stage 2 ranked-OR fallback via `ts_rank(..., 32)`, returning `[]` on pure negation, with `q_or` `ts_headline` snippets for Search API and `include_snippets = false` for RAG).
 -   RRF implementation (`k = 60`).
 -   Search endpoint (`POST /api/v1/tenants/{tenant_id}/search`).
--   Relevance evaluation dataset & real-provider eval (`Recall@10 = 0.980`, `MRR = 0.903`, `nDCG@10 = 0.930`).
--   Search benchmark report (`docs/benchmarks/phase5-search.md`, `k6` load tests at 10/50/100 VUs).
--   Chunk boundary retrieval analysis (`boundary` Recall@10 = `1.000` vs `0.980` overall; no chunker change needed).
--   Option B.1 dedicated-schema routing, provisioning, and 5-phase live promotion (`007`--`010`, `ChunkTarget`/`RequestContext`, `provision-schema`, `promote-tenant`, `bench_promotion` 95k live benchmark).
--   Remaining follow-up: Task 14b (expanded promotion security/RLS adversarial tests, if desired).
+-   Relevance evaluation dataset & real-provider eval (`openai / text-embedding-3-small`: Hybrid `Recall@5 = 1.000`, `Recall@10 = 1.000`, `MRR = 0.944`, `nDCG@10 = 0.957`; fixed `ndcg_at` double-counting).
+-   Search benchmark report (`docs/benchmarks/phase5-search.md`, 100k `bench_search` + `k6` load tests at 10/50/100 VUs including 8–12 word NL queries).
+-   Chunk boundary retrieval analysis (`boundary` Recall@10 = `1.000`, MRR = `1.000`; no chunker change needed).
+-   Option B.1 dedicated-schema routing, provisioning, and hardened 5-phase live promotion (`007`--`010`, `013`--`015`, `ChunkTarget`/`RequestContext`, unified `promote-tenant` CLI with `--fence`/`--unfence`/`--reindex-public` (`REINDEX CONCURRENTLY` before `VACUUM`), `tenants_dedicated_schema_unique`, column-level `tenants` grants, physical single-tenant `CHECK`, Phase 1b concurrent GIN+HNSW, Phase 1c lock-free catch-up, two-statement MVCC advisory lock in `acquire_chunk_write_target`, zero-data-loss reverse-sync `--rollback`, and 95k live benchmark with `472 ms` cutover pause and `783 MB → 39 MB` public HNSW reclaim).
+-   Task 14b adversarial promotion security suite (`tests/security/promotion_adversarial.rs`) + parallel-RLS (`rls_policies.rs`) and `lexical_search_chunks` adversarial isolation tests (`cross_tenant_search.rs`) complete.
 
 Exit criteria:
 
@@ -2906,12 +2918,12 @@ Exit criteria:
 Deliverables:
 
 -   ADR-009 (`docs/adr/ADR-009-rag-streaming-and-usage.md`) + `RagConfig` (`crates/common-config`).
--   Micro-scoped context retrieval reusing `search_service::search` across shared and dedicated Option B.1 schemas (`EmbeddingProvider::embed_with_usage`).
+-   Micro-scoped context retrieval reusing `search_service::search_with_options(..., SearchOptions { include_snippets: false })` across shared and dedicated Option B.1 schemas (`EmbeddingProvider::embed_with_usage`, skipping `ts_headline` CPU work).
 -   Exact `tiktoken-rs` context token budgeting, deduplication, XML prompt-injection fencing (`</source`, `</question`), and zero-context short-circuit (`apps/tenant-saas/src/domain/rag.rs`).
 -   Direct `LlmProvider` adapter (`OpenAiLlm` for OpenAI / Azure AI Foundry / vLLM / OpenRouter + offline `FakeLlm`) with zero new external crates.
 -   Non-streaming (`POST /api/v1/tenants/{tenant_id}/rag/ask`) and SSE streaming (`POST /api/v1/tenants/{tenant_id}/rag/ask/stream`) with metadata-only `sources` preview in `message_start`, verified post-stream `citation` frames, 15 s keep-alive, TTFT/idle/max-duration timeouts, instant client-disconnect cancellation, 1 pre-stream transient retry, shared `CircuitBreaker`, and `RAG_MAX_CONCURRENT_STREAMS` semaphore cap (`429 Retry-After: 5`).
 -   Append-only `usage_records` (`011_usage_records.sql`, RLS + `SELECT`/`INSERT` only for `app_runtime`, best-effort post-response persistence with structured `error!` fallback) and `GET /api/v1/tenants/{tenant_id}/usage` (`UsageViewAll` vs `UsageViewOwn`).
--   API & implementation docs (`docs/api/rag.md`, `docs/phase-6-implementation-details.md`) and 37 new unit, integration, SSE streaming, concurrency, and cross-tenant security tests (571 workspace tests passing).
+-   API & implementation docs (`docs/api/rag.md`, `phase-6-implementation_plan.md`) and 37 new unit, integration, SSE streaming, concurrency, and cross-tenant security tests (633 workspace tests passing after Phase 5–7 hardening).
 
 Exit criteria:
 
@@ -2919,27 +2931,25 @@ Exit criteria:
 -   No cross-tenant context or usage records can enter a request (verified on shared and dedicated Option B.1 schemas).
 -   Streaming handles provider errors, timeouts, concurrency saturation, and client disconnects cleanly without holding DB connections.
 
-## Phase 7 --- Production hardening (Weeks 8--9) ⏳ Planned (Rate limiting already delivered in Phase 2)
+## Phase 7 --- Production hardening (Weeks 8--9) ✅ Complete
 
 Deliverables:
 
--   Rate limiting.
--   Quotas.
--   Audit events.
--   OpenTelemetry traces/metrics.
--   Dashboards and alerts.
--   Security tests.
--   Load tests.
--   Graceful shutdown.
--   Backup and restore procedure.
--   Failure-injection tests.
+-   Per-tenant Redis token-bucket rate limiting (`upload`, `search`, `rag`) with plan multipliers, `X-RateLimit-*` / `Retry-After` headers, conservative 25% local fallback on Redis outage, and per-tenant SSE stream caps (`TenantStreamSlots`).
+-   Pure plan quotas (`domain/quota.rs`) enforcing document count, stored bytes, and monthly UTC AI token/USD caps (`AppError::QuotaExceeded` → `429 RATE_LIMITED`).
+-   Append-only `audit_logs` (`012_audit_logs.sql`, RLS `ENABLE` without `FORCE`, `SELECT/INSERT`-only runtime grants), `Permission::AuditView`, allowlisted metadata (`domain/audit.rs`), lifecycle hooks, and cursor-paginated `GET /api/v1/tenants/{tenant_id}/audit-logs`.
+-   Tenant-scoped, fail-open query embedding cache (`emb:v1:{tenant_id}:{model}:{sha256}`); retrieval, usage, metadata, and answer caching explicitly deferred per `ADR-010`.
+-   OpenTelemetry OTLP trace export + low-cardinality Prometheus `/metrics` (`common-telemetry`), optional `observability` Compose profile (`otel-collector`, `prometheus`, `grafana`), 7 provisioned dashboards, and 12 `promtool`-verified alert rules.
+-   True graceful API shutdown (`503 draining` readiness drain, in-flight HTTP drain, SSE grace cancellation, OTel flush, DB pool close).
+-   Backup & restore runbook (`docs/runbooks/backup-and-restore.md`) + live-verified restore drill (`scripts/backup-restore-drill.{ps1,sh}`) covering shared and Option B.1 dedicated schemas.
+-   Failure-injection suite (`failure_injection.rs`), Task 14b adversarial promotion security suite (`promotion_adversarial.rs`), `cross_tenant_audit.rs`, and `k6` load benchmark (`tests/performance/rag_load.js`, `docs/benchmarks/phase7-hardening.md`).
 
 Exit criteria:
 
--   Critical failure scenarios are tested.
--   No known cross-tenant leakage in the defined test suite.
--   Operational signals are visible.
--   Performance results are documented.
+-   Critical failure scenarios are tested and passing.
+-   Zero cross-tenant leakage across the full security suite (62/62 passing).
+-   Operational signals (OTel traces, Prometheus `/metrics`, dashboards, alerts) are visible and validated.
+-   Backup/restore drill and Phase 7 `k6` performance baselines are measured and documented.
 
 ## Phase 8 --- Portfolio delivery (Week 10) ⏳ Planned
 
@@ -2977,7 +2987,7 @@ Exit criteria:
 -   [x] Hybrid search works (shared + dedicated Option B.1 schemas).
 -   [x] RAG answers stream over SSE (`POST /rag/ask` & `POST /rag/ask/stream`, Phase 6).
 -   [x] Citations reference real retrieved chunks (DB-verified `[N]` markers, Phase 6).
--   [ ] Usage and audit events are recorded (`usage_records` + `GET /usage` complete in Phase 6; `audit_events` in Phase 7).
+-   [x] Usage and audit events are recorded (`usage_records` + `GET /usage` in Phase 6; append-only `audit_logs` + `GET /audit-logs` in Phase 7).
 
 ## Security and correctness
 
@@ -2991,25 +3001,25 @@ Exit criteria:
 -   [x] Upload parsing is resource-limited.
 -   [x] Secrets and PII are not leaked in logs.
 -   [x] Prompt injection is treated as untrusted content (XML `<sources>` fencing + `</source` / `</question` escaping + zero tool-calling, Phase 6).
--   [x] Security tests cover reads, writes, search, and background jobs (ongoing through Phase 7).
+-   [x] Security tests cover reads, writes, search, RAG, audit logs, dedicated-schema promotion, and background jobs (Phase 7).
 
 ## Engineering quality
 
 -   [x] Unit tests.
 -   [x] Integration tests.
 -   [x] Security tests.
--   [x] Load tests (`k6` + `bench_search` + `bench_promotion`).
--   [x] CI pipeline (GitHub Actions + grep guards).
--   [x] Docker build (`apps/tenant-saas/Dockerfile` + `infra/docker-compose.yml`).
--   [x] Database migrations (`001`--`011`).
+-   [x] Load tests (`k6` `search.js` + `rag_load.js` + `bench_search` + `bench_promotion`).
+-   [x] CI pipeline (GitHub Actions + grep guards + RLS/privilege assertions).
+-   [x] Docker build (`apps/tenant-saas/Dockerfile` + `infra/docker-compose.yml` + `observability` profile).
+-   [x] Database migrations (`001`--`012`).
 -   [x] Structured logs (`tracing` JSON/text).
--   [ ] Metrics and traces (OpenTelemetry export, Phase 7).
--   [x] Graceful shutdown (`tenant-saas-api` + `tenant-saas-worker`).
--   [ ] Backup/restore documentation (Phase 7).
--   [x] API documentation (`docs/api/documents.md`, `docs/api/search.md`, `docs/api/rag.md`).
--   [x] Architecture diagrams (`multi_tenant_ai_saas_system_design.md`, `docs/architecture/ingestion.md`, `docs/task-*-implementation-details.md`, `docs/phase-6-implementation-details.md`).
--   [x] ADRs (`docs/adr/ADR-001`--`ADR-009`).
--   [x] Operational runbooks (partial: `ingestion-recovery.md`, `orphan-cleanup.md`; remaining runbooks in Phase 7).
+-   [x] Metrics and traces (OpenTelemetry OTLP traces + Prometheus `/metrics` + 7 Grafana dashboards + 12 alert rules, Phase 7).
+-   [x] Graceful shutdown (`tenant-saas-api` + `tenant-saas-worker`, Phase 7).
+-   [x] Backup/restore documentation and verified restore drill (`docs/runbooks/backup-and-restore.md`, `scripts/backup-restore-drill.{ps1,sh}`, Phase 7).
+-   [x] API documentation (`docs/api/documents.md`, `docs/api/search.md`, `docs/api/rag.md`, `docs/api/audit.md`).
+-   [x] Architecture diagrams (`multi_tenant_ai_saas_system_design.md`, `docs/architecture/ingestion.md`, `docs/task-*-implementation-details.md`, `docs/phase-7-implementation-details.md`).
+-   [x] ADRs (`docs/adr/ADR-001`--`ADR-010`).
+-   [x] Operational runbooks (`ingestion-recovery.md`, `orphan-cleanup.md`, `backup-and-restore.md`).
 
 ## Portfolio evidence
 
@@ -3018,8 +3028,8 @@ Exit criteria:
 -   [ ] Deployed demonstration (Phase 8).
 -   [ ] Architecture case study (Phase 8).
 -   [x] Search relevance report (`docs/benchmarks/phase5-search.md`, T7 + T9).
--   [x] Load benchmark report (`docs/benchmarks/phase5-search.md`, `k6` + `bench_search` + `bench_promotion`).
--   [ ] Security testing summary (Phase 7/8).
+-   [x] Load benchmark report (`docs/benchmarks/phase5-search.md`, `docs/benchmarks/phase7-hardening.md`).
+-   [x] Security testing summary (62/62 security tests across `tests/security/`, Phase 7).
 -   [x] Documented limitations and future work.
 
 ------------------------------------------------------------------------
@@ -3099,7 +3109,7 @@ At minimum, maintain runbooks for:
 10. Database backup restoration.
 11. Embedding model migration.
 12. Tenant deletion and data retention.
-13. Dedicated-schema provisioning, 5-phase live promotion, rollback, and Phase 5 cleanup (`provision-schema`, `promote-tenant`).
+13. Dedicated-schema live promotion, emergency fencing, zero-data-loss rollback, and Phase 5 cleanup (`docs/runbooks/tenant-promotion.md`, `docs/runbooks/search-indexes.md`, `promote-tenant`).
 
 Each runbook should state:
 
@@ -3169,7 +3179,7 @@ configuration at implementation time.
   Database access         SQLx
   Database                PostgreSQL 16
   Vector retrieval        pgvector 0.8.0+ (hnsw.iterative_scan = 'relaxed_order')
-  Lexical retrieval       PostgreSQL FTS (tsvector, GIN index, ranked-OR websearch_to_tsquery, ts_rank + ts_rank_cd)
+  Lexical retrieval       PostgreSQL FTS (tsvector, GIN via lexical_search_chunks [015], 2-stage adaptive ranked-OR websearch_to_tsquery, ts_rank_cd + ts_rank)
   Ranking                 Reciprocal Rank Fusion (RRF, k=60)
   Cache / job transport   Redis 7
   Messaging / Outbox      Redis Streams + Transactional Outbox in PostgreSQL (SKIP LOCKED)

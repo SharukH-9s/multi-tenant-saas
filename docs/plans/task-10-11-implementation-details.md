@@ -1,6 +1,7 @@
 # Implementation Details: Task 10 & Task 11
 > **Dedicated Schema Redesign — Phase 5**  
 > Covers: `ChunkTarget` domain types, request context propagation, type-safe dynamic table routing in search, chunk & ingestion repositories, and regression guards.
+> **Hardening update (2026-12-16, Migrations `013`–`015`):** `tenant_repo::get_dedicated_schema()` was superseded by `tenant_repo::acquire_chunk_write_target()` (two-statement MVCC-safe `pg_advisory_xact_lock_shared` + `tenants` lookup); dedicated dynamic queries in `search_repo` and `chunk_repo` use `.persistent(target.is_shared())` to prevent SQLx statement-cache thrashing; and `search_repo::lexical_candidates_parsed` calls static `public.lexical_search_chunks(...)` (migration `015`, 2-stage adaptive GIN lexical under PG 16 RLS). See [`docs/architecture/search.md`](../architecture/search.md).
 
 ---
 

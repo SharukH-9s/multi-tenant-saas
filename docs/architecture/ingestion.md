@@ -21,7 +21,7 @@ tenant-saas-worker  (one process, supervised Tokio tasks)
   └─ heartbeat           one log line every 30 s
 ```
 
-Every task runs inside `supervise()`. A task that returns or panics is logged and restarted after 1 s. On SIGTERM or Ctrl+C the worker stops reading new messages and gives in-flight jobs 30 s to finish. Anything still running after that is recovered by the sweeper once its lease expires.
+Every task runs inside `supervise()` with an abort-on-drop `JoinSet` and exponential restart backoff (`1 s → 30 s`). Startup does not block on Redis consumer-group creation (streams auto-heal on `NOGROUP` via `XGROUP CREATE ... MKSTREAM`). On SIGTERM or Ctrl+C, the consumer stops reading, drains in-flight delivery tasks to commit & `XACK`, and waits up to `SHUTDOWN_GRACE_SECS`. Anything still unfinished after the grace deadline is recovered by the sweeper once its lease expires.
 
 The worker never runs migrations.
 
@@ -48,11 +48,16 @@ A `retry_scheduled` job is never claimable directly. Only the sweeper moves it b
 event ─► [tx A] lock document, claim job (new lease_token, attempts+1),
                 document → processing                                   commit
       ─► download object, check size_bytes and sha256 = content_hash    (no tx)
-      ─► parse + normalize      spawn_blocking, PARSE_TIMEOUT_SECS       (no tx)
+      ─► parse + normalize      PDF: isolated worker `--internal-parse-pdf`
+                                under PARSE_TIMEOUT_SECS + pre-flight caps;
+                                txt/md: spawn_blocking                  (no tx)
       ─► chunk                  spawn_blocking                          (no tx)
-      ─► embed in batches       lease extended after every batch        (no tx)
+      ─► embed in batches       pre-embed monthly quota + circuit breaker,
+                                token-budgeted batches, 3x transient retry,
+                                lease extended after every batch        (no tx)
       ─► [tx B] lock document (must still be processing), check lease,
-                replace chunks, document → ready, job → succeeded       commit
+                replace chunks, insert usage_records ('ingestion_embed'),
+                document → ready, job → succeeded                       commit
       ─► XACK
 ```
 
@@ -62,7 +67,7 @@ Tx B refuses to write when the lease token changed or the document is no longer 
 
 Chunks are replaced with delete-then-insert in tx B. Together with `UNIQUE (tenant_id, document_id, chunk_index)` this makes duplicate events harmless: processing the same document twice leaves exactly one set of chunks. A document that would produce more than `MAX_CHUNKS_PER_DOC` chunks fails with `DOCUMENT_TOO_LARGE`. It is never truncated.
 
-Each chunk records `embedding_model` and `embedding_version` (`p4-v1`: parser + normalizer + chunker version), so a future re-chunk or re-embed can find stale rows.
+Each chunk records `embedding_model` (tagged `fake:<model>` when the offline fake embedder is active) and `embedding_version` (`p4-v2`: parser + normalizer + chunker version), so a future re-chunk or re-embed can find stale rows. Ingestion token usage and estimated USD spend are metered in `usage_records` (`operation = 'ingestion_embed'`).
 
 ## 4. Lock order
 
@@ -106,7 +111,8 @@ Written to `documents.failure_code` and `ingestion_jobs.last_error_code`. `failu
 | `STORAGE_UNAVAILABLE` | transient | Object storage unreachable |
 | `EMBEDDING_UNAVAILABLE` | transient | 429, 5xx, timeout, connection error, or 401/403 (a bad key is an operator fix, so it waits in retry) |
 | `DATABASE_UNAVAILABLE` | transient | PostgreSQL unreachable mid-job |
-| `PARSE_TIMEOUT` | transient | Parser exceeded `PARSE_TIMEOUT_SECS` |
+| `PARSE_TIMEOUT` | transient | Parser exceeded `PARSE_TIMEOUT_SECS` (capped at 1 retry / 2 total attempts) |
+| `QUOTA_EXCEEDED` | permanent | Tenant exceeded monthly AI token or USD spend ceiling |
 | `INTERNAL_ERROR` | transient | Unexpected worker error |
 | `ATTEMPTS_EXHAUSTED` | permanent | Worker did not finish within the lease on the final attempt (crash or OOM) |
 

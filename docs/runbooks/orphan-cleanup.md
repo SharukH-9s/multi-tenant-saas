@@ -22,15 +22,16 @@
 Run these as `db_owner` (or via `DATABASE_MIGRATION_URL`):
 
 ```sql
--- How many orphans are due for retry?
+-- How many orphans are due for retry (excluding dead-lettered)?
 SELECT count(*), reason, max(attempts)
 FROM storage_orphans
 WHERE next_attempt_at <= now()
+  AND dead_lettered_at IS NULL
 GROUP BY reason
 ORDER BY count DESC;
 
--- All orphans including those not yet due (full picture)
-SELECT object_key, reason, attempts, created_at, next_attempt_at
+-- All active orphans (including those not yet due) and dead-lettered rows
+SELECT object_key, reason, attempts, created_at, next_attempt_at, claimed_until, dead_lettered_at
 FROM storage_orphans
 ORDER BY next_attempt_at;
 
@@ -49,34 +50,49 @@ ORDER BY deleted_at;
 
 ## Running the Reconciler
 
+`tenant-saas-worker` automatically runs shallow reconciliation (**Pass 1 + Pass 2**)
+every 10 minutes using only the least-privilege `app_runtime` role (`DATABASE_URL`).
+No `db_owner` credentials are ever present inside long-running API or worker processes.
+
+For one-shot CLI invocations:
+
 ```sh
-# One-shot pass (connects to DATABASE_URL and OBJECT_STORAGE_* from environment)
+# Shallow pass only (Pass 1 retry + Pass 2 stuck-deleting via app_runtime DATABASE_URL)
 ./tenant-saas-api reconcile-orphans
+
+# Full sweep including Pass 3 bucket diff (requires DATABASE_MIGRATION_URL / db_owner)
+./tenant-saas-api reconcile-orphans --deep
 ```
 
-The command reads the same environment variables as the API server. Ensure
-`DATABASE_MIGRATION_URL` is also set (the reconciler uses `db_owner` to bypass
-RLS on `storage_orphans` and to update `documents` stuck in `deleting` state).
+`reconcile-orphans` uses `DATABASE_URL` (`app_runtime`) and `OBJECT_STORAGE_*`. Passing
+`--deep` additionally requires `DATABASE_MIGRATION_URL` (`db_owner`, opened as a short-lived
+`max_connections = 2` pool only for Pass 3 and closed immediately before exit).
 
 ### Typical Log Output
 
-A successful run emits a structured log line followed by a `ReconcileReport`:
+A successful run logs a structured `Reconcile report` event containing all `ReconcileReport` counters:
 
 ```json
 {
   "retried": 3,
-  "deleted_orphans": 2,
-  "stuck_deletions_fixed": 1,
-  "still_failing": 0
+  "deleted": 2,
+  "still_failing": 1,
+  "dead_lettered": 0,
+  "finalized": 1,
+  "swept": 420,
+  "deep_deleted": 2
 }
 ```
 
 | Field | Meaning |
 |---|---|
-| `retried` | Orphan keys from Pass 1 that were retried (deletion attempted again) |
-| `deleted_orphans` | Objects confirmed absent from DB and older than retention threshold, now deleted from S3 (Pass 3) |
-| `stuck_deletions_fixed` | Documents in `deleting` state whose S3 object was cleaned up (Pass 2) |
-| `still_failing` | Orphan keys that failed deletion even after retry — requires investigation |
+| `retried` | Orphan keys from Pass 1 claimed with `SKIP LOCKED` and attempted |
+| `deleted` | Pass 1 keys removed from S3 (or cleared because `is_object_key_live` confirmed commit) |
+| `still_failing` | Pass 1 keys whose delete failed again (deferred with backoff or dead-lettered) |
+| `dead_lettered` | Pass 1 rows moved to `dead_lettered_at` after reaching `10` failed attempts |
+| `finalized` | Documents stuck in `deleting` finalized to `deleted` via Pass 2 `SECURITY DEFINER` helpers |
+| `swept` | Total objects streamed under `tenants/` during Pass 3 (`--deep` only) |
+| `deep_deleted` | Aged objects absent from `documents_object_key_uniq` deleted during Pass 3 (`--deep` only) |
 
 Exit code is `0` on success (even if `still_failing > 0`). Non-zero exit means the reconciler itself crashed.
 
@@ -88,8 +104,8 @@ Exit code is `0` on success (even if `still_failing > 0`). Non-zero exit means t
 
 ```sh
 # /etc/cron.d/tenant-saas-reconcile
-# Run nightly at 02:00, append to rotating log
-0 2 * * * deploy /opt/tenant-saas/tenant-saas-api reconcile-orphans \
+# Run Pass 3 deep sweep nightly at 02:00, append to rotating log
+0 2 * * * deploy /opt/tenant-saas/tenant-saas-api reconcile-orphans --deep \
   >> /var/log/tenant-saas/reconcile.log 2>&1
 ```
 
@@ -103,7 +119,7 @@ metadata:
   namespace: tenant-saas
 spec:
   schedule: "0 2 * * *"
-  concurrencyPolicy: Forbid          # never run two passes at once
+  concurrencyPolicy: Forbid          # never run two deep passes at once
   successfulJobsHistoryLimit: 3
   failedJobsHistoryLimit: 5
   jobTemplate:
@@ -114,10 +130,10 @@ spec:
           containers:
             - name: reconciler
               image: tenant-saas-api:latest
-              command: ["/app/tenant-saas-api", "reconcile-orphans"]
+              command: ["/app/tenant-saas-api", "reconcile-orphans", "--deep"]
               envFrom:
                 - secretRef:
-                    name: tenant-saas-secrets   # DATABASE_MIGRATION_URL, OBJECT_STORAGE_*
+                    name: tenant-saas-migration-secrets # DATABASE_URL, DATABASE_MIGRATION_URL, OBJECT_STORAGE_*
 ```
 
 ---

@@ -1,6 +1,6 @@
 # Dedicated Schema Redesign — Gap Analysis & Implementation Plan
 > **Phase 5 · Post-Task8 · Option B.1**  
-> Status: Done through Task 8. Next: `007_tenant_dedicated_schema.sql` + routing layer.
+> **Status: ✅ Complete & Hardened (2026-12-16, Migrations `007`–`010`, `013`–`015`).** This historical design analysis led to Tasks 9–13; see [`docs/adr/ADR-008-hybrid-search.md`](../adr/ADR-008-hybrid-search.md), [`docs/runbooks/tenant-promotion.md`](../runbooks/tenant-promotion.md), and [`docs/benchmarks/phase5-search.md`](../benchmarks/phase5-search.md) for the final shipped design (`tenants_dedicated_schema_unique`, `acquire_chunk_write_target`, retired `provision-schema`, sole `promote-tenant` CLI).
 
 ---
 

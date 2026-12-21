@@ -83,15 +83,10 @@ The reconciler tracks objects that require cleanup in a `storage_orphans` table.
 This table has `ENABLE ROW LEVEL SECURITY` **not applied** (no RLS at all).
 
 **Rationale**:
-- The reconciler runs as `db_owner` (not `app_runtime`) because it has no tenant
-  context — it operates across all tenants simultaneously.
-- RLS policies on `storage_orphans` would need to allow `db_owner` full access
-  anyway, which is the default when RLS is not enabled for that role.
-- The table stores only opaque S3 object keys, attempt counters, and timestamps.
-  It contains no PII, no tenant-scoped business data, and no content.
-- `app_runtime` is granted full CRUD on `storage_orphans` so the API server can
-  `INSERT` an orphan record when a storage write succeeds but the subsequent DB
-  insert fails.
+- Pass 1 (`storage_orphans`) and Pass 2 (`deleting` recovery) run inside `tenant-saas-worker` using `app_runtime` only (`DATABASE_URL`): Pass 1 claims due rows with `FOR UPDATE SKIP LOCKED` + `claimed_until` leases, verifies `is_object_key_live(object_key)` before S3 deletion (protecting ambiguously committed uploads whose `tx.commit()` timed out), and sets `dead_lettered_at` after 10 failures; Pass 2 uses narrow `SECURITY DEFINER` helpers (`claim_stuck_deleting_documents`, `finalize_deleted_document`).
+- Neither `tenant-saas-api` nor `tenant-saas-worker` ever holds `db_owner` credentials at runtime. Only the one-shot nightly `tenant-saas-api reconcile-orphans --deep` CLI CronJob connects a short-lived `db_owner` pool (for Pass 3 cross-tenant live-key lookup via `documents_object_key_uniq`).
+- `storage_orphans` stores only opaque S3 object keys, attempt counters, and timestamps (no PII or document content).
+- `app_runtime` is granted CRUD on `storage_orphans` so the API server can `INSERT` an orphan record when upload commit fails or delete fails, and the worker can claim/defer/dead-letter Pass 1 rows.
 
 This follows the same pattern used for `refresh_tokens` in ADR-004: tables whose
 access pattern does not align with tenant-scoped RLS skip the policy rather than

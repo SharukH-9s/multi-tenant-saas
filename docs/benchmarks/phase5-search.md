@@ -113,12 +113,12 @@ Measured on the same 50-query corpus via `EVAL_MODE=smoke` (`target/search-eval/
 | `identifier` | 6 | 1.000 | 1.000 | 1.000 | 1.000 | 1.000 | 4.1 |
 | `paraphrase` | 7 | 0.143 | 0.857 | 1.000 | 0.780 | 0.831 | 4.8 |
 | `acronym` | 6 | 0.167 | 1.000 | 1.000 | 0.639 | 0.727 | 4.1 |
-| `multi_chunk` | 6 | 0.000 | 1.000 | 1.000 | 1.000 | 1.075 | 5.6 |
+| `multi_chunk` | 6 | 0.000 | 1.000 | 1.000 | 1.000 | 1.075* | 5.6 |
 | `similar_docs` | 6 | 0.833 | 1.000 | 1.000 | 1.000 | 1.000 | 4.9 |
 | `ambiguous` | 5 | 0.600 | 1.000 | 1.000 | 0.900 | 0.971 | 5.0 |
 | `boundary` | 8 | 0.000 | 1.000 | 1.000 | 0.906 | 0.929 | 5.0 |
 
-*Note:* Hybrid and vector numbers from this smoke run used `EMBEDDING_PROVIDER=fake` and are therefore omitted per `tests/eval/search/README.md`; re-run with `EMBEDDING_PROVIDER=openai` to record updated real-provider hybrid metrics.
+*Note:* The `1.075*` `multi_chunk` nDCG@10 above was caused by a double-counting bug in `search_eval.rs::ndcg_at` when two labels matched the same chunk at position 0. This was fixed in the 2026-12-16 hardening pass (see below), where `0.0 <= nDCG@10 <= 1.0` holds mathematically. Hybrid and vector numbers from the 2026-12-15 smoke run used `EMBEDDING_PROVIDER=fake` and were omitted per `tests/eval/search/README.md`.
 
 ---
 
@@ -392,3 +392,85 @@ Running `CREATE INDEX CONCURRENTLY ... USING hnsw` with `maintenance_work_mem = 
 `ERROR: could not resize shared memory segment "/PostgreSQL.…" to 1070632512 bytes: No space left on device`, leaving an `INVALID` HNSW index (`pg_index.indisvalid = false`).
 
 **Mitigation:** In containerized Postgres, either mount `/dev/shm` at least as large as `maintenance_work_mem` (`shm_size: 2gb`) or set `max_parallel_maintenance_workers = 0` so HNSW builds use normal container heap memory. `provision_service::build_hnsw_index()` automatically detects and drops any `INVALID` HNSW index on retry.
+
+---
+
+## Phase 5 Hardening Addendum (2026-12-16): Migrations `013`–`015`, 2-Stage GIN Lexical, & Full 100k Re-Benchmark
+
+Following the Phase 5 audit and hardening pass (migrations `013_harden_dedicated_schema.sql`, `014_parallel_safe_rls_helpers.sql`, and `015_lexical_search_gin_fn.sql`), the full real-provider relevance eval, 100k `bench_search`, 95k live `bench_promotion`, `--reindex-public`, and 3-stage `k6` HTTP load test were re-executed on `pgvector/pgvector:0.8.0-pg16` (`shared_buffers = 128MB`, `maintenance_work_mem = 1GB`, `/dev/shm = 2GB`, `max_parallel_maintenance_workers = 0`, `max_parallel_workers_per_gather = 2`).
+
+### 1. Real-Provider Relevance Evaluation (`openai / text-embedding-3-small`, Corrected `ndcg_at`)
+
+Artifact: `target/search-eval/report-20261215T191041Z.json` (50 queries, 31 chunks, 0 unmatched labels, 2-stage adaptive ranked-OR lexical + fixed `ndcg_at_with_ideal`):
+
+| Kind | n | Hybrid R@5 | Hybrid R@10 | Hybrid MRR | Hybrid nDCG@10 | Hybrid ms | Lexical R@10 | Lexical nDCG@10 | Vector R@10 | Vector nDCG@10 |
+|---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
+| **ALL** | **50** | **1.000** | **1.000** | **0.944** | **0.957** | 445.5 | **1.000** | 0.922 | 0.980 | 0.900 |
+| `exact_keyword` | 6 | 1.000 | 1.000 | 1.000 | 1.000 | 407.5 | 1.000 | 1.000 | 1.000 | 1.000 |
+| `identifier` | 6 | 1.000 | 1.000 | 1.000 | 1.000 | 358.8 | 1.000 | 1.000 | 1.000 | 1.000 |
+| `paraphrase` | 7 | 1.000 | 1.000 | 0.814 | 0.860 | 425.2 | 1.000 | 0.831 | 1.000 | 0.900 |
+| `acronym` | 6 | 1.000 | 1.000 | 1.000 | 1.000 | 407.6 | 1.000 | 0.726 | 1.000 | 0.898 |
+| `multi_chunk` | 6 | 1.000 | 1.000 | 0.833 | 0.887 | 726.0 | 1.000 | 0.938 | 1.000 | 0.867 |
+| `similar_docs` | 6 | 1.000 | 1.000 | 1.000 | 1.000 | 386.4 | 1.000 | 1.000 | 1.000 | 0.938 |
+| `ambiguous` | 5 | 1.000 | 1.000 | 0.900 | 0.898 | 444.4 | 1.000 | 0.972 | 0.800 | 0.672 |
+| `boundary` | 8 | 1.000 | 1.000 | 1.000 | 1.000 | 419.8 | 1.000 | 0.929 | 1.000 | 0.891 |
+
+Compared with the 2026-11-17 strict-AND baseline (`Hybrid ALL: R@5=0.960, R@10=0.980, MRR=0.903, nDCG@10=0.930`), 2-stage adaptive ranked-OR lifts Hybrid to **100% Recall@5 and Recall@10** across all 8 query kinds, `+0.041` MRR (`0.903 → 0.944`), and `+0.027` nDCG@10 (`0.930 → 0.957`).
+
+### 2. 100k `bench_search`: Three Bottlenecks Diagnosed & Fixed
+
+Running `bench_search --sql-runs 60 --num-queries 20 --ef-search 100` through the **real production** `search_repo` exposed three major PostgreSQL 16 + pgvector pathologies on 95.5k-chunk tenants:
+
+1. **Single-pass `ts_rank + ts_rank_cd` on 95k OR rows (~707–938 ms):** Calling `ts_rank_cd(tsv_content, q_and)` on tens of thousands of non-AND rows burned ~500 ms per query. **Fix:** 2-stage adaptive lexical (Stage 1 strict-AND with `ts_rank_cd` → Stage 2 fallback with `ts_rank(..., 32)` only).
+2. **`app_tenant_id()` / `app_user_id()` defaulted to `PARALLEL UNSAFE`:** Disabled `Parallel Seq Scan` / `Gather Merge` on every RLS-protected table. **Fix (migration `014`):** `ALTER FUNCTION ... PARALLEL SAFE`, verified under forced parallel workers in `tests/security/rls_policies.rs`.
+3. **PostgreSQL 16 `ts_match_vq` (`@@`) has `proleakproof = false`:** PostgreSQL's RLS security barrier silently refused to push `tsv_content @@ tsquery` into `document_chunks_tsv_idx` (GIN) for `app_runtime`, forcing even `"SKU-1000"` into a **46.4 ms** full sequential scan (15,402 buffers). **Fix (migration `015`):** narrow `SECURITY DEFINER` `public.lexical_search_chunks(...)` enforcing fail-closed `app_tenant_id()` + schema-ownership checks and returning only chunk UUIDs — restoring **`0.357 ms`** GIN `Bitmap Index Scan` for `"SKU-1000"` (**130× faster**) and **`0.195 ms`** Stage 1 strict-AND on 10-word queries (**218× faster**).
+
+| Operation (100k `tenant_saas_bench`, 60 runs, `ef_search = 100`) | Pre-Fix (Single-Pass, No GIN) | After `014` + 2-Stage (No GIN) | **Final (`014` + `015` GIN + 2-Stage)** | Improvement |
+|---|---:|---:|---:|---:|
+| Exact identifier `SKU-1000` EXPLAIN (Dedicated) | 46.44 ms (`Seq Scan`) | 43.73 ms (`Seq Scan`) | **0.36 ms (`GIN Bitmap Index Scan`)** | **130× faster** |
+| Lexical 8–12 word NL — Shared (`public`) P50 / P95 | 707 ms / 938 ms | 94.46 ms / 107.21 ms | **53.06 ms / 63.91 ms** | **13.3× / 14.7× faster** |
+| Lexical 8–12 word NL — Dedicated P50 / P95 | 595 ms / 699 ms | 90.05 ms / 101.24 ms | **52.35 ms / 60.84 ms** | **11.4× / 11.5× faster** |
+| Vector HNSW bound `LIMIT $3` + `force_custom_plan` (EXPLAIN / 60-run P50) | — | 7.73 ms / 54.18 ms | **7.64 ms / 54.67 ms** | HNSW confirmed |
+| Hydrate WITH `ts_headline` (Search API, Dedicated) P50 / P95 | — | 1.92 ms / 14.56 ms | **1.90 ms / 18.77 ms** | — |
+| Hydrate WITHOUT `ts_headline` (RAG, Dedicated) P50 / P95 | — | 1.14 ms / 1.35 ms | **1.10 ms / 1.22 ms** | **15.4× lower P95 for RAG** |
+| Hydrate WITHOUT `ts_headline` (RAG, Shared) P50 / P95 | — | 0.71 ms / 0.89 ms | **0.71 ms / 0.83 ms** | **41.3× lower P95 vs Search (34.31 ms)** |
+| Full 4-stmt tx (10-word NL, Dedicated, Search API) P50 / P95 / P99 | ~650–760 ms | 142.27 / 159.21 / 164.94 ms | **103.75 / 114.41 / 124.16 ms** | **~6.3× faster** |
+| Full 4-stmt tx (10-word NL, Dedicated, RAG) P50 / P95 / P99 | ~650–760 ms | 141.18 / 153.82 / 154.93 ms | **102.56 / 110.05 / 112.80 ms** | **~6.5× faster** |
+
+### 3. Hardened 95k Live Promotion (`bench_promotion`) & `--reindex-public`
+
+Re-executed `bench_promotion.exe` on 95,000 base chunks (+ 930 concurrent live writes, 3,514 concurrent live hybrid searches):
+
+| Metric | Old Pipeline (2026-12-15) | **Hardened Pipeline (2026-12-16)** | Notes |
+|---|---:|---:|---|
+| **Phase 0 — DDL** | 250 ms | **649 ms** | No premature GIN; adds `CHECK (tenant_id = ...)` + schema owner tag |
+| **Phase 1 — GIN-free Pre-Copy** | 43.43 s (95,026 rows) | **83.25 s** (95,029 rows) | Contending with 128 MB `shared_buffers` disk I/O + 3,514 live searches |
+| **Phase 1b — GIN `CONCURRENTLY`** | *(in Phase 0/1)* | **8.71 s** | Shrank `document_chunks_tsv_idx` from **11.41 MiB → 6.02 MiB (-47%)** |
+| **Phase 1b — HNSW `m=24, ef=128`** | 282.53 s | **464.73 s** | 742.97 MiB HNSW index; 100% online (`0` search errors) |
+| **Phase 1c — Lock-Free Catch-Up** | *(none)* | **3.44 s** (`+884` rows) | Absorbs entire HNSW-build write backlog with **zero** write locking |
+| **Phase 2+3 — Write-Fence Cutover** | 1,474 ms (`+505` rows) | **472 ms** (`+6` rows) | **3.1× shorter exclusive write pause**; exact parity `95,919 == 95,919` |
+| **Live Concurrent Searches** | 1,937 (`0` err) | **3,514 (`0` err, `0` empty)** | Pre: P50 117.6 ms · Post: P50 149.4 ms · Cleanup: P50 138.1 ms |
+| **Live Concurrent Writes** | 541 / 541 (`0` lost) | **930 / 930 (`0` lost)** | 919 pre-cutover + 11 post-cutover; final dedicated = `95,930` |
+| **Phase 5 — Deferred Cleanup** | 29.38 s (95,531 rows) | **41.88 s** (95,919 rows) | 2,290 rows/s, `0` remaining |
+
+#### Live `--cleanup --reindex-public` Reclamation & Order Fix
+Running `VACUUM public.document_chunks` **before** `REINDEX INDEX CONCURRENTLY public.document_chunks_embedding_hnsw_idx` caused pgvector's HNSW `ambulkdelete` to spend **> 330 s (unfinished)** repairing 97,041 dead nodes inside the doomed 783 MB HNSW graph. Swapping `reclaim_public_index` to run **`REINDEX INDEX CONCURRENTLY` first, then `VACUUM`**:
+- **`REINDEX INDEX CONCURRENTLY public.document_chunks_embedding_hnsw_idx`:** **12.47 s** (reclaimed **`783 MB → 39 MB`**, **`-744 MB` / 95.0% reclaimed**, 100% online)
+- **`VACUUM public.document_chunks`:** **33.58 s**
+- **Total `--reindex-public` wall time:** **46.04 s** (vs > 330 s unfinished!)
+
+#### Concurrency Bug Caught by Live Benchmark (`acquire_chunk_write_target`)
+An earlier attempt to merge `pg_advisory_xact_lock_shared($2)` and `SELECT dedicated_schema FROM public.tenants` into one `WITH _lock AS MATERIALIZED (...)` CTE leaked 1 chunk into `public` during cutover (immediately caught by Phase 5 `CLEANUP_PARITY_MISMATCH`) because PostgreSQL `READ COMMITTED` takes a statement's MVCC snapshot *before* blocking on the advisory lock. Reverting to two separate SQL statements and adding a deterministic regression test (`acquire_chunk_write_target_observes_post_cutover_schema_after_waiting`) eliminated the race completely (930/930 writes preserved).
+
+### 4. `k6` HTTP Load Test (Dedicated 95.9k Schema, Mixed Keyword + 8–12 Word NL Queries)
+
+Executed against `tenant-saas-api` (`EMBEDDING_PROVIDER=fake`, `DB_MAX_CONNECTIONS=20`, `shared_buffers = 128MB`, `tests/performance/search.js` now including 8–12 word natural-language queries alongside identifiers and keywords):
+
+| Stage (VUs) | Duration | P50 Latency | P90 Latency | P95 Latency | Max Latency | Error Rate | Checks Passed |
+|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
+| **10 VUs** | 60 s | **284.01 ms** | 380.26 ms | **429.31 ms** (PASS `<500ms`) | 2.86 s | **0.00%** | **100.00%** |
+| **50 VUs** | 60 s | **1.32 s** | 1.53 s | **1.59 s** | 1.89 s | **0.00%** | **100.00%** |
+| **100 VUs** | 60 s | **2.75 s** | 3.10 s | **3.29 s** | 4.18 s | **0.00%** | **100.00%** |
+
+- **Total Requests Handled:** **6,561** (`~36.5 req/s` sustained active load across 180 s, 0 failed requests, 13,122 / 13,122 checks passed).
+- *Reading:* Latency scales linearly by Little's Law (`10 VUs / 36.5 rps ≈ 274 ms`, `50 VUs / 36.5 rps ≈ 1.37 s`, `100 VUs / 36.5 rps ≈ 2.74 s`) on the single local Docker Postgres container with 128 MB `shared_buffers` (vs 1 GB in the earlier 10k run) while serving a 10× larger 95.9k dedicated schema AND 8–12 word natural-language ranked-OR queries — with **0.00% errors and zero 503 timeouts** even at 100 VUs.

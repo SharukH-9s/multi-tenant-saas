@@ -1,6 +1,6 @@
 # Implementation Details: Task 13 — 5-Phase Tenant Promotion Protocol
-> **Dedicated Schema Redesign — Phase 5**  
-> Covers: DDL-only migration (`010`), advisory-lock write fence, clock-skew-free delta sync, `promotion_service.rs`, and the `promote-tenant` operator CLI.
+> **Dedicated Schema Redesign — Phase 5 (Hardened in Migrations `013`–`015`, 2026-12-16)**  
+> Covers: DDL-only migration (`010` + `013` hardening), single-tenant physical `CHECK` constraint, `tenants_dedicated_schema_unique`, column-level `tenants` grants, post-copy concurrent GIN+HNSW build (Phase 1b), lock-free catch-up pass (Phase 1c), two-statement MVCC-safe advisory-lock write fence, zero-data-loss reverse-sync rollback, document-level cleanup parity, `--fence`/`--unfence`/`--reindex-public` (`REINDEX CONCURRENTLY` before `VACUUM`), and the sole `promote-tenant` operator CLI. See [`docs/runbooks/tenant-promotion.md`](../runbooks/tenant-promotion.md).
 
 ---
 
@@ -42,11 +42,12 @@ flowchart TD
     PRE -->|"already promoted (same schema)"| IDEM(["Return already_promoted = true"])
     PRE --> P0["Phase 0 — Provision DDL Only\nprovision_dedicated_schema_ddl()\n(dedicated_schema stays NULL)"]
     P0 --> P1["Phase 1 — Online Batched Pre-Copy\nKeyset pagination on (document_id, chunk_index)\n5,000 rows/tx, 11 explicit cols, ON CONFLICT DO NOTHING"]
-    P1 --> P1B["Phase 1b — Build HNSW Index\nCheck pg_index.indisvalid; drop invalid if any\nCREATE INDEX CONCURRENTLY (m=24, ef=128)"]
-    P1B --> P23["Phase 2 & 3 — Atomic Cutover Tx\n1. set_config('lock_timeout', ...)\n2. pg_advisory_xact_lock(tenant_key)\n3. Lock tenants row FOR UPDATE\n4. Prune deleted/replaced ids from dedicated\n5. Insert missing ids from public\n6. Verify count(public) == count(dedicated)\n7. UPDATE tenants SET dedicated_schema, promotion_fenced=false\nCOMMIT"]
-    P23 --> P4["Phase 4 — Verify & Observe (24h)\nPublic rows stay intact for instant rollback"]
-    P4 -->|"issue observed"| RB["--rollback\nAdvisory lock + SET dedicated_schema=NULL"]
-    P4 -->|"healthy after 24h"| P5["Phase 5 — --cleanup\nVerify promoted, unfenced, valid HNSW, 0 missing live chunks\nBatched DELETE 5k rows/tx + pause"]
+    P1 --> P1B["Phase 1b — Build GIN + HNSW Concurrently\nSelf-heal invalid indexes; GIN + HNSW (m=24, ef=128)"]
+    P1B --> P1C["Phase 1c — Lock-Free Catch-Up Delta\nPrune + batched insert of HNSW-build write backlog"]
+    P1C --> P23["Phase 2 & 3 — Atomic Cutover Tx\n1. set_config('lock_timeout', ...)\n2. pg_advisory_xact_lock(tenant_key)\n3. Lock tenants row FOR UPDATE\n4. Prune deleted/replaced ids (WHERE d.tenant_id = $1)\n5. Insert remaining tiny delta from public\n6. Verify count(public) == count(dedicated)\n7. UPDATE tenants SET dedicated_schema, promotion_fenced=false\n8. Append tenant.promoted audit log\nCOMMIT"]
+    P23 --> P4["Phase 4 — Verify & Observe (24h)\nVerify valid GIN + HNSW; public rows stay intact"]
+    P4 -->|"issue observed"| RB["--rollback (Zero Data Loss)\nLock-free reverse pre-copy dedicated→public\nAdvisory lock + prune/delta + parity + SET dedicated_schema=NULL"]
+    P4 -->|"healthy after 24h"| P5["Phase 5 — --cleanup [--dry-run | --reindex-public]\nVerify promoted, unfenced, valid GIN+HNSW, 0 missing live chunks\nBatched DELETE 5k rows/tx; optional REINDEX CONCURRENTLY → VACUUM"]
 ```
 
 ---
@@ -78,15 +79,19 @@ cargo run --bin promote-tenant -- \
 DB_OWNER_URL="..." cargo run --bin promote-tenant -- \
     --tenant-id 018f1a2b-... --status
 
-# 3. Instant rollback (before Phase 5 cleanup; never drops the schema)
+# 3. Zero-data-loss reverse-sync rollback (never drops the schema)
 DB_OWNER_URL="..." cargo run --bin promote-tenant -- \
     --tenant-id 018f1a2b-... --rollback
 
-# 4. Phase 5 deferred batched cleanup (run after 24h observation window)
+# 4. Emergency manual write-fence / unfence
+DB_OWNER_URL="..." cargo run --bin promote-tenant -- --tenant-id 018f1a2b-... --fence
+DB_OWNER_URL="..." cargo run --bin promote-tenant -- --tenant-id 018f1a2b-... --unfence
+
+# 5. Phase 5 deferred batched cleanup (+ optional REINDEX CONCURRENTLY → VACUUM)
 DB_OWNER_URL="..." cargo run --bin promote-tenant -- \
     --tenant-id 018f1a2b-... --cleanup --dry-run
 DB_OWNER_URL="..." cargo run --bin promote-tenant -- \
-    --tenant-id 018f1a2b-... --cleanup [--batch-size 5000] [--pause-ms 100]
+    --tenant-id 018f1a2b-... --cleanup [--reindex-public] [--batch-size 5000] [--pause-ms 100]
 ```
 
 > [!CAUTION]
@@ -99,11 +104,12 @@ DB_OWNER_URL="..." cargo run --bin promote-tenant -- \
 | Suite | Result |
 |---|---|
 | `domain::chunk` & `promotion_service` unit tests (`cargo test -p tenant-saas --lib`) | ✅ 14 passed, 0 failed |
-| `promote-tenant` CLI arg parsing tests (`cargo test -p tenant-saas --bin promote-tenant`) | ✅ 3 passed, 0 failed |
-| `tests/integration/promotion.rs` (full lifecycle, concurrent drain + soft-delete prune, write fence, rollback, Phase 5 cleanup guards, lock timeout & errors) | ✅ 6 passed, 0 failed |
-| `tests/integration/provision_dedicated_schema.rs` (Task 12 regression via migration `010`) | ✅ 3 passed, 0 failed |
-| `promote-tenant` live CLI E2E (`--status` → promote → `--status` → `--cleanup --dry-run` → `--cleanup` → `--rollback` → `--status`) | ✅ passed |
-| All 4 CI grep guards (`from_verified_membership`, `object_key`, `begin_system_tenant_tx`, pure-module `sqlx`) | ✅ 0 violations |
+| `promote-tenant` CLI arg parsing tests (`cargo test -p tenant-saas --bin promote-tenant`) | ✅ 4 passed, 0 failed |
+| `tests/integration/promotion.rs` (lifecycle, concurrent drain, soft-delete prune, re-ingest cleanup tolerance, zero-data-loss rollback, manual `--fence`/`--unfence`, `--reindex-public`, two-statement MVCC cutover race regression) | ✅ 9 passed, 0 failed |
+| `tests/integration/provision_dedicated_schema.rs` (empty-tenant promote + SQL `provision_dedicated_schema` non-empty guard `55000`) | ✅ 4 passed, 0 failed |
+| `tests/security/promotion_adversarial.rs` (column-level `tenants` grant denials, cross-tenant schema claim blocked, RLS & single-tenant `CHECK`) | ✅ passed, 0 failed |
+| `promote-tenant` live CLI E2E (`--status`, `--fence`/`--unfence`, `--rollback`, `--cleanup --reindex-public`: `783 MB → 39 MB` in 46.0 s) | ✅ passed |
+| All 5 CI grep guards (`from_verified_membership`, `object_key`, `begin_system_tenant_tx`, pure-module `sqlx`, `iterative_scan.*'relaxed'`) | ✅ 0 violations |
 | `cargo fmt --all --check` & `cargo clippy --workspace --all-targets --all-features -- -D warnings` | ✅ 0 errors, 0 warnings |
-| Full `cargo test --workspace` (`EMBEDDING_PROVIDER=fake`, `OBJECT_STORAGE_BACKEND=s3`, `CI=true`) | ✅ 534 passed, 0 failed |
-| Live 95k-chunk promotion benchmark (`bench_promotion`, concurrent reads & writes; see [`docs/benchmarks/phase5-search.md`](benchmarks/phase5-search.md)) | ✅ 0 search errors, 541/541 live writes preserved, 1.47 s cutover, 29.4 s Phase 5 cleanup |
+| Full `cargo test --workspace` (`EMBEDDING_PROVIDER=fake`, `OBJECT_STORAGE_BACKEND=s3`) | ✅ 633 passed, 0 failed |
+| Live 95k-chunk promotion benchmark (`bench_promotion`, concurrent reads & writes; see [`docs/benchmarks/phase5-search.md`](../benchmarks/phase5-search.md)) | ✅ 3,514 live searches (0 err), 930/930 writes preserved (0 lost), **472 ms** cutover pause (Phase 1c absorbed 884 rows lock-free), **6.02 MiB** GIN (-47%), 41.9 s Phase 5 cleanup |

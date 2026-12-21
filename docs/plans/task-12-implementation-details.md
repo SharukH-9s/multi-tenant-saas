@@ -1,6 +1,6 @@
 # Implementation Details: Task 12 — `provision_dedicated_schema()`
 > **Dedicated Schema Redesign — Phase 5**  
-> Covers: SQL provisioning function, Rust provision service, operator CLI binary, and the two-phase DDL protocol.
+> **Superseded note (2026-12-16, Migration `013`):** The standalone `provision-schema` CLI (`src/bin/provision.rs`) and `provision_service::provision_dedicated_schema()` / `rollback_provision()` wrappers were retired in favor of the unified `promote-tenant` CLI (`promotion_service.rs`), which handles both empty and populated tenants safely with advisory locks, zero-data-loss rollback, and audit logging. `provision_service.rs` now serves as the low-level DDL/index helper module (`provision_schema_ddl`, `build_gin_index`, `build_hnsw_index`), and the SQL `provision_dedicated_schema(uuid, text)` function refuses non-empty tenants (`SQLSTATE 55000`). See [`docs/runbooks/tenant-promotion.md`](../runbooks/tenant-promotion.md).
 
 ---
 

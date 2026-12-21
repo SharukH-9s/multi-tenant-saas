@@ -17,8 +17,8 @@ All Phase 1–5 locked decisions remain in force: modular monolith in `apps/tena
 
 ## Decisions
 
-### R1: Reuse `search_service::search` for Micro-Scoped Retrieval
-RAG delegates retrieval directly to `services::search_service::search(&state, &ctx, q)`, which embeds the query outside any transaction, runs hybrid vector+lexical retrieval on the tenant's resolved `ChunkTarget` (shared or dedicated Option B.1 schema), commits, and returns the PostgreSQL connection to the pool before any LLM call begins. `EmbeddingProvider::embed_with_usage` adds an optional token-count return path with a backwards-compatible default implementation.
+### R1: Reuse `search_service::search_with_options` for Micro-Scoped Retrieval
+RAG delegates retrieval directly to `services::search_service::search_with_options(&state, &ctx, q, SearchOptions { include_snippets: false })`, which embeds the query outside any transaction, runs hybrid vector+lexical retrieval on the tenant's resolved `ChunkTarget` (shared or dedicated Option B.1 schema), skips `ts_headline()` snippet CPU work (RAG uses full chunk `content`), commits, and returns the PostgreSQL connection to the pool before any LLM call begins. `EmbeddingProvider::embed_with_usage` adds an optional token-count return path with a backwards-compatible default implementation.
 
 ### R2: Direct `LlmProvider` Trait Over Existing `reqwest` (Zero New Crates)
 `apps/tenant-saas/src/ai/` adds `LlmProvider` (`llm.rs`), `OpenAiLlm` (`openai_llm.rs`, compatible with OpenAI, Azure AI Foundry, vLLM, and OpenRouter), and deterministic offline `FakeLlm` (`fake_llm.rs`), mirroring `EmbeddingProvider`. No third-party LLM orchestration crate is added, giving full control over connect/TTFT/idle/max-duration timeouts, bounded SSE line buffers, instant cancellation on client drop, and zero secret leakage.

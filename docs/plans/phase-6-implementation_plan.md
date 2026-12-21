@@ -9,7 +9,7 @@
 Phase 6 adds end-to-end Retrieval-Augmented Generation with Server-Sent Events (SSE) streaming, DB-verified citations, prompt-injection framing, and append-only tenant usage tracking, while preserving every architectural invariant established in Phases 1–5 (`ADR-009`).
 
 ### Architecture Principles
-- **Micro-scoped transactions (§7.3.1)** — retrieval delegates directly to `search_service::search`, which commits and releases the PostgreSQL connection before any LLM network I/O begins. Usage persistence runs afterward in its own short `begin_tenant_tx` (best-effort with structured `tracing::error!` fallback). Zero DB connections are held during LLM generation.
+- **Micro-scoped transactions (§7.3.1)** — retrieval delegates directly to `search_service::search_with_options(..., SearchOptions { include_snippets: false })` (skipping `ts_headline()` snippet CPU work since RAG consumes full chunk `content`, cutting P95 hydration latency 15×–41× at 100k chunks), which commits and releases the PostgreSQL connection before any LLM network I/O begins. Usage persistence runs afterward in its own short `begin_tenant_tx` (best-effort with structured `tracing::error!` fallback). Zero DB connections are held during LLM generation.
 - **Zero new dependencies** — `OpenAiLlm` (`openai_llm.rs`) builds directly on existing `reqwest` with separate completion vs streaming HTTP clients, bounded 256 KiB SSE line parsing, and instant upstream cancellation via `mpsc::Sender::closed()`. `futures-util` was already in the workspace lockfile.
 - **Pure domain core** — `domain/rag.rs` has zero `sqlx`/`axum` dependencies and owns query validation, `tiktoken-rs` exact context token budgeting (using a cached `CoreBPE` in `AppState`), XML fence escaping (`</source`, `</question`), deterministic `[N]` citation verification, and cost estimation.
 - **Zero-context short-circuit & verified citations** — empty retrieval returns a deterministic abstention (`finish_reason = "no_context"`) with `0` LLM calls. Streaming emits a metadata-only `sources` preview in `event: message_start` (no chunk text or `object_key`), streams `token` deltas immediately for minimal TTFT, and emits verified `event: citation` frames post-stream with hallucinated `[99]` markers dropped.
@@ -23,7 +23,7 @@ Phase 6 adds end-to-end Retrieval-Augmented Generation with Server-Sent Events (
 
 | File | Purpose |
 |---|---|
-| [`docs/adr/ADR-009-rag-streaming-and-usage.md`](adr/ADR-009-rag-streaming-and-usage.md) | Architectural decisions R1–R6 and explicit trade-offs / revisit conditions |
+| [`docs/adr/ADR-009-rag-streaming-and-usage.md`](../adr/ADR-009-rag-streaming-and-usage.md) | Architectural decisions R1–R6 and explicit trade-offs / revisit conditions |
 | [`crates/common-config/src/lib.rs`](../crates/common-config/src/lib.rs) | `RagConfig` (`LLM_*` and `RAG_*` env vars, redacted `Debug`, validation) wired into `AppConfig` |
 | [`.env.example`](../.env.example) | Documented Phase 6 `LLM_*` and `RAG_*` environment variables |
 | [`apps/tenant-saas/migrations/011_usage_records.sql`](../apps/tenant-saas/migrations/011_usage_records.sql) | Append-only `usage_records` table, tenant/actor indexes, `SELECT, INSERT` grants, and RLS policies |
@@ -38,7 +38,7 @@ Phase 6 adds end-to-end Retrieval-Augmented Generation with Server-Sent Events (
 | [`apps/tenant-saas/src/handlers/rag.rs`](../apps/tenant-saas/src/handlers/rag.rs), [`usage.rs`](../apps/tenant-saas/src/handlers/usage.rs), [`routes.rs`](../apps/tenant-saas/src/routes.rs) | HTTP handlers for `/rag/ask`, `/rag/ask/stream` (15 s SSE keep-alive), and `/usage`, merged under `/api/v1/tenants/{tenant_id}` |
 | [`tests/integration/rag.rs`](../tests/integration/rag.rs), [`rag_stream.rs`](../tests/integration/rag_stream.rs), [`usage.rs`](../tests/integration/usage.rs), [`rag_support.rs`](../tests/integration/rag_support.rs) | Integration tests covering shared & dedicated schemas, SSE wire contract, disconnect cancellation, concurrency cap, retries, breaker, 1-conn pool proof, usage RBAC & append-only grants |
 | [`tests/security/cross_tenant_rag.rs`](../tests/security/cross_tenant_rag.rs) | Cross-tenant isolation tests for shared & dedicated schemas, usage RLS, and tracing log hygiene |
-| [`docs/api/rag.md`](api/rag.md) | Complete HTTP & SSE API contract for `/rag/ask`, `/rag/ask/stream`, and `/usage` |
+| [`docs/api/rag.md`](../api/rag.md) | Complete HTTP & SSE API contract for `/rag/ask`, `/rag/ask/stream`, and `/usage` |
 
 ---
 
@@ -53,7 +53,7 @@ sequenceDiagram
 
     C->>API: POST /tenants/{id}/rag/ask/stream
     Note over API: TenantCtx auth + RagQuery::parse + acquire rag_stream_slots permit
-    API->>DB: begin_tenant_tx -> search_service::search (shared or dedicated schema)
+    API->>DB: begin_tenant_tx -> search_service::search_with_options (include_snippets=false, shared or dedicated)
     DB-->>API: Ranked chunks + metadata
     Note over API,DB: COMMIT (DB connection returned to pool)
     alt 0 chunks retrieved

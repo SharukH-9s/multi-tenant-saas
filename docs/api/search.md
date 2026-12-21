@@ -65,7 +65,7 @@ Cite a result by **`(document_id, chunk_index)`**. `chunk_id` is returned for de
 
 ### Ranking note
 
-Lexical search uses ranked-OR matching over PostgreSQL `websearch_to_tsquery('english', ...)` and scores candidates with `ts_rank(tsv_content, q_or) + ts_rank_cd(tsv_content, q_and)` (distinct-term coverage with sublinear term-frequency dampening on the OR query, plus a cover-density proximity boost when all positive terms match). It is **not** BM25.
+Lexical search uses 2-stage adaptive ranked-OR matching over PostgreSQL `websearch_to_tsquery('english', ...)`: Stage 1 retrieves strict-AND matches (chunks containing every positive term/phrase) via the GIN index ordered by `ts_rank_cd(tsv_content, q_and)` cover-density proximity, and Stage 2 fills any remaining slots with partial-OR matches ordered by `ts_rank(tsv_content, q_or, 32)` (length-normalized distinct-term coverage in `[0, 1)`). Pure-negation queries (with no positive terms or only stop words) return no lexical matches rather than scanning the full table. It is **not** BM25.
 
 ## 3. Errors
 
