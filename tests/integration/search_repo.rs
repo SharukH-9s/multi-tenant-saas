@@ -468,14 +468,41 @@ async fn lexical_ranked_or_preserves_negations_phrases_and_compound_identifiers(
     .unwrap();
     assert_eq!(dashed[0].chunk_id, valve_chunk);
 
-    // Pure negation does not error and excludes matching chunks.
-    let neg_only =
-        search_repo::lexical_candidates(&mut tx, SHARED_TARGET, f.tenant_id, "-sick", None, 10)
-            .await
-            .unwrap();
-    let neg_ids: Vec<Uuid> = neg_only.iter().map(|c| c.chunk_id).collect();
-    assert!(!neg_ids.contains(&pump_sick_chunk));
-    assert!(neg_ids.contains(&valve_chunk));
+    // Pure negation (and stop-word-only positive + negation) returns [] instead of
+    // running a full-table scan on `tsv_content @@ '!sick'`.
+    for neg_only in ["-sick", "the and of -sick"] {
+        let hits = search_repo::lexical_candidates(
+            &mut tx,
+            SHARED_TARGET,
+            f.tenant_id,
+            neg_only,
+            None,
+            10,
+        )
+        .await
+        .unwrap();
+        assert!(
+            hits.is_empty(),
+            "pure-negation query {neg_only:?} must return [] (got {hits:?})"
+        );
+    }
+
+    // Embedded inch-mark quotes do not swallow trailing words into a phrase.
+    let inch_hits = search_repo::lexical_candidates(
+        &mut tx,
+        SHARED_TARGET,
+        f.tenant_id,
+        "12\" valve 6\" steel",
+        None,
+        10,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        inch_hits.first().map(|c| c.chunk_id),
+        Some(valve_chunk),
+        "embedded quote query should match valve_chunk: {inch_hits:?}"
+    );
 }
 
 #[tokio::test]
@@ -509,4 +536,22 @@ async fn hydrate_extracts_snippet_around_partial_match_in_long_chunk() {
         snippet.contains("roll") && snippet.contains("days"),
         "expected snippet around partial match, got: {snippet}"
     );
+
+    // RAG path: include_snippets = false skips ts_headline and returns empty snippet
+    // while keeping full chunk content intact.
+    let parsed = tenant_saas::domain::search::build_ranked_or_query("roll over");
+    let no_snip =
+        search_repo::hydrate_parsed(&mut tx, SHARED_TARGET, f.tenant_id, &[id], &parsed, false)
+            .await
+            .unwrap();
+    assert_eq!(no_snip.len(), 1);
+    assert!(no_snip[0].snippet.is_empty());
+    assert!(no_snip[0].content.contains("annual leave"));
+
+    // Empty chunk_ids short-circuits without hitting the DB.
+    let empty =
+        search_repo::hydrate_parsed(&mut tx, SHARED_TARGET, f.tenant_id, &[], &parsed, true)
+            .await
+            .unwrap();
+    assert!(empty.is_empty());
 }

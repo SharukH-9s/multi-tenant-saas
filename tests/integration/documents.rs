@@ -786,3 +786,409 @@ async fn delete_document_permissions_and_lifecycle() {
     assert_eq!(status, StatusCode::NO_CONTENT);
     assert!(!app.object_exists(&row_c.object_key).await);
 }
+
+#[tokio::test]
+async fn viewer_rejected_before_consuming_upload_rate_limit() {
+    // Low upload RPM (1) proves Viewer 403 rejection happens BEFORE rate-limit charge.
+    let Some(app) = test_support::TestApp::spawn_with_options(test_support::TestAppOptions {
+        tenant_upload_rpm: Some(1),
+        tenant_rl_window_secs: Some(60),
+        ..Default::default()
+    })
+    .await
+    else {
+        return;
+    };
+
+    let owner = app.create_session().await;
+    let viewer = app.create_session().await;
+    let tenant_id = app.seed_membership(owner.user_id, "owner", "active").await;
+    app.add_member(tenant_id, viewer.user_id, "viewer", "active")
+        .await;
+
+    // 1. Viewer rejected 3x before consuming Tenant Upload RPM.
+    for _ in 0..3 {
+        let (s, _) = app
+            .upload_file(
+                tenant_id,
+                &viewer.access_token,
+                "v.txt",
+                b"viewer payload",
+                None,
+            )
+            .await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+        let (s_r, _) = app
+            .request(
+                Method::POST,
+                &format!(
+                    "/api/v1/tenants/{tenant_id}/documents/{}/retry",
+                    Uuid::new_v4()
+                ),
+                None,
+                Some(&viewer.access_token),
+            )
+            .await;
+        assert_eq!(s_r, StatusCode::FORBIDDEN);
+    }
+
+    // Owner still has their full 1-request Upload quota and succeeds -> documents.id == object_key UUID.
+    let (s, body) = app
+        .upload_file(tenant_id, &owner.access_token, "ok.txt", VALID_TXT, None)
+        .await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{body}");
+    let doc_id: Uuid = body["id"].as_str().unwrap().parse().unwrap();
+    let row = app.document_row(tenant_id, doc_id).await.unwrap();
+    assert_eq!(
+        row.object_key,
+        format!("tenants/{tenant_id}/documents/{doc_id}")
+    );
+}
+
+#[tokio::test]
+async fn phase3_validation_rbac_query_params_and_object_key_id_invariant() {
+    let Some(app) = TestApp::spawn().await else {
+        return;
+    };
+
+    let owner = app.create_session().await;
+    let tenant_id = app.seed_membership(owner.user_id, "owner", "active").await;
+
+    let (s, body) = app
+        .upload_file(tenant_id, &owner.access_token, "ok.txt", VALID_TXT, None)
+        .await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{body}");
+    let doc_id: Uuid = body["id"].as_str().unwrap().parse().unwrap();
+    let row = app.document_row(tenant_id, doc_id).await.unwrap();
+    assert_eq!(
+        row.object_key,
+        format!("tenants/{tenant_id}/documents/{doc_id}")
+    );
+
+    // 2. Bad PDF magic bytes (415), >4 KiB title (422), NUL title (422), Bidi filename (422) -> zero storage leaks.
+    let (s, _) = app
+        .upload_file(
+            tenant_id,
+            &owner.access_token,
+            "fake.pdf",
+            b"NOT-A-PDF-HEADER-0123456789",
+            Some("Fake PDF"),
+        )
+        .await;
+    assert_eq!(s, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+
+    let big_title = "T".repeat(5000);
+    let (s, _) = app
+        .upload_file(
+            tenant_id,
+            &owner.access_token,
+            "notes.txt",
+            b"valid body",
+            Some(&big_title),
+        )
+        .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let (s, _) = app
+        .upload_file(
+            tenant_id,
+            &owner.access_token,
+            "notes.txt",
+            b"valid body",
+            Some("Bad\0Title"),
+        )
+        .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let (s, _) = app
+        .upload_file(
+            tenant_id,
+            &owner.access_token,
+            "bad\u{202E}.txt",
+            b"valid body",
+            None,
+        )
+        .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let objs = app
+        .state
+        .storage
+        .list(&format!("tenants/{tenant_id}/"))
+        .await
+        .unwrap();
+    assert_eq!(objs.len(), 1, "only ok.txt may remain in storage");
+
+    // 3. GET /documents rejects partial cursors and unknown status (422).
+    for query in [
+        format!("after_id={doc_id}"),
+        "after_created_at=2026-01-01T00:00:00Z".to_string(),
+        "status=bogus".to_string(),
+    ] {
+        let (s, b) = app
+            .request(
+                Method::GET,
+                &format!("/api/v1/tenants/{tenant_id}/documents?{query}"),
+                None,
+                Some(&owner.access_token),
+            )
+            .await;
+        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{query}: {b}");
+    }
+}
+
+struct SlowBeginStorage {
+    inner: std::sync::Arc<dyn common_storage::FileStorage>,
+    delay: std::time::Duration,
+}
+
+#[async_trait::async_trait]
+impl common_storage::FileStorage for SlowBeginStorage {
+    async fn begin_write(
+        &self,
+        key: &str,
+    ) -> Result<Box<dyn common_storage::ObjectWriter>, common_storage::StorageError> {
+        tokio::time::sleep(self.delay).await;
+        self.inner.begin_write(key).await
+    }
+    async fn put(
+        &self,
+        key: &str,
+        bytes: bytes::Bytes,
+    ) -> Result<(), common_storage::StorageError> {
+        self.inner.put(key, bytes).await
+    }
+    async fn get(&self, key: &str) -> Result<bytes::Bytes, common_storage::StorageError> {
+        self.inner.get(key).await
+    }
+    async fn delete(&self, key: &str) -> Result<(), common_storage::StorageError> {
+        self.inner.delete(key).await
+    }
+    async fn list(
+        &self,
+        prefix: &str,
+    ) -> Result<Vec<common_storage::StoredObject>, common_storage::StorageError> {
+        self.inner.list(prefix).await
+    }
+    async fn health(&self) -> Result<(), common_storage::StorageError> {
+        self.inner.health().await
+    }
+}
+
+struct InternalErrorStorage {
+    inner: std::sync::Arc<dyn common_storage::FileStorage>,
+    fail_delete: std::sync::atomic::AtomicBool,
+    fail_write: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl common_storage::FileStorage for InternalErrorStorage {
+    async fn begin_write(
+        &self,
+        key: &str,
+    ) -> Result<Box<dyn common_storage::ObjectWriter>, common_storage::StorageError> {
+        if self.fail_write.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(common_storage::StorageError::Unavailable(
+                "https://minio.internal:9000/secret-bucket failure ".to_owned() + &"z".repeat(650),
+            ));
+        }
+        self.inner.begin_write(key).await
+    }
+    async fn put(
+        &self,
+        key: &str,
+        bytes: bytes::Bytes,
+    ) -> Result<(), common_storage::StorageError> {
+        self.inner.put(key, bytes).await
+    }
+    async fn get(&self, key: &str) -> Result<bytes::Bytes, common_storage::StorageError> {
+        self.inner.get(key).await
+    }
+    async fn delete(&self, key: &str) -> Result<(), common_storage::StorageError> {
+        if self.fail_delete.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(common_storage::StorageError::Backend(
+                "https://minio.internal:9000/secret-bucket/delete-err ".to_owned()
+                    + &"e".repeat(650),
+            ));
+        }
+        self.inner.delete(key).await
+    }
+    async fn list(
+        &self,
+        prefix: &str,
+    ) -> Result<Vec<common_storage::StoredObject>, common_storage::StorageError> {
+        self.inner.list(prefix).await
+    }
+    async fn health(&self) -> Result<(), common_storage::StorageError> {
+        self.inner.health().await
+    }
+}
+
+#[tokio::test]
+async fn concurrent_quota_boundary_upload_timeout_override_and_error_redaction() {
+    // 1. Concurrent uploads at quota boundary enforce exact max_documents = 2.
+    let Some(app) = test_support::TestApp::spawn_with_options(test_support::TestAppOptions {
+        quota_free_max_documents: Some(2),
+        quota_free_max_storage_bytes: Some(10_000),
+        ..Default::default()
+    })
+    .await
+    else {
+        return;
+    };
+
+    let session = app.create_session().await;
+    let tenant_id = app
+        .seed_membership(session.user_id, "owner", "active")
+        .await;
+
+    let mut handles = Vec::new();
+    for i in 0..5 {
+        let app = app.clone();
+        let token = session.access_token.clone();
+        handles.push(tokio::spawn(async move {
+            let body = format!("unique concurrent quota payload #{i}");
+            app.upload_file(
+                tenant_id,
+                &token,
+                &format!("q-{i}.txt"),
+                body.as_bytes(),
+                None,
+            )
+            .await
+        }));
+    }
+
+    let mut accepted = 0;
+    let mut quota_denied = 0;
+    for h in handles {
+        let (s, b) = h.await.unwrap();
+        match s {
+            StatusCode::ACCEPTED => accepted += 1,
+            StatusCode::TOO_MANY_REQUESTS => quota_denied += 1,
+            other => panic!("unexpected quota race status {other}: {b}"),
+        }
+    }
+    assert_eq!(accepted, 2);
+    assert_eq!(quota_denied, 3);
+
+    // 2. Upload route uses longer upload timeout even when standard timeout is 20ms.
+    let slow_state = app
+        .state
+        .clone()
+        .with_storage(std::sync::Arc::new(SlowBeginStorage {
+            inner: std::sync::Arc::clone(&app.state.storage),
+            delay: std::time::Duration::from_millis(80),
+        }));
+    let router = tenant_saas::routes::build_router_with_timeouts(
+        slow_state,
+        tenant_saas::middleware::RouteTimeouts {
+            standard: std::time::Duration::from_millis(20),
+            upload: std::time::Duration::from_secs(2),
+            rag: std::time::Duration::from_secs(2),
+        },
+    );
+    let tenant2 = app
+        .seed_membership(session.user_id, "owner", "active")
+        .await;
+    let boundary = "------------------------timeoutboundary";
+    let mut mp = Vec::new();
+    mp.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+    mp.extend_from_slice(b"Content-Disposition: form-data; name=\"file\"; filename=\"slow.txt\"\r\nContent-Type: text/plain\r\n\r\nSlow upload survives standard timeout\r\n");
+    mp.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+    let req = axum::http::Request::builder()
+        .method(Method::POST)
+        .uri(format!("/api/v1/tenants/{tenant2}/documents"))
+        .header("authorization", format!("Bearer {}", session.access_token))
+        .header(
+            "content-type",
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .header("x-forwarded-for", &app.client_ip)
+        .body(axum::body::Body::from(mp))
+        .unwrap();
+    let resp = tower::ServiceExt::oneshot(router, req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::ACCEPTED);
+
+    // 3. S3 internal URLs are redacted & DELETE with >500-char S3 failure cancels jobs,
+    //    keeps status='deleting', and truncates storage_orphans.last_error cleanly.
+    let faulty = std::sync::Arc::new(InternalErrorStorage {
+        inner: std::sync::Arc::clone(&app.state.storage),
+        fail_delete: std::sync::atomic::AtomicBool::new(false),
+        fail_write: std::sync::atomic::AtomicBool::new(true),
+    });
+    let faulty_app = app
+        .clone()
+        .with_state(app.state.clone().with_storage(faulty.clone()));
+
+    let (s_err, b_err) = faulty_app
+        .upload_file(
+            tenant2,
+            &session.access_token,
+            "fail.txt",
+            b"redaction test",
+            None,
+        )
+        .await;
+    assert_eq!(s_err, StatusCode::SERVICE_UNAVAILABLE, "{b_err}");
+    let err_str = b_err.to_string();
+    assert!(!err_str.contains("minio.internal"), "{err_str}");
+    assert!(!err_str.contains("secret-bucket"), "{err_str}");
+
+    faulty
+        .fail_write
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    faulty
+        .fail_delete
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+
+    let (s_up, b_up) = faulty_app
+        .upload_file(
+            tenant2,
+            &session.access_token,
+            "del.txt",
+            b"delete cancels active job",
+            None,
+        )
+        .await;
+    assert_eq!(s_up, StatusCode::ACCEPTED, "{b_up}");
+    let del_doc_id: Uuid = b_up["id"].as_str().unwrap().parse().unwrap();
+    let row_del = faulty_app.document_row(tenant2, del_doc_id).await.unwrap();
+
+    let (s_d, b_d) = faulty_app
+        .request(
+            Method::DELETE,
+            &format!("/api/v1/tenants/{tenant2}/documents/{del_doc_id}"),
+            None,
+            Some(&session.access_token),
+        )
+        .await;
+    assert_eq!(s_d, StatusCode::NO_CONTENT, "{b_d}");
+
+    let row_after = faulty_app.document_row(tenant2, del_doc_id).await.unwrap();
+    assert_eq!(row_after.status, "deleting");
+
+    let (job_status,): (String,) =
+        sqlx::query_as("SELECT status FROM ingestion_jobs WHERE document_id = $1")
+            .bind(del_doc_id)
+            .fetch_one(app.owner())
+            .await
+            .unwrap();
+    assert_eq!(job_status, "cancelled");
+
+    let (last_error,): (Option<String>,) =
+        sqlx::query_as("SELECT last_error FROM storage_orphans WHERE object_key = $1")
+            .bind(&row_del.object_key)
+            .fetch_one(app.owner())
+            .await
+            .unwrap();
+    let err_len = last_error.expect("orphan recorded").chars().count();
+    assert!((1..=500).contains(&err_len), "len={err_len}");
+
+    // Remove synthetic orphan row so subsequent global reconciler tests stay isolated.
+    sqlx::query("DELETE FROM storage_orphans WHERE object_key = $1")
+        .bind(&row_del.object_key)
+        .execute(app.owner())
+        .await
+        .unwrap();
+}

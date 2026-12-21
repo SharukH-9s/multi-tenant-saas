@@ -19,6 +19,7 @@ pub struct OpenAiEmbedder {
     client: reqwest::Client,
     url: String,
     api_key: String,
+    use_azure_api_key: bool,
     model: String,
     dim: usize,
 }
@@ -57,7 +58,11 @@ impl OpenAiEmbedder {
             .filter(|b| !b.trim().is_empty())
             .unwrap_or(DEFAULT_BASE_URL)
             .trim_end_matches('/');
-        let url = match api_version.filter(|v| !v.trim().is_empty()) {
+        let clean_api_version = api_version.filter(|v| !v.trim().is_empty());
+        let use_azure_api_key = clean_api_version.is_some()
+            || base.contains(".openai.azure.com")
+            || base.contains(".cognitiveservices.azure.com");
+        let url = match clean_api_version {
             Some(v) => format!("{base}/embeddings?api-version={v}"),
             None => format!("{base}/embeddings"),
         };
@@ -65,6 +70,7 @@ impl OpenAiEmbedder {
             client,
             url,
             api_key,
+            use_azure_api_key,
             model,
             dim,
         })
@@ -74,6 +80,10 @@ impl OpenAiEmbedder {
         match status.as_u16() {
             429 => EmbeddingError::Transient {
                 reason: "provider rate limited the request".into(),
+                retry_after,
+            },
+            408 | 425 => EmbeddingError::Transient {
+                reason: format!("provider returned HTTP {}", status.as_u16()),
                 retry_after,
             },
             401 | 403 => {
@@ -117,6 +127,10 @@ impl OpenAiEmbedder {
 
 #[async_trait]
 impl EmbeddingProvider for OpenAiEmbedder {
+    fn provider_name(&self) -> &'static str {
+        "openai"
+    }
+
     fn model(&self) -> &str {
         &self.model
     }
@@ -137,26 +151,31 @@ impl EmbeddingProvider for OpenAiEmbedder {
             });
         }
 
-        let resp = self
-            .client
-            .post(&self.url)
-            .bearer_auth(&self.api_key)
-            .json(&serde_json::json!({
-                "model": self.model,
-                "input": inputs,
-                "encoding_format": "float",
-            }))
-            .send()
-            .await
-            .map_err(|e| {
-                EmbeddingError::transient(if e.is_timeout() {
-                    "request timed out"
-                } else if e.is_connect() {
-                    "connection failed"
-                } else {
-                    "request failed"
-                })
-            })?;
+        let mut payload = serde_json::json!({
+            "model": self.model,
+            "input": inputs,
+            "encoding_format": "float",
+        });
+        if self.model.starts_with("text-embedding-3") {
+            payload["dimensions"] = serde_json::json!(self.dim);
+        }
+
+        let req = self.client.post(&self.url);
+        let req = if self.use_azure_api_key {
+            req.header("api-key", &self.api_key)
+        } else {
+            req.bearer_auth(&self.api_key)
+        };
+
+        let resp = req.json(&payload).send().await.map_err(|e| {
+            EmbeddingError::transient(if e.is_timeout() {
+                "request timed out"
+            } else if e.is_connect() {
+                "connection failed"
+            } else {
+                "request failed"
+            })
+        })?;
 
         let status = resp.status();
         if !status.is_success() {
@@ -176,8 +195,13 @@ impl EmbeddingProvider for OpenAiEmbedder {
             .saturating_add(BODY_SLACK_BYTES);
         let bytes = Self::read_capped(resp, cap).await?;
 
-        let mut parsed: ResponseBody = serde_json::from_slice(&bytes)
-            .map_err(|_| EmbeddingError::invalid("malformed response body"))?;
+        let mut parsed: ResponseBody = serde_json::from_slice(&bytes).map_err(|err| {
+            if err.is_eof() {
+                EmbeddingError::transient("truncated embedding response")
+            } else {
+                EmbeddingError::invalid("malformed response body")
+            }
+        })?;
 
         let prompt_tokens = parsed.usage.and_then(|u| u.prompt_tokens);
         if let Some(tokens) = prompt_tokens {
@@ -574,5 +598,45 @@ mod tests {
     async fn empty_input_makes_no_request() {
         let e = embedder("http://127.0.0.1:1");
         assert!(e.embed(&[]).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn transient_408_425_and_truncated_json_plus_dimensions_and_azure_header() {
+        for code in [408, 425] {
+            let err = run_status(code).await;
+            assert!(
+                matches!(err, EmbeddingError::Transient { .. }),
+                "{code}: {err:?}"
+            );
+        }
+
+        let base = serve(Arc::new(|_, _| {
+            (StatusCode::OK, r#"{"data":[{"index":0"#).into_response()
+        }))
+        .await;
+        let err = embedder(&base).embed(&inputs(1)).await.unwrap_err();
+        assert!(matches!(err, EmbeddingError::Transient { .. }), "{err:?}");
+
+        let seen: Arc<Mutex<Option<(HeaderMap, serde_json::Value)>>> = Arc::new(Mutex::new(None));
+        let s = seen.clone();
+        let az_base = serve(Arc::new(move |h, b| {
+            *s.lock().unwrap() = Some((h, serde_json::from_slice(&b).unwrap()));
+            json_ok(&[(0, [1.0, 0.0, 0.0, 0.0])])
+        }))
+        .await;
+        let az = OpenAiEmbedder::new(
+            Some(&az_base),
+            KEY.into(),
+            "text-embedding-3-small".into(),
+            DIM,
+            Duration::from_secs(5),
+            Some("2024-02-01"),
+        )
+        .unwrap();
+        az.embed(&inputs(1)).await.unwrap();
+        let (headers, body) = seen.lock().unwrap().take().unwrap();
+        assert_eq!(headers.get("api-key"), Some(&HeaderValue::from_static(KEY)));
+        assert!(headers.get("authorization").is_none());
+        assert_eq!(body["dimensions"], DIM);
     }
 }

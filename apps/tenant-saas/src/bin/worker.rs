@@ -6,20 +6,35 @@
 
 use std::sync::Arc;
 
+use axum::{routing::get, Router};
 use common_config::AppConfig;
 use common_messaging::{StreamClient, StreamConfig};
-use sqlx::PgPool;
-use tenant_saas::{app_state::AppState, workers::supervisor};
+use tenant_saas::{app_state::AppState, handlers, workers::supervisor};
 use tokio_util::sync::CancellationToken;
 
 /// Publisher, sweeper and reconciler each use a connection besides the
 /// `WORKER_CONCURRENCY` jobs.
 const BACKGROUND_CONNECTIONS: u32 = 3;
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
+    if std::env::args().nth(1).as_deref() == Some("--internal-parse-pdf") {
+        return tenant_saas::ingestion::parser::run_pdf_subprocess_main();
+    }
+
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(async_main())
+}
+
+async fn async_main() -> anyhow::Result<()> {
     let config = AppConfig::load()?;
-    common_telemetry::init_tracing(&config.app.rust_log);
+    let mut telemetry_cfg = config.telemetry.clone();
+    if telemetry_cfg.service_name == "tenant-saas" {
+        telemetry_cfg.service_name = "tenant-saas-worker".into();
+    }
+    let mut telemetry_guard =
+        common_telemetry::init_telemetry(&config.app.rust_log, &telemetry_cfg);
 
     let needed = config.ingestion.worker_concurrency as u32 + BACKGROUND_CONNECTIONS;
     if config.database.max_connections < needed {
@@ -31,16 +46,7 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let db = common_database::create_pool(&config.database).await?;
-    let mut state = AppState::new(db, Arc::new(config.clone()))?;
-    if let Some(url) = config.database.migration_url.as_deref() {
-        // Only the storage reconciler uses the owner pool.
-        match PgPool::connect(url).await {
-            Ok(pool) => state = state.with_owner_pool(pool),
-            Err(e) => {
-                tracing::warn!(error = %e, "owner pool unavailable, reconciler passes 2 and 3 are skipped")
-            }
-        }
-    }
+    let state = AppState::new(db, Arc::new(config.clone()))?;
 
     let streams = Arc::new(StreamClient::new_lazy(StreamConfig::new(
         config.redis.url.clone(),
@@ -49,32 +55,46 @@ async fn main() -> anyhow::Result<()> {
     ))?);
 
     let cancel = CancellationToken::new();
-    tokio::spawn(shutdown_signal(cancel.clone()));
+    let shutdown_cancel = cancel.clone();
+    tokio::spawn(async move {
+        tenant_saas::routes::shutdown_signal().await;
+        tracing::info!("shutdown signal received");
+        shutdown_cancel.cancel();
+    });
 
-    supervisor::run(state, streams, cancel).await
-}
-
-/// Cancels `cancel` on Ctrl+C, and on SIGTERM where available.
-async fn shutdown_signal(cancel: CancellationToken) {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{signal, SignalKind};
-        match signal(SignalKind::terminate()) {
-            Ok(mut term) => {
-                tokio::select! {
-                    _ = tokio::signal::ctrl_c() => {}
-                    _ = term.recv() => {}
+    let metrics_task = config.telemetry.worker_metrics_port.map(|port| {
+        let metrics_state = state.clone();
+        let metrics_cancel = cancel.clone();
+        let host = config.app.host.clone();
+        tokio::spawn(async move {
+            let addr = format!("{host}:{port}");
+            match tokio::net::TcpListener::bind(&addr).await {
+                Ok(listener) => {
+                    tracing::info!(address = %addr, "worker metrics listening");
+                    let app = Router::new()
+                        .route("/metrics", get(handlers::metrics::prometheus))
+                        .with_state(metrics_state);
+                    if let Err(e) = axum::serve(listener, app)
+                        .with_graceful_shutdown(async move {
+                            metrics_cancel.cancelled().await;
+                        })
+                        .await
+                    {
+                        tracing::warn!(error = %e, "worker metrics server exited with error");
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(address = %addr, error = %e, "failed to bind worker metrics port");
                 }
             }
-            Err(_) => {
-                let _ = tokio::signal::ctrl_c().await;
-            }
-        }
+        })
+    });
+
+    let res = supervisor::run(state.clone(), streams, cancel).await;
+    if let Some(handle) = metrics_task {
+        let _ = handle.await;
     }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
-    }
-    tracing::info!("shutdown signal received");
-    cancel.cancel();
+    state.db.close().await;
+    telemetry_guard.shutdown();
+    res
 }

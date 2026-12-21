@@ -76,6 +76,21 @@ pub struct TestAppOptions {
     pub window_secs: Option<u64>,
     pub redis_url: Option<String>,
     pub trusted_proxy_hops: Option<u8>,
+    pub tenant_rl_window_secs: Option<u64>,
+    pub tenant_upload_rpm: Option<u32>,
+    pub tenant_search_rpm: Option<u32>,
+    pub tenant_rag_rpm: Option<u32>,
+    pub tenant_local_fallback_pct: Option<u32>,
+    pub rag_max_streams_per_tenant: Option<usize>,
+    pub quota_free_max_documents: Option<u64>,
+    pub quota_free_max_storage_bytes: Option<u64>,
+    pub quota_free_max_monthly_tokens: Option<u64>,
+    pub quota_free_max_monthly_usd: Option<f64>,
+    pub cache_embedding_enabled: Option<bool>,
+    pub cache_embedding_ttl_secs: Option<u64>,
+    pub metrics_auth_token: Option<String>,
+    pub shutdown_readiness_drain_secs: Option<u64>,
+    pub shutdown_grace_secs: Option<u64>,
 }
 
 #[derive(Clone)]
@@ -127,6 +142,39 @@ impl TestApp {
             "AUTH_RATE_LIMIT_PER_IP" => Some(options.per_ip.unwrap_or(10_000).to_string()),
             "AUTH_RATE_LIMIT_PER_EMAIL" => Some(options.per_email.unwrap_or(10_000).to_string()),
             "AUTH_RATE_LIMIT_WINDOW_SECS" => options.window_secs.map(|w| w.to_string()),
+            "TENANT_RATE_LIMIT_WINDOW_SECS" => options.tenant_rl_window_secs.map(|w| w.to_string()),
+            "TENANT_RATE_LIMIT_UPLOAD_RPM" => {
+                Some(options.tenant_upload_rpm.unwrap_or(10_000).to_string())
+            }
+            "TENANT_RATE_LIMIT_SEARCH_RPM" => {
+                Some(options.tenant_search_rpm.unwrap_or(10_000).to_string())
+            }
+            "TENANT_RATE_LIMIT_RAG_RPM" => {
+                Some(options.tenant_rag_rpm.unwrap_or(10_000).to_string())
+            }
+            "TENANT_RATE_LIMIT_LOCAL_FALLBACK_PCT" => {
+                options.tenant_local_fallback_pct.map(|p| p.to_string())
+            }
+            "RAG_MAX_STREAMS_PER_TENANT" => {
+                options.rag_max_streams_per_tenant.map(|s| s.to_string())
+            }
+            "QUOTA_FREE_MAX_DOCUMENTS" => options.quota_free_max_documents.map(|v| v.to_string()),
+            "QUOTA_FREE_MAX_STORAGE_BYTES" => {
+                options.quota_free_max_storage_bytes.map(|v| v.to_string())
+            }
+            "QUOTA_FREE_MAX_MONTHLY_TOKENS" => {
+                options.quota_free_max_monthly_tokens.map(|v| v.to_string())
+            }
+            "QUOTA_FREE_MAX_MONTHLY_USD" => {
+                options.quota_free_max_monthly_usd.map(|v| v.to_string())
+            }
+            "CACHE_EMBEDDING_ENABLED" => options.cache_embedding_enabled.map(|b| b.to_string()),
+            "CACHE_EMBEDDING_TTL_SECS" => options.cache_embedding_ttl_secs.map(|v| v.to_string()),
+            "METRICS_AUTH_TOKEN" => options.metrics_auth_token.clone(),
+            "SHUTDOWN_READINESS_DRAIN_SECS" => {
+                options.shutdown_readiness_drain_secs.map(|v| v.to_string())
+            }
+            "SHUTDOWN_GRACE_SECS" => options.shutdown_grace_secs.map(|v| v.to_string()),
             "REDIS_URL" => options
                 .redis_url
                 .clone()
@@ -164,11 +212,8 @@ impl TestApp {
             None => None,
         };
 
-        let mut state =
+        let state =
             AppState::new(runtime_pool.clone(), Arc::new(config)).expect("valid test config");
-        if let Some(ref owner) = owner_pool {
-            state = state.with_owner_pool(owner.clone());
-        }
 
         // Unique client IP per test app instance so tests running concurrently don't share buckets
         let client_ip = format!(
@@ -211,7 +256,7 @@ impl TestApp {
         let mut builder = Request::builder()
             .method(method)
             .uri(path)
-            .header("x-forwarded-for", format!("{}, 10.0.0.1", self.client_ip));
+            .header("x-forwarded-for", &self.client_ip);
         if let Some(token) = bearer {
             builder = builder.header("authorization", format!("Bearer {token}"));
         }
@@ -236,7 +281,7 @@ impl TestApp {
             .method(Method::POST)
             .uri(path)
             .header("content-type", "application/json")
-            .header("x-forwarded-for", format!("{}, 10.0.0.1", self.client_ip))
+            .header("x-forwarded-for", &self.client_ip)
             .body(Body::from(body))
             .expect("valid request");
         self.router
@@ -288,7 +333,7 @@ impl TestApp {
             builder = builder.header("authorization", format!("Bearer {token}"));
         }
         if let Some(ip) = ip {
-            builder = builder.header("x-forwarded-for", format!("{ip}, 10.0.0.1"));
+            builder = builder.header("x-forwarded-for", ip);
         }
         let request = match body {
             Some(json) => builder
@@ -451,6 +496,18 @@ impl TestApp {
         tx.commit().await.expect("commit");
     }
 
+    pub async fn set_tenant_plan(&self, tenant_id: Uuid, plan: &str) {
+        let mut tx = self.owner_scoped_tx(tenant_id, Uuid::new_v4()).await;
+        let result = sqlx::query("UPDATE tenants SET plan = $2 WHERE id = $1")
+            .bind(tenant_id)
+            .bind(plan)
+            .execute(&mut *tx)
+            .await
+            .expect("update tenant plan");
+        assert_eq!(result.rows_affected(), 1);
+        tx.commit().await.expect("commit");
+    }
+
     /// Changes a membership's role and status. Do not use it to demote the last owner.
     pub async fn update_member(&self, tenant_id: Uuid, user_id: Uuid, role: &str, status: &str) {
         let mut tx = self.owner_scoped_tx(tenant_id, user_id).await;
@@ -515,7 +572,7 @@ impl TestApp {
                 "content-type",
                 format!("multipart/form-data; boundary={boundary}"),
             )
-            .header("x-forwarded-for", format!("{}, 10.0.0.1", self.client_ip))
+            .header("x-forwarded-for", &self.client_ip)
             .body(Body::from(body))
             .expect("valid request");
 
@@ -583,7 +640,7 @@ impl TestApp {
                 "content-type",
                 format!("multipart/form-data; boundary={boundary}"),
             )
-            .header("x-forwarded-for", format!("{}, 10.0.0.1", self.client_ip))
+            .header("x-forwarded-for", &self.client_ip)
             .body(Body::from(body))
             .expect("valid request");
 

@@ -34,7 +34,13 @@ uuid = { version = "1", features = ["serde", "v4"] }
 
 # --- Observability ---
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "registry"] }
+metrics = "0.25"
+metrics-exporter-prometheus = { version = "0.19", default-features = false }
+opentelemetry = { version = "0.33", default-features = false, features = ["trace"] }
+opentelemetry_sdk = { version = "0.33", default-features = false, features = ["trace", "rt-tokio"] }
+opentelemetry-otlp = { version = "0.33", default-features = false, features = ["trace", "http-proto", "reqwest-blocking-client", "reqwest-rustls"] }
+tracing-opentelemetry = { version = "0.34", default-features = false }
 
 anyhow = "1"
 # --- Error handling ---
@@ -61,6 +67,8 @@ futures-util = { version = "0.3" }
 tokio-util   = "0.7"
 tiktoken-rs  = "0.6"
 pdf-extract  = "0.7"
+flate2       = "1"
+libc         = "0.2"
 reqwest      = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 
 # --- Test helpers ---

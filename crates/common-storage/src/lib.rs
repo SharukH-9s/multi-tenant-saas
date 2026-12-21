@@ -12,11 +12,9 @@
 //! | `local`                  | `LocalFileSystem` | Offline dev without Docker             |
 //! | `memory`                 | `InMemory`        | Unit/integration tests                 |
 
-use std::sync::Arc;
-
 use async_trait::async_trait;
 use bytes::Bytes;
-use common_config::StorageConfig;
+use futures_util::stream::BoxStream;
 
 pub mod error;
 pub mod factory;
@@ -82,6 +80,18 @@ pub trait FileStorage: Send + Sync {
     /// Lists objects whose keys start with `prefix`.
     async fn list(&self, prefix: &str) -> Result<Vec<StoredObject>, StorageError>;
 
+    /// Streams objects whose keys start with `prefix` incrementally without
+    /// buffering the entire bucket listing in memory.
+    async fn list_stream(
+        &self,
+        prefix: &str,
+    ) -> Result<BoxStream<'static, Result<StoredObject, StorageError>>, StorageError> {
+        let items = self.list(prefix).await?;
+        Ok(Box::pin(futures_util::stream::iter(
+            items.into_iter().map(Ok),
+        )))
+    }
+
     /// Cheap reachability probe for `/health/dependencies`. Must never write.
     async fn health(&self) -> Result<(), StorageError>;
 }
@@ -93,23 +103,12 @@ pub trait FileStorage: Send + Sync {
 /// Returns an in-memory [`FileStorage`] using the default part size (8 MiB).
 /// Equivalent to calling [`build_storage`] with `backend = "memory"`.
 #[cfg(test)]
-pub fn in_memory_storage() -> Arc<dyn FileStorage> {
+pub fn in_memory_storage() -> std::sync::Arc<dyn FileStorage> {
     use object_store::memory::InMemory;
     use object_store_backend::ObjectStoreBackend;
-    Arc::new(ObjectStoreBackend::new(
-        Arc::new(InMemory::new()),
+    std::sync::Arc::new(ObjectStoreBackend::new(
+        std::sync::Arc::new(InMemory::new()),
         8 * 1024 * 1024,
-    ))
-}
-
-/// Creates in-memory storage using [`StorageConfig`] defaults.
-/// Used by `AppState::new` when `AppState::with_storage` is not called.
-pub fn default_memory_storage(config: &StorageConfig) -> Arc<dyn FileStorage> {
-    use object_store::memory::InMemory;
-    use object_store_backend::ObjectStoreBackend;
-    Arc::new(ObjectStoreBackend::new(
-        Arc::new(InMemory::new()),
-        config.part_size_bytes,
     ))
 }
 
@@ -121,7 +120,10 @@ pub fn default_memory_storage(config: &StorageConfig) -> Arc<dyn FileStorage> {
 mod tests {
     //! All tests use the in-memory backend: no database, no network, no Docker.
 
+    use std::sync::Arc;
+
     use super::*;
+    use common_config::StorageConfig;
     use object_store::memory::InMemory;
     use object_store_backend::ObjectStoreBackend;
 

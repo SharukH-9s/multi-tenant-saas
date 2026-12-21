@@ -93,8 +93,9 @@ impl ValidatedSchema {
 ///
 /// * **HTTP path** — resolved once per request at middleware time by
 ///   `auth::tenant_resolver::resolve`, carried in `RequestContext`.
-/// * **Worker path** — resolved at the transaction execution boundary by
-///   `repositories::tenant_repo::get_dedicated_schema`.
+/// * **Worker path** — resolved at the transaction execution boundary under
+///   the shared promotion advisory lock by
+///   `repositories::tenant_repo::acquire_chunk_write_target`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChunkTarget {
     /// Tenant uses the shared `public.document_chunks` table.
@@ -122,6 +123,14 @@ impl ChunkTarget {
         match self {
             Self::Shared => Cow::Borrowed("public.document_chunks"),
             Self::Dedicated(schema) => Cow::Owned(format!("{}.document_chunks", schema.as_str())),
+        }
+    }
+
+    /// The schema name (`"public"` or `"tenant_<suffix>"`), without table suffix.
+    pub fn schema(&self) -> &str {
+        match self {
+            Self::Shared => "public",
+            Self::Dedicated(schema) => schema.as_str(),
         }
     }
 

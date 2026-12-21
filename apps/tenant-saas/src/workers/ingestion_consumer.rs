@@ -9,11 +9,14 @@ use std::{
 };
 
 use common_messaging::{Delivery, StreamClient};
-use tokio::sync::Semaphore;
+use tokio::{sync::Semaphore, task::JoinSet};
 use tokio_util::sync::CancellationToken;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
-use crate::services::ingestion_service::{self, IngestionDeps};
+use crate::{
+    services::ingestion_service::{self, IngestionDeps},
+    workers::supervisor::panic_payload_message,
+};
 
 const BACKOFF: Duration = Duration::from_secs(1);
 
@@ -48,21 +51,45 @@ pub async fn run(deps: Arc<IngestionDeps>, streams: Arc<StreamClient>, cancel: C
     let mut reclaim_interval = tokio::time::interval(Duration::from_secs(30));
     reclaim_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut reclaim_cursor = "0-0".to_string();
+    let mut in_flight: JoinSet<()> = JoinSet::new();
 
     info!(concurrency, "ingestion consumer started");
 
     loop {
         tokio::select! {
-            _ = cancel.cancelled() => return,
+            biased;
+
+            _ = cancel.cancelled() => break,
+
+            Some(res) = in_flight.join_next(), if !in_flight.is_empty() => {
+                drain_join_result(res);
+            }
 
             _ = reclaim_interval.tick() => {
                 let free = slots.available_permits();
                 if free > 0 {
                     let min_idle_ms = deps.state.config.ingestion.job_lease_secs * 1000;
-                    match streams.reclaim(&deps.worker_id, min_idle_ms, &reclaim_cursor, free).await {
+                    let reclaim_res = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => break,
+                        res = streams.reclaim(&deps.worker_id, min_idle_ms, &reclaim_cursor, free) => res,
+                    };
+                    match reclaim_res {
                         Ok((next_cursor, deliveries)) => {
                             reclaim_cursor = next_cursor;
-                            dispatch_deliveries(&deps, &streams, &slots, deliveries, &cancel).await;
+                            if !dispatch_deliveries(
+                                &mut in_flight,
+                                &deps,
+                                &streams,
+                                &slots,
+                                None,
+                                deliveries,
+                                &cancel,
+                            )
+                            .await
+                            {
+                                break;
+                            }
                         }
                         Err(e) => {
                             warn!(error = %e, "failed to reclaim stream entries");
@@ -74,27 +101,42 @@ pub async fn run(deps: Arc<IngestionDeps>, streams: Arc<StreamClient>, cancel: C
             permit = slots.clone().acquire_owned() => {
                 let permit = match permit {
                     Ok(p) => p,
-                    Err(_) => return, // semaphore closed
+                    Err(_) => break, // semaphore closed
                 };
 
                 let free = slots.available_permits() + 1; // including the permit we just acquired
-                match streams.read(&deps.worker_id, free).await {
+                let read_res = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {
+                        drop(permit);
+                        break;
+                    }
+                    res = streams.read(&deps.worker_id, free) => res,
+                };
+                match read_res {
                     Ok(deliveries) if deliveries.is_empty() => {
                         drop(permit);
                     }
-                    Ok(mut deliveries) => {
-                        // First delivery uses our acquired permit
-                        let first = deliveries.remove(0);
-                        spawn_delivery(&deps, &streams, permit, first);
-
-                        // Any remaining deliveries acquire their own permits
-                        dispatch_deliveries(&deps, &streams, &slots, deliveries, &cancel).await;
+                    Ok(deliveries) => {
+                        if !dispatch_deliveries(
+                            &mut in_flight,
+                            &deps,
+                            &streams,
+                            &slots,
+                            Some(permit),
+                            deliveries,
+                            &cancel,
+                        )
+                        .await
+                        {
+                            break;
+                        }
                     }
                     Err(e) => {
                         warn!(error = %e, "stream read failed, backing off");
                         drop(permit);
                         tokio::select! {
-                            _ = cancel.cancelled() => return,
+                            _ = cancel.cancelled() => break,
                             _ = tokio::time::sleep(BACKOFF) => {}
                         }
                     }
@@ -102,33 +144,61 @@ pub async fn run(deps: Arc<IngestionDeps>, streams: Arc<StreamClient>, cancel: C
             }
         }
     }
+
+    if !in_flight.is_empty() {
+        info!(
+            pending = in_flight.len(),
+            "ingestion consumer draining in-flight deliveries"
+        );
+    }
+    while let Some(res) = in_flight.join_next().await {
+        drain_join_result(res);
+    }
+    info!("ingestion consumer stopped");
 }
 
 async fn dispatch_deliveries(
+    in_flight: &mut JoinSet<()>,
     deps: &Arc<IngestionDeps>,
     streams: &Arc<StreamClient>,
     slots: &Arc<Semaphore>,
+    mut preacquired_permit: Option<tokio::sync::OwnedSemaphorePermit>,
     deliveries: Vec<Delivery>,
     cancel: &CancellationToken,
-) {
+) -> bool {
     for delivery in deliveries {
-        let permit = match slots.clone().try_acquire_owned() {
-            Ok(p) => p,
-            Err(_) => {
-                tokio::select! {
-                    _ = cancel.cancelled() => return,
-                    p = slots.clone().acquire_owned() => match p {
-                        Ok(p) => p,
-                        Err(_) => return,
-                    }
+        let permit = match preacquired_permit.take() {
+            Some(p) => p,
+            None => tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return false,
+                p = slots.clone().acquire_owned() => match p {
+                    Ok(p) => p,
+                    Err(_) => return false,
                 }
-            }
+            },
         };
-        spawn_delivery(deps, streams, permit, delivery);
+        spawn_delivery(in_flight, deps, streams, permit, delivery);
+    }
+    true
+}
+
+fn drain_join_result(res: Result<(), tokio::task::JoinError>) {
+    if let Err(e) = res {
+        if e.is_panic() {
+            let payload = e.into_panic();
+            error!(
+                panic = panic_payload_message(payload.as_ref()),
+                "delivery task panicked"
+            );
+        } else if !e.is_cancelled() {
+            warn!(error = %e, "delivery task aborted unexpectedly");
+        }
     }
 }
 
 fn spawn_delivery(
+    in_flight: &mut JoinSet<()>,
     deps: &Arc<IngestionDeps>,
     streams: &Arc<StreamClient>,
     permit: tokio::sync::OwnedSemaphorePermit,
@@ -138,7 +208,7 @@ fn spawn_delivery(
     let streams = streams.clone();
     let stream_id = delivery.stream_id;
 
-    tokio::spawn(async move {
+    in_flight.spawn(async move {
         let _permit = permit;
         let _in_flight = InFlightGuard::new();
         match delivery.event {

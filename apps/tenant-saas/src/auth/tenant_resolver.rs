@@ -22,7 +22,7 @@ use uuid::Uuid;
 use crate::{
     app_state::AppState,
     auth::request_context::RequestContext,
-    domain::chunk::ChunkTarget,
+    domain::{chunk::ChunkTarget, quota::TenantPlan},
     repositories::membership_repo::{self, AccessRow},
 };
 
@@ -100,10 +100,16 @@ fn decide(
     // a corrupted value must never reach a SQL identifier interpolation site.
     let chunk_target = ChunkTarget::from_db_opt(row.dedicated_schema.as_deref())
         .map_err(|e| AppError::Internal(format!("chunk target resolution: {e}")))?;
+    let plan = row
+        .tenant_plan
+        .as_deref()
+        .map(TenantPlan::from_db)
+        .unwrap_or(TenantPlan::Free);
 
     Ok(RequestContext::new(
         TenantContext::from_verified_membership(tenant_id, user_id, role),
         chunk_target,
+        plan,
     ))
 }
 
@@ -118,6 +124,7 @@ mod tests {
             role: Some("member".into()),
             membership_status: Some("active".into()),
             tenant_status: Some("active".into()),
+            tenant_plan: Some("free".into()),
             dedicated_schema: None,
         }
     }
@@ -170,6 +177,7 @@ mod tests {
             role: None,
             membership_status: None,
             tenant_status: None,
+            tenant_plan: None,
             dedicated_schema: None,
         };
         assert!(matches!(run(Some(row)), Err(AppError::Unauthorized)));
@@ -268,5 +276,22 @@ mod tests {
             ..good_row()
         };
         assert!(matches!(run(Some(row)), Err(AppError::Internal(_))));
+    }
+
+    #[test]
+    fn tenant_plan_is_resolved_on_request_context() {
+        for (raw, expected) in [
+            ("free", TenantPlan::Free),
+            ("pro", TenantPlan::Pro),
+            ("enterprise", TenantPlan::Enterprise),
+            ("unknown-tier", TenantPlan::Free),
+        ] {
+            let row = AccessRow {
+                tenant_plan: Some(raw.into()),
+                ..good_row()
+            };
+            let rc = run(Some(row)).unwrap();
+            assert_eq!(rc.plan, expected, "plan {raw}");
+        }
     }
 }

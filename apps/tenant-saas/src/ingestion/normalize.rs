@@ -3,17 +3,23 @@
 /// Normalizes one section. Idempotent: `normalize(normalize(x)) == normalize(x)`.
 ///
 /// 1. `\r\n` and `\r` become `\n`.
-/// 2. Control characters other than `\n` and `\t` are removed (including NUL and `U+FEFF`).
+/// 2. Control characters other than `\n` and `\t` are removed (including NUL,
+///    `U+FEFF`, soft hyphen `U+00AD`, and zero-width space `U+200B`).
 /// 3. Trailing whitespace is trimmed on each line.
 /// 4. Three or more consecutive newlines collapse to two.
-/// 5. PDF only: a hyphenated line break between lowercase letters is joined.
+/// 5. PDF only: common ligatures (`ﬁ`/`ﬂ`/`ﬀ`/`ﬃ`/`ﬄ`) are decomposed and a
+///    hyphenated line break between lowercase letters is joined.
 /// 6. The section is trimmed.
 pub fn normalize(input: &str, is_pdf: bool) -> String {
     let s = normalize_newlines(input);
     let s = strip_control_chars(&s);
     let s = trim_line_ends(&s);
     let s = collapse_newlines(&s);
-    let s = if is_pdf { join_hyphenated(&s) } else { s };
+    let s = if is_pdf {
+        join_hyphenated(&decompose_pdf_ligatures(&s))
+    } else {
+        s
+    };
     s.trim().to_string()
 }
 
@@ -23,8 +29,30 @@ pub(crate) fn normalize_newlines(s: &str) -> String {
 
 pub(crate) fn strip_control_chars(s: &str) -> String {
     s.chars()
-        .filter(|&c| c == '\n' || c == '\t' || (!c.is_control() && c != '\u{FEFF}'))
+        .filter(|&c| {
+            c == '\n'
+                || c == '\t'
+                || (!c.is_control() && !matches!(c, '\u{FEFF}' | '\u{00AD}' | '\u{200B}'))
+        })
         .collect()
+}
+
+pub(crate) fn decompose_pdf_ligatures(s: &str) -> String {
+    if !s.chars().any(|c| matches!(c, '\u{FB00}'..='\u{FB04}')) {
+        return s.to_owned();
+    }
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\u{FB00}' => out.push_str("ff"),
+            '\u{FB01}' => out.push_str("fi"),
+            '\u{FB02}' => out.push_str("fl"),
+            '\u{FB03}' => out.push_str("ffi"),
+            '\u{FB04}' => out.push_str("ffl"),
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 pub(crate) fn trim_line_ends(s: &str) -> String {
@@ -126,6 +154,17 @@ mod tests {
     #[test]
     fn whitespace_only_becomes_empty() {
         assert_eq!(normalize(" \r\n\t \u{FEFF}\0", false), "");
+    }
+
+    #[test]
+    fn pdf_decomposes_ligatures_and_strips_invisible_separators() {
+        assert_eq!(
+            normalize("con\u{FB01}dential work\u{FB02}ow o\u{FB00}ice o\u{FB03}cial ba\u{FB04}e hy\u{00AD}phen\u{200B}ated", true),
+            "confidential workflow office official baffle hyphenated"
+        );
+        // Idempotent under repeated PDF normalization.
+        let once = normalize("ﬁle ﬂow", true);
+        assert_eq!(normalize(&once, true), "file flow");
     }
 
     #[test]

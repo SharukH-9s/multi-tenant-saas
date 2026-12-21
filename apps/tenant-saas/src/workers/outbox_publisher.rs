@@ -111,7 +111,7 @@ pub async fn publish_batch(
                 to_release.push(row.id);
                 failure = Some(match e {
                     StreamError::Unavailable(m) => PublisherError::RedisUnavailable(m),
-                    StreamError::Protocol(m) => PublisherError::Redis(m),
+                    StreamError::NoGroup(m) | StreamError::Protocol(m) => PublisherError::Redis(m),
                 });
             }
         }

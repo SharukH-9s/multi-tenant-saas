@@ -17,10 +17,11 @@ pub enum Permission {
     DocumentsDeleteOwn,
     UsageViewAll,
     UsageViewOwn,
+    AuditView,
 }
 
 impl Permission {
-    pub const ALL: [Permission; 9] = [
+    pub const ALL: [Permission; 10] = [
         Permission::TenantUpdateSettings,
         Permission::TenantManageCritical,
         Permission::MembersManage,
@@ -30,6 +31,7 @@ impl Permission {
         Permission::DocumentsDeleteOwn,
         Permission::UsageViewAll,
         Permission::UsageViewOwn,
+        Permission::AuditView,
     ];
 }
 
@@ -49,6 +51,7 @@ pub fn role_permissions(role: TenantRole) -> &'static [Permission] {
             DocumentsDeleteOwn,
             UsageViewAll,
             UsageViewOwn,
+            AuditView,
         ],
         TenantRole::Admin => &[
             TenantUpdateSettings,
@@ -59,6 +62,7 @@ pub fn role_permissions(role: TenantRole) -> &'static [Permission] {
             DocumentsDeleteOwn,
             UsageViewAll,
             UsageViewOwn,
+            AuditView,
         ],
         TenantRole::Member => &[
             DocumentsUpload,
@@ -90,6 +94,7 @@ mod tests {
             (DocumentsDeleteOwn, [true, true, true, false]),
             (UsageViewAll, [true, true, false, false]),
             (UsageViewOwn, [true, true, true, false]),
+            (AuditView, [true, true, false, false]),
         ];
         assert_eq!(matrix.len(), Permission::ALL.len());
 

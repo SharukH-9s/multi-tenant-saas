@@ -5,7 +5,7 @@
 //! the block time. A multiplexed connection runs commands in order, so a
 //! blocking read on the shared connection would delay every ack behind it.
 
-use std::time::Duration;
+use std::{future::Future, time::Duration};
 
 use redis::{
     aio::{ConnectionManager, ConnectionManagerConfig},
@@ -139,26 +139,44 @@ impl StreamClient {
         id.ok_or_else(|| StreamError::Protocol("XADD returned nil".into()))
     }
 
+    async fn retry_on_nogroup<T, F, Fut>(&self, mut op: F) -> Result<T, StreamError>
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = Result<T, StreamError>>,
+    {
+        match op().await {
+            Err(StreamError::NoGroup(_)) => {
+                self.ensure_group().await?;
+                op().await
+            }
+            other => other,
+        }
+    }
+
     /// `XREADGROUP GROUP g consumer COUNT n BLOCK block_ms STREAMS stream >`.
     /// Returns an empty vector when the block time passes with nothing new.
+    /// Automatically recreates the consumer group on `NOGROUP` and retries once.
     pub async fn read(&self, consumer: &str, count: usize) -> Result<Vec<Delivery>, StreamError> {
-        let options = StreamReadOptions::default()
-            .group(&self.cfg.group, consumer)
-            .count(count)
-            .block(self.cfg.block_ms as usize);
-        let mut conn = self.reader.clone();
-        let reply: Option<StreamReadReply> = conn
-            .xread_options(&[&self.cfg.stream], &[">"], &options)
-            .await?;
-        Ok(reply
-            .map(|r| {
-                r.keys
-                    .into_iter()
-                    .flat_map(|key| key.ids)
-                    .map(delivery)
-                    .collect()
-            })
-            .unwrap_or_default())
+        self.retry_on_nogroup(|| async {
+            let options = StreamReadOptions::default()
+                .group(&self.cfg.group, consumer)
+                .count(count)
+                .block(self.cfg.block_ms as usize);
+            let mut conn = self.reader.clone();
+            let reply: Option<StreamReadReply> = conn
+                .xread_options(&[&self.cfg.stream], &[">"], &options)
+                .await?;
+            Ok(reply
+                .map(|r| {
+                    r.keys
+                        .into_iter()
+                        .flat_map(|key| key.ids)
+                        .map(delivery)
+                        .collect()
+                })
+                .unwrap_or_default())
+        })
+        .await
     }
 
     /// `XACK`. A no-op for an empty slice.
@@ -173,6 +191,7 @@ impl StreamClient {
 
     /// `XAUTOCLAIM`: takes over entries idle for at least `min_idle_ms`.
     /// Start with cursor `"0-0"`; pass the returned cursor to continue.
+    /// Automatically recreates the consumer group on `NOGROUP` and retries once.
     pub async fn reclaim(
         &self,
         consumer: &str,
@@ -180,34 +199,40 @@ impl StreamClient {
         cursor: &str,
         count: usize,
     ) -> Result<(String, Vec<Delivery>), StreamError> {
-        let mut conn = self.cmd.clone();
-        let reply = conn
-            .xautoclaim_options(
-                &self.cfg.stream,
-                &self.cfg.group,
-                consumer,
-                min_idle_ms,
-                cursor,
-                StreamAutoClaimOptions::default().count(count),
-            )
-            .await?;
-        let reply: redis::streams::StreamAutoClaimReply = reply;
-        Ok((
-            reply.next_stream_id,
-            reply.claimed.into_iter().map(delivery).collect(),
-        ))
+        self.retry_on_nogroup(|| async {
+            let mut conn = self.cmd.clone();
+            let reply: redis::streams::StreamAutoClaimReply = conn
+                .xautoclaim_options(
+                    &self.cfg.stream,
+                    &self.cfg.group,
+                    consumer,
+                    min_idle_ms,
+                    cursor,
+                    StreamAutoClaimOptions::default().count(count),
+                )
+                .await?;
+            Ok((
+                reply.next_stream_id,
+                reply.claimed.into_iter().map(delivery).collect(),
+            ))
+        })
+        .await
     }
 
     /// `XLEN` plus the group-wide `XPENDING` count.
+    /// Automatically recreates the consumer group on `NOGROUP` and retries once.
     pub async fn stats(&self) -> Result<StreamStats, StreamError> {
-        let mut conn = self.cmd.clone();
-        let len: u64 = conn.xlen(&self.cfg.stream).await?;
-        let pending: redis::streams::StreamPendingReply =
-            conn.xpending(&self.cfg.stream, &self.cfg.group).await?;
-        Ok(StreamStats {
-            len,
-            pending: pending.count() as u64,
+        self.retry_on_nogroup(|| async {
+            let mut conn = self.cmd.clone();
+            let len: u64 = conn.xlen(&self.cfg.stream).await?;
+            let pending: redis::streams::StreamPendingReply =
+                conn.xpending(&self.cfg.stream, &self.cfg.group).await?;
+            Ok(StreamStats {
+                len,
+                pending: pending.count() as u64,
+            })
         })
+        .await
     }
 
     /// `PING`, bounded to 3 s. Never errors: false means unreachable.

@@ -112,27 +112,37 @@ async fn usage_summary_aggregates_tokens_models_and_cost_accurately() {
         .await;
     assert_eq!(status, StatusCode::OK, "{summary}");
     assert_eq!(summary["scope"], "tenant");
-    assert_eq!(summary["total_requests"], 3);
+    assert_eq!(summary["total_requests"], 4);
     assert_eq!(summary["total_input_tokens"], 300);
     assert_eq!(summary["total_output_tokens"], 60);
+    assert!(summary["total_embedding_tokens"].as_i64().unwrap() > 0);
     assert!(summary["total_estimated_cost_usd"].as_f64().unwrap() > 0.0);
 
     let by_model = summary["by_model"].as_array().unwrap();
     assert_eq!(
         by_model.len(),
-        2,
-        "expected succeeded + no_context groups: {by_model:?}"
+        3,
+        "expected succeeded + no_context + ingestion_embed groups: {by_model:?}"
     );
 
     let succeeded = by_model
         .iter()
-        .find(|r| r["outcome"] == "succeeded")
-        .expect("succeeded bucket");
+        .find(|r| r["outcome"] == "succeeded" && r["provider"] == "scripted")
+        .expect("scripted succeeded bucket");
     assert_eq!(succeeded["provider"], "scripted");
     assert_eq!(succeeded["model"], "scripted-gpt");
     assert_eq!(succeeded["requests"], 2);
     assert_eq!(succeeded["input_tokens"], 300);
     assert_eq!(succeeded["output_tokens"], 60);
+
+    let embedded = by_model
+        .iter()
+        .find(|r| r["outcome"] == "succeeded" && r["provider"] == "fake")
+        .expect("ingestion_embed bucket");
+    assert_eq!(embedded["model"], "fake:text-embedding-3-small");
+    assert_eq!(embedded["requests"], 1);
+    assert_eq!(embedded["input_tokens"], 0);
+    assert_eq!(embedded["output_tokens"], 0);
 
     let no_ctx = by_model
         .iter()
@@ -193,7 +203,7 @@ async fn usage_rbac_matrix_owner_admin_member_viewer() {
         assert_eq!(s, StatusCode::OK, "{b}");
     }
 
-    // Owner sees all 5 (`scope = "tenant"`).
+    // Owner sees all 6 (1 ingestion_embed + 5 RAG asks; `scope = "tenant"`).
     let (s, body) = app
         .request(
             Method::GET,
@@ -204,9 +214,9 @@ async fn usage_rbac_matrix_owner_admin_member_viewer() {
         .await;
     assert_eq!(s, StatusCode::OK, "{body}");
     assert_eq!(body["scope"], "tenant");
-    assert_eq!(body["total_requests"], 5);
+    assert_eq!(body["total_requests"], 6);
 
-    // Admin sees all 5 (`scope = "tenant"`).
+    // Admin sees all 6 (`scope = "tenant"`).
     let (s, body) = app
         .request(
             Method::GET,
@@ -217,7 +227,7 @@ async fn usage_rbac_matrix_owner_admin_member_viewer() {
         .await;
     assert_eq!(s, StatusCode::OK, "{body}");
     assert_eq!(body["scope"], "tenant");
-    assert_eq!(body["total_requests"], 5);
+    assert_eq!(body["total_requests"], 6);
 
     // Member1 sees ONLY own 1 (`scope = "self"`).
     let (s, body) = app

@@ -127,6 +127,19 @@ impl ScriptedLlm {
         })
     }
 
+    pub fn with_complete_and_stream(
+        complete: impl IntoIterator<Item = CompleteStep>,
+        stream: impl IntoIterator<Item = StreamStep>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            model: "scripted-gpt".into(),
+            complete_steps: Mutex::new(complete.into_iter().collect()),
+            stream_steps: Mutex::new(stream.into_iter().collect()),
+            calls: AtomicUsize::new(0),
+            requests: Mutex::new(Vec::new()),
+        })
+    }
+
     pub fn call_count(&self) -> usize {
         self.calls.load(Ordering::SeqCst)
     }

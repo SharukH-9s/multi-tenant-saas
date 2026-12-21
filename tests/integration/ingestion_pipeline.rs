@@ -140,8 +140,8 @@ async fn happy_paths_txt_md_pdf() {
 
         assert_eq!(chunk_index, i as i32);
         assert_eq!(dims, 1536);
-        assert_eq!(model, "text-embedding-3-small");
-        assert_eq!(version, "p4-v1");
+        assert_eq!(model, "fake:text-embedding-3-small");
+        assert_eq!(version, tenant_saas::ingestion::chunker::EMBEDDING_VERSION);
     }
 
     // 2. Markdown
@@ -903,4 +903,313 @@ async fn consumer_end_to_end() {
     if let Ok(mut conn) = client.get_multiplexed_async_connection().await {
         let _: Result<(), _> = redis::AsyncCommands::del(&mut conn, &stream).await;
     }
+}
+
+struct GatedEmbedder {
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait]
+impl EmbeddingProvider for GatedEmbedder {
+    fn provider_name(&self) -> &'static str {
+        "gated"
+    }
+    fn model(&self) -> &str {
+        "gated-embed"
+    }
+    fn dim(&self) -> usize {
+        1536
+    }
+    async fn embed(&self, inputs: &[String]) -> Result<Vec<Vec<f32>>, EmbeddingError> {
+        self.entered.notify_waiters();
+        self.release.notified().await;
+        Ok(inputs.iter().map(|_| vec![0.1f32; 1536]).collect())
+    }
+}
+
+#[tokio::test]
+async fn worker_graceful_shutdown_drains_in_flight_job_to_commit_and_ack() {
+    let app = match TestApp::spawn().await {
+        Some(a) => a,
+        None => return,
+    };
+
+    let stream = format!("test:drain:{}", Uuid::new_v4());
+    let streams = Arc::new(
+        StreamClient::new_lazy(StreamConfig::new(
+            &app.state.config.redis.url,
+            &stream,
+            "test-group",
+        ))
+        .unwrap(),
+    );
+    if !streams.health().await {
+        eprintln!("Redis unreachable: skipping shutdown drain test");
+        return;
+    }
+    streams.ensure_group().await.unwrap();
+
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let gated_state = app.state.clone().with_embedder(Arc::new(GatedEmbedder {
+        entered: Arc::clone(&entered),
+        release: Arc::clone(&release),
+    }));
+
+    let cancel = CancellationToken::new();
+    let deps = Arc::new(IngestionDeps::new(
+        gated_state,
+        format!("drain-worker-{}", Uuid::new_v4().simple()),
+    ));
+
+    let consumer_handle = tokio::spawn(tenant_saas::workers::ingestion_consumer::run(
+        deps,
+        streams.clone(),
+        cancel.clone(),
+    ));
+
+    let session = app.create_session().await;
+    let tenant_id = app
+        .seed_membership(session.user_id, "admin", "active")
+        .await;
+    let (status, body) = app
+        .upload_file(
+            tenant_id,
+            &session.access_token,
+            "drain.txt",
+            FIXTURE_SIMPLE_TXT,
+            Some("Drain Doc"),
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let document_id: Uuid = body["id"].as_str().unwrap().parse().unwrap();
+    let (job_id,): (Uuid,) =
+        sqlx::query_as("SELECT id FROM ingestion_jobs WHERE tenant_id = $1 AND document_id = $2")
+            .bind(tenant_id)
+            .bind(document_id)
+            .fetch_one(app.owner())
+            .await
+            .unwrap();
+
+    streams
+        .publish(
+            &IngestionEvent::new(job_id, tenant_id, document_id),
+            Uuid::new_v4(),
+        )
+        .await
+        .unwrap();
+
+    // Wait until the consumer is mid-job inside GatedEmbedder::embed(), then trigger cancel.
+    tokio::time::timeout(Duration::from_secs(10), entered.notified())
+        .await
+        .expect("worker entered embed");
+    cancel.cancel();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        !consumer_handle.is_finished(),
+        "consumer must wait for in-flight delivery instead of dropping it"
+    );
+
+    release.notify_waiters();
+    tokio::time::timeout(Duration::from_secs(10), consumer_handle)
+        .await
+        .expect("consumer drained")
+        .expect("consumer task clean");
+
+    let (doc_status,): (String,) = sqlx::query_as("SELECT status FROM documents WHERE id = $1")
+        .bind(document_id)
+        .fetch_one(app.owner())
+        .await
+        .unwrap();
+    assert_eq!(doc_status, "ready");
+    assert_eq!(streams.stats().await.unwrap().pending, 0);
+
+    let client = redis::Client::open(app.state.config.redis.url.as_str()).unwrap();
+    if let Ok(mut conn) = client.get_multiplexed_async_connection().await {
+        let _: Result<(), _> = redis::AsyncCommands::del(&mut conn, &stream).await;
+    }
+}
+
+#[tokio::test]
+async fn ingestion_meters_usage_enforces_ai_quota_and_matches_pdf_ligatures() {
+    let Some(app) = test_support::TestApp::spawn_with_options(test_support::TestAppOptions {
+        quota_free_max_monthly_tokens: Some(50),
+        ..Default::default()
+    })
+    .await
+    else {
+        return;
+    };
+
+    let owner = app.create_session().await;
+    let tenant_id = app.seed_membership(owner.user_id, "owner", "active").await;
+
+    // 1. Upload & process a PDF containing UTF-16BE / ToUnicode ligatures (ﬁ = FB01, ﬂ = FB02).
+    let cmap_bytes = b"/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n1 begincodespacerange\n<00> <FF>\nendcodespacerange\n2 beginbfchar\n<01> <FB01>\n<02> <FB02>\nendbfchar\nendcmap\n";
+    let mut stream_bytes = b"BT\n/F1 12 Tf\n72 720 Td\n(con".to_vec();
+    stream_bytes.push(0x01);
+    stream_bytes.extend_from_slice(b"dential work");
+    stream_bytes.push(0x02);
+    stream_bytes.extend_from_slice(b"ow policy) Tj\nET\n");
+
+    let mut ligature_pdf: Vec<u8> = b"%PDF-1.4\n".to_vec();
+    let mut offsets = Vec::with_capacity(7);
+    offsets.push(0usize);
+
+    let objects: Vec<Vec<u8>> = vec![
+        b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".to_vec(),
+        b"2 0 obj\n<< /Type /Pages /Count 1 /Kids [3 0 R] >>\nendobj\n".to_vec(),
+        b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 6 0 R >>\nendobj\n".to_vec(),
+        b"4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding /ToUnicode 5 0 R >>\nendobj\n".to_vec(),
+        {
+            let mut o = format!("5 0 obj\n<< /Length {} >>\nstream\n", cmap_bytes.len()).into_bytes();
+            o.extend_from_slice(cmap_bytes);
+            o.extend_from_slice(b"\nendstream\nendobj\n");
+            o
+        },
+        {
+            let mut o = format!("6 0 obj\n<< /Length {} >>\nstream\n", stream_bytes.len()).into_bytes();
+            o.extend_from_slice(&stream_bytes);
+            o.extend_from_slice(b"\nendstream\nendobj\n");
+            o
+        },
+    ];
+    for obj in objects {
+        offsets.push(ligature_pdf.len());
+        ligature_pdf.extend_from_slice(&obj);
+    }
+    let xref_offset = ligature_pdf.len();
+    ligature_pdf.extend_from_slice(b"xref\n0 7\n0000000000 65535 f \n");
+    for offset in &offsets[1..] {
+        ligature_pdf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+    }
+    ligature_pdf.extend_from_slice(
+        format!("trailer\n<< /Size 7 /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n").as_bytes(),
+    );
+
+    let (s, body) = app
+        .upload_file(
+            tenant_id,
+            &owner.access_token,
+            "ligatures.pdf",
+            &ligature_pdf,
+            Some("Ligatures Policy"),
+        )
+        .await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{body}");
+    let doc_id: Uuid = body["id"].as_str().unwrap().parse().unwrap();
+    let (job_id,): (Uuid,) =
+        sqlx::query_as("SELECT id FROM ingestion_jobs WHERE tenant_id = $1 AND document_id = $2")
+            .bind(tenant_id)
+            .bind(doc_id)
+            .fetch_one(app.owner())
+            .await
+            .unwrap();
+
+    let deps = IngestionDeps::new(app.state.clone(), "ligature-worker".into());
+    let outcome =
+        ingestion_service::process(&deps, &IngestionEvent::new(job_id, tenant_id, doc_id)).await;
+    assert!(
+        matches!(outcome, ProcessOutcome::Succeeded { .. }),
+        "{outcome:?}"
+    );
+
+    // FTS search for ASCII "confidential" & "workflow" matches the normalized ligature chunks.
+    let (s_search, b_search) = app
+        .request(
+            axum::http::Method::POST,
+            &format!("/api/v1/tenants/{tenant_id}/search"),
+            Some(serde_json::json!({ "query": "confidential workflow" })),
+            Some(&owner.access_token),
+        )
+        .await;
+    assert_eq!(s_search, StatusCode::OK, "{b_search}");
+    assert!(
+        !b_search["results"].as_array().unwrap().is_empty(),
+        "normalized ligature PDF must match FTS search: {b_search}"
+    );
+
+    // usage_records must contain operation = 'ingestion_embed' for this job.
+    let (op, emb_tokens, row_outcome): (String, i32, String) = sqlx::query_as(
+        "SELECT operation, embedding_tokens, outcome \
+           FROM usage_records \
+          WHERE tenant_id = $1 AND request_id = $2",
+    )
+    .bind(tenant_id)
+    .bind(format!("job:{job_id}"))
+    .fetch_one(app.owner())
+    .await
+    .unwrap();
+    assert_eq!(op, "ingestion_embed");
+    assert_eq!(row_outcome, "succeeded");
+    assert!(emb_tokens > 0);
+
+    // 2. Push tenant over monthly token limit (50) and verify fast-reject on upload & retry,
+    //    plus worker QuotaExceeded stop for an already-queued job.
+    let (s_up2, b_up2) = app
+        .upload_file(
+            tenant_id,
+            &owner.access_token,
+            "queued.txt",
+            b"Already uploaded before hitting quota",
+            None,
+        )
+        .await;
+    assert_eq!(s_up2, StatusCode::ACCEPTED, "{b_up2}");
+    let doc2_id: Uuid = b_up2["id"].as_str().unwrap().parse().unwrap();
+    let (job2_id,): (Uuid,) =
+        sqlx::query_as("SELECT id FROM ingestion_jobs WHERE tenant_id = $1 AND document_id = $2")
+            .bind(tenant_id)
+            .bind(doc2_id)
+            .fetch_one(app.owner())
+            .await
+            .unwrap();
+
+    sqlx::query(
+        "INSERT INTO usage_records \
+             (tenant_id, actor_user_id, request_id, operation, provider, model, \
+              prompt_version, outcome, input_tokens, output_tokens, embedding_tokens, \
+              estimated_cost_usd, duration_ms) \
+         VALUES ($1, $2, 'over-cap', 'ingestion_embed', 'fake', 'fake:text-embedding-3-small', \
+                 'p4-v2', 'succeeded', 0, 0, 60, 0.001, 5)",
+    )
+    .bind(tenant_id)
+    .bind(owner.user_id)
+    .execute(app.owner())
+    .await
+    .unwrap();
+
+    // New upload rejected at API gate with 429 RATE_LIMITED.
+    let (s_blocked, _) = app
+        .upload_file(
+            tenant_id,
+            &owner.access_token,
+            "blocked.txt",
+            b"Should be quota rejected",
+            None,
+        )
+        .await;
+    assert_eq!(s_blocked, StatusCode::TOO_MANY_REQUESTS);
+
+    // Already-queued job hitting worker fails permanently with QUOTA_EXCEEDED.
+    let q_outcome =
+        ingestion_service::process(&deps, &IngestionEvent::new(job2_id, tenant_id, doc2_id)).await;
+    assert_eq!(
+        q_outcome,
+        ProcessOutcome::Failed {
+            code: FailureCode::QuotaExceeded
+        }
+    );
+
+    // Manual retry while still over monthly quota is also blocked with 429 RATE_LIMITED.
+    let (s_retry, _) = app
+        .request(
+            axum::http::Method::POST,
+            &format!("/api/v1/tenants/{tenant_id}/documents/{doc2_id}/retry"),
+            None,
+            Some(&owner.access_token),
+        )
+        .await;
+    assert_eq!(s_retry, StatusCode::TOO_MANY_REQUESTS);
 }

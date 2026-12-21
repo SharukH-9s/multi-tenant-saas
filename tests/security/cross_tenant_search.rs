@@ -341,3 +341,112 @@ async fn deleted_document_is_never_returned() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(after["results"], json!([]));
 }
+
+#[tokio::test]
+async fn lexical_search_chunks_fn_fails_closed_across_tenants_and_schemas() {
+    let Some(app) = TestApp::spawn().await else {
+        return;
+    };
+    let a = tenant_with_document(&app, SHARED_TEXT).await;
+    let b = tenant_with_document(&app, SHARED_TEXT).await;
+
+    // Promote Tenant A to a dedicated schema so we can also test cross-schema probing.
+    let schema_a = tenant_saas::domain::chunk::ValidatedSchema::default_for_tenant(a.id);
+    let opts = tenant_saas::services::promotion_service::PromotionOptions::default();
+    let promo = tenant_saas::services::promotion_service::promote_tenant(
+        app.owner(),
+        a.id,
+        schema_a.as_str(),
+        &opts,
+    )
+    .await
+    .expect("promote tenant A");
+
+    // 1. No GUC set on app_runtime -> 0 rows even with valid tenant_id and schema.
+    let no_guc: Vec<(Uuid,)> = sqlx::query_as(
+        "SELECT id FROM public.lexical_search_chunks($1, $2, 'harborlight', 'harborlight', NULL, NULL, 10)",
+    )
+    .bind(&promo.schema_name)
+    .bind(a.id)
+    .fetch_all(&app.runtime_pool)
+    .await
+    .expect("no-guc call executes safely");
+    assert!(no_guc.is_empty(), "must fail closed with no GUC set");
+
+    // 2. Scoped to Tenant B: cannot read Tenant A in public OR Tenant A's dedicated schema.
+    let ctx_b = TenantContext::from_verified_membership(b.id, b.user_id, TenantRole::Owner);
+    let mut tx_b = begin_tenant_tx(&app.runtime_pool, &ctx_b).await.unwrap();
+
+    let wrong_tid: Vec<(Uuid,)> = sqlx::query_as(
+        "SELECT id FROM public.lexical_search_chunks('public', $1, 'harborlight', 'harborlight', NULL, NULL, 10)",
+    )
+    .bind(a.id)
+    .fetch_all(&mut *tx_b)
+    .await
+    .unwrap();
+    assert!(
+        wrong_tid.is_empty(),
+        "must fail closed on mismatched tenant_id"
+    );
+
+    let cross_schema: Vec<(Uuid,)> = sqlx::query_as(
+        "SELECT id FROM public.lexical_search_chunks($1, $2, 'harborlight', 'harborlight', NULL, NULL, 10)",
+    )
+    .bind(&promo.schema_name)
+    .bind(b.id)
+    .fetch_all(&mut *tx_b)
+    .await
+    .unwrap();
+    assert!(
+        cross_schema.is_empty(),
+        "Tenant B must not be able to query Tenant A's dedicated schema"
+    );
+
+    // 3. SQL injection / invalid schema names return 0 rows cleanly.
+    for bad_schema in [
+        "pg_catalog",
+        "public; DROP TABLE tenants; --",
+        "tenant_nonexistent_schema",
+        "",
+    ] {
+        let rows: Vec<(Uuid,)> = sqlx::query_as(
+            "SELECT id FROM public.lexical_search_chunks($1, $2, 'harborlight', 'harborlight', NULL, NULL, 10)",
+        )
+        .bind(bad_schema)
+        .bind(b.id)
+        .fetch_all(&mut *tx_b)
+        .await
+        .expect("bad schema must not error");
+        assert!(
+            rows.is_empty(),
+            "bad schema '{bad_schema}' must return 0 rows"
+        );
+    }
+    tx_b.rollback().await.unwrap();
+
+    // 4. Sanity: Tenant A scoped to itself finds its chunk in its dedicated schema
+    //    AND exercises the GIN index (`document_chunks_tsv_idx`) when seqscan is off.
+    let ctx_a = TenantContext::from_verified_membership(a.id, a.user_id, TenantRole::Owner);
+    let mut tx_a = begin_tenant_tx(&app.runtime_pool, &ctx_a).await.unwrap();
+    sqlx::query("SET LOCAL enable_seqscan = off")
+        .execute(&mut *tx_a)
+        .await
+        .unwrap();
+    let own_rows: Vec<(Uuid,)> = sqlx::query_as(
+        "SELECT id FROM public.lexical_search_chunks($1, $2, 'harborlight', 'harborlight', NULL, NULL, 10)",
+    )
+    .bind(&promo.schema_name)
+    .bind(a.id)
+    .fetch_all(&mut *tx_a)
+    .await
+    .unwrap();
+    assert_eq!(own_rows.len(), 1, "Tenant A must find its own chunk");
+    tx_a.commit().await.unwrap();
+
+    // Clean up dedicated schema created by this test.
+    let _ = sqlx::query(sqlx::AssertSqlSafe(
+        format!("DROP SCHEMA IF EXISTS {} CASCADE", promo.schema_name).as_str(),
+    ))
+    .execute(app.owner())
+    .await;
+}

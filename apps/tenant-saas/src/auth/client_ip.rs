@@ -18,7 +18,7 @@ use axum::{
 };
 use common_errors::AppError;
 
-use crate::app_state::AppState;
+use crate::{app_state::AppState, domain::audit::AuditRequestMeta};
 
 /// A normalized client IP string suitable for use in a Redis rate-limit key.
 ///
@@ -41,8 +41,9 @@ pub fn resolve_client_ip(peer: Option<IpAddr>, forwarded_for: Option<&str>, hops
         peer
     } else {
         // Pick the N-th entry from the right of XFF, where N = hops.
-        // The last `hops` entries were appended by trusted proxies; the entry just before them
-        // is the first address outside your infrastructure.
+        // Standard reverse proxies append the peer IP of the previous hop, so the
+        // rightmost `N - 1` entries are intermediate proxies and entry `len - N` is
+        // the client IP as seen by the outermost trusted proxy.
         forwarded_for
             .and_then(|xff| pick_xff_entry(xff, hops))
             .or(peer)
@@ -54,26 +55,35 @@ pub fn resolve_client_ip(peer: Option<IpAddr>, forwarded_for: Option<&str>, hops
     }
 }
 
-/// Picks the entry at position `len - 1 - hops` from a comma-separated XFF value.
+/// Picks the N-th entry from the right (`entries[entries.len() - hops]`) from a
+/// comma-separated XFF value.
 ///
-/// If the list doesn't have enough entries (the whole list came from proxies), returns `None`.
+/// If the list has fewer than `hops` entries, returns `None` (falls back to TCP peer).
 fn pick_xff_entry(xff: &str, hops: u8) -> Option<IpAddr> {
     let entries: Vec<&str> = xff.split(',').map(str::trim).collect();
     let n = hops as usize;
-    if entries.len() <= n {
-        return None; // All entries came from our proxies; can't trust any.
+    if n == 0 || entries.len() < n {
+        return None;
     }
-    let idx = entries.len() - 1 - n;
+    let idx = entries.len() - n;
     entries[idx].parse().ok()
 }
 
 /// Returns a normalized IP string for use in Redis keys.
 ///
-/// IPv6 is bucketed to the /64 prefix to prevent prefix-rotation attacks.
+/// IPv4-mapped IPv6 (`::ffff:a.b.c.d`) is unwrapped to IPv4 so dual-stack
+/// sockets do not collapse unrelated IPv4 clients into a single `0000:0000:0000:0000`
+/// /64 bucket. Native IPv6 is bucketed to its /64 prefix.
 fn normalize_ip(addr: IpAddr) -> String {
     match addr {
         IpAddr::V4(v4) => v4.to_string(),
-        IpAddr::V6(v6) => ipv6_prefix_64(v6),
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                v4.to_string()
+            } else {
+                ipv6_prefix_64(v6)
+            }
+        }
     }
 }
 
@@ -100,15 +110,50 @@ impl FromRequestParts<AppState> for ClientIp {
             .get::<ConnectInfo<SocketAddr>>()
             .map(|ci| ci.0.ip());
 
-        let xff = parts
-            .headers
-            .get("x-forwarded-for")
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_owned);
+        // Collect all X-Forwarded-For header values in arrival order (RFC 9110
+        // allows proxies to add a separate header line instead of comma-joining).
+        let xff = collect_xff_header(&parts.headers);
 
         let hops = state.config.auth.trusted_proxy_hops;
         let ip = resolve_client_ip(peer_ip, xff.as_deref(), hops);
         Ok(ClientIp(ip))
+    }
+}
+
+fn collect_xff_header(headers: &axum::http::HeaderMap) -> Option<String> {
+    let mut xff_iter = headers.get_all("x-forwarded-for").iter();
+    xff_iter.next().map(|first| {
+        let mut combined = first.to_str().unwrap_or("invalid").to_owned();
+        for val in xff_iter {
+            combined.push(',');
+            combined.push_str(val.to_str().unwrap_or("invalid"));
+        }
+        combined
+    })
+}
+
+/// Infallible Axum extractor capturing `x-request-id` and normalized `ClientIp`
+/// for `audit_logs` provenance.
+#[derive(Debug, Clone, Default)]
+pub struct RequestAuditMeta(pub AuditRequestMeta);
+
+impl FromRequestParts<AppState> for RequestAuditMeta {
+    type Rejection = AppError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let request_id = parts
+            .headers
+            .get("x-request-id")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let ClientIp(ip) = ClientIp::from_request_parts(parts, state).await?;
+        Ok(RequestAuditMeta(AuditRequestMeta::sanitize(
+            request_id,
+            Some(ip),
+        )))
     }
 }
 
@@ -132,20 +177,31 @@ mod tests {
         assert_eq!(ip, "1.2.3.4");
     }
 
-    // hops=1 — the rightmost XFF entry was added by our proxy; pick the one before it.
+    // hops=1 — outermost trusted proxy appends the client IP as the rightmost entry.
     #[test]
     fn hops_one_picks_from_right() {
-        // XFF = "client, proxy_added"  → pick index 0 → "client" (1.2.3.4)
-        let ip = resolve_client_ip(v4("127.0.0.1"), Some("1.2.3.4, 10.0.0.1"), 1);
+        // Direct client (no XFF) -> proxy sets XFF = "1.2.3.4" -> picks "1.2.3.4".
+        let ip = resolve_client_ip(v4("127.0.0.1"), Some("1.2.3.4"), 1);
         assert_eq!(ip, "1.2.3.4");
+
+        // Spoofing client sends "9.9.9.9" -> proxy appends real "1.2.3.4" -> ignores "9.9.9.9".
+        let ip_spoofed = resolve_client_ip(v4("127.0.0.1"), Some("9.9.9.9, 1.2.3.4"), 1);
+        assert_eq!(ip_spoofed, "1.2.3.4");
     }
 
-    // hops=2 — two proxies add entries; pick the one before those two.
+    // hops=2 — two trusted proxies (e.g. CDN appends client IP, LB appends CDN IP).
     #[test]
     fn hops_two_picks_further_left() {
-        // XFF = "client, mid, proxy" → len=3, idx=3-1-2=0 → "client" (5.6.7.8)
-        let ip = resolve_client_ip(v4("127.0.0.1"), Some("5.6.7.8, 192.168.1.1, 10.0.0.2"), 2);
+        // XFF = "spoof, client, cdn" -> len=3, idx=3-2=1 -> "client" (5.6.7.8)
+        let ip = resolve_client_ip(v4("127.0.0.1"), Some("9.9.9.9, 5.6.7.8, 192.168.1.1"), 2);
         assert_eq!(ip, "5.6.7.8");
+    }
+
+    // IPv4-mapped IPv6 addresses are unwrapped to IPv4 rather than collapsing to ::ffff/64.
+    #[test]
+    fn ipv4_mapped_ipv6_unwraps_to_ipv4() {
+        let ip = resolve_client_ip(v6("::ffff:203.0.113.9"), None, 0);
+        assert_eq!(ip, "203.0.113.9");
     }
 
     // If XFF doesn't have enough entries, fall back to TCP peer.
@@ -175,6 +231,23 @@ mod tests {
     fn invalid_xff_entry_falls_back_to_peer() {
         let ip = resolve_client_ip(v4("1.2.3.4"), Some("not-an-ip"), 1);
         assert_eq!(ip, "1.2.3.4");
+    }
+
+    // Multi-header X-Forwarded-For lines are combined in arrival order (RFC 9110).
+    #[test]
+    fn multi_header_xff_combines_in_order() {
+        let mut headers = axum::http::HeaderMap::new();
+        headers.append("x-forwarded-for", "9.9.9.9".parse().unwrap());
+        headers.append("x-forwarded-for", "1.2.3.4, 192.168.1.1".parse().unwrap());
+        let combined = collect_xff_header(&headers);
+        assert_eq!(
+            resolve_client_ip(v4("127.0.0.1"), combined.as_deref(), 2),
+            "1.2.3.4"
+        );
+        assert_eq!(
+            resolve_client_ip(v4("127.0.0.1"), combined.as_deref(), 1),
+            "192.168.1.1"
+        );
     }
 
     // No peer, invalid XFF → "unknown".

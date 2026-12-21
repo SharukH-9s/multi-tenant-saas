@@ -10,10 +10,12 @@ use uuid::Uuid;
 
 use crate::{
     app_state::AppState,
+    domain::audit::{AuditAction, AuditEntry, AuditMetadata, AuditRequestMeta, AuditResourceType},
     repositories::{
         membership_repo,
         tenant_repo::{self, TenantPatch, TenantRow, UserTenantRow},
     },
+    services::audit_service,
 };
 
 /// Cap on active owned tenants per user (abuse prevention).
@@ -43,6 +45,7 @@ pub async fn create_tenant(
     user_id: Uuid,
     name: &str,
     slug: &str,
+    meta: &AuditRequestMeta,
 ) -> Result<TenantRow, AppError> {
     // Pick the id now so we can set the tenant GUC before the INSERT,
     // which is required by the `tenants` RLS INSERT policy (`id = app_tenant_id()`).
@@ -67,6 +70,20 @@ pub async fn create_tenant(
 
     let tenant = tenant_repo::insert(&mut tx, tenant_id, name, slug).await?;
     membership_repo::insert_owner(&mut tx, tenant_id, user_id).await?;
+    audit_service::record_in_tx(
+        &mut tx,
+        &AuditEntry {
+            tenant_id: tenant.id,
+            actor_user_id: Some(user_id),
+            action: AuditAction::TenantCreated,
+            resource_type: AuditResourceType::Tenant,
+            resource_id: Some(tenant.id.to_string()),
+            request_id: meta.request_id.clone(),
+            source_ip: meta.source_ip.clone(),
+            metadata: AuditMetadata::tenant_created(&tenant.plan),
+        },
+    )
+    .await?;
     tx.commit().await?;
 
     tracing::info!(
@@ -109,23 +126,50 @@ pub async fn get_tenant(state: &AppState, ctx: &TenantContext) -> Result<TenantD
 ///
 /// Permission rules (from decision D8):
 /// - Any field present → requires `TenantUpdateSettings` (Owner + Admin).
-/// - `slug`, `plan`, or `status` present → additionally requires
+/// - `slug` or `status` present → additionally requires
 ///   `TenantManageCritical` (Owner only). An Admin hitting this returns `403`.
 pub async fn update_tenant(
     state: &AppState,
     ctx: &TenantContext,
     patch: TenantPatch,
+    meta: &AuditRequestMeta,
 ) -> Result<TenantRow, AppError> {
     // Every field requires at least update-settings permission.
     ctx.require(Permission::TenantUpdateSettings)?;
 
     // Critical fields require a stricter permission.
-    if patch.slug.is_some() || patch.plan.is_some() || patch.status.is_some() {
+    if patch.slug.is_some() || patch.status.is_some() {
         ctx.require(Permission::TenantManageCritical)?;
     }
 
+    let mut changed_fields: Vec<&'static str> = Vec::new();
+    if patch.name.is_some() {
+        changed_fields.push("name");
+    }
+    if patch.slug.is_some() {
+        changed_fields.push("slug");
+    }
+    if patch.status.is_some() {
+        changed_fields.push("status");
+    }
+    let patch_status = patch.status.map(|s| s.as_str());
+
     let mut tx = begin_tenant_tx(&state.db, ctx).await?;
     let tenant = tenant_repo::update(&mut tx, ctx.tenant_id(), patch).await?;
+    audit_service::record_in_tx(
+        &mut tx,
+        &AuditEntry {
+            tenant_id: tenant.id,
+            actor_user_id: Some(ctx.user_id()),
+            action: AuditAction::TenantUpdated,
+            resource_type: AuditResourceType::Tenant,
+            resource_id: Some(tenant.id.to_string()),
+            request_id: meta.request_id.clone(),
+            source_ip: meta.source_ip.clone(),
+            metadata: AuditMetadata::tenant_updated(&changed_fields, None, patch_status),
+        },
+    )
+    .await?;
     tx.commit().await?;
 
     tracing::info!(

@@ -54,6 +54,31 @@ pub async fn enqueue(
     Ok(job_id)
 }
 
+/// Cancels any active ingestion jobs (`pending`, `processing`, `retry_scheduled`)
+/// for a soft-deleted document so in-flight workers stop embedding promptly.
+///
+/// Caller must already have locked/updated the `documents` row to preserve lock order D4.
+pub async fn cancel_for_document(
+    tx: &mut Tx,
+    tenant_id: Uuid,
+    document_id: Uuid,
+) -> Result<u64, AppError> {
+    let result = sqlx::query(
+        "UPDATE ingestion_jobs \
+            SET status = 'cancelled', lease_token = NULL, locked_until = NULL, \
+                locked_by = NULL, completed_at = now() \
+          WHERE tenant_id = $1 \
+            AND document_id = $2 \
+            AND status IN ('pending', 'processing', 'retry_scheduled')",
+    )
+    .bind(tenant_id)
+    .bind(document_id)
+    .execute(&mut **tx)
+    .await
+    .map_err(map_db_error)?;
+    Ok(result.rows_affected())
+}
+
 /// A job this worker now holds a lease on, plus what it needs from the
 /// document row so the download needs no further lookup.
 #[derive(Debug, Clone)]
@@ -61,6 +86,7 @@ pub struct ClaimedJob {
     pub job_id: Uuid,
     pub tenant_id: Uuid,
     pub document_id: Uuid,
+    pub uploaded_by: Option<Uuid>,
     pub attempts: i32,
     pub max_attempts: i32,
     pub lease_token: Uuid,
@@ -83,6 +109,7 @@ pub enum ClaimResult {
 
 #[derive(FromRow)]
 struct DocumentForClaim {
+    uploaded_by: Option<Uuid>,
     deleted_at: Option<chrono::DateTime<chrono::Utc>>,
     object_key: String,
     mime_type: String,
@@ -115,7 +142,7 @@ pub async fn claim(
     lease_secs: u64,
 ) -> Result<ClaimResult, AppError> {
     let document: Option<DocumentForClaim> = sqlx::query_as(
-        "SELECT deleted_at, object_key, mime_type, size_bytes, content_hash::text AS content_hash \
+        "SELECT uploaded_by, deleted_at, object_key, mime_type, size_bytes, content_hash::text AS content_hash \
            FROM documents WHERE id = $1 FOR UPDATE",
     )
     .bind(document_id)
@@ -174,6 +201,7 @@ pub async fn claim(
         job_id: job.id,
         tenant_id: job.tenant_id,
         document_id: job.document_id,
+        uploaded_by: document.uploaded_by,
         attempts: job.attempts,
         max_attempts: job.max_attempts,
         lease_token: job.lease_token,

@@ -32,16 +32,19 @@ pub fn vector_literal(v: &[f32]) -> String {
 }
 
 /// Deletes every chunk of a document and returns how many were removed.
-/// RLS limits the delete to the caller's tenant.
+/// Dual isolation: RLS + explicit `tenant_id = $2`.
 pub async fn delete_for_document(
     tx: &mut Tx,
     target: &ChunkTarget,
+    tenant_id: Uuid,
     document_id: Uuid,
 ) -> Result<u64, AppError> {
     let chunk_table = target.table();
-    let sql = format!("DELETE FROM {chunk_table} WHERE document_id = $1");
+    let sql = format!("DELETE FROM {chunk_table} WHERE document_id = $1 AND tenant_id = $2");
     let result = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+        .persistent(target.is_shared())
         .bind(document_id)
+        .bind(tenant_id)
         .execute(&mut **tx)
         .await
         .map_err(map_db_error)?;
@@ -49,15 +52,20 @@ pub async fn delete_for_document(
 }
 
 /// Returns the total chunk count for a document.
+/// Dual isolation: RLS + explicit `tenant_id = $2`.
 pub async fn count_for_document(
     tx: &mut Tx,
     target: &ChunkTarget,
+    tenant_id: Uuid,
     document_id: Uuid,
 ) -> Result<i64, AppError> {
     let chunk_table = target.table();
-    let sql = format!("SELECT COUNT(*) FROM {chunk_table} WHERE document_id = $1");
+    let sql =
+        format!("SELECT COUNT(*) FROM {chunk_table} WHERE document_id = $1 AND tenant_id = $2");
     let (count,): (i64,) = sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str()))
+        .persistent(target.is_shared())
         .bind(document_id)
+        .bind(tenant_id)
         .fetch_one(&mut **tx)
         .await
         .map_err(map_db_error)?;
@@ -74,7 +82,7 @@ pub async fn replace_for_document(
     version: &str,
     chunks: &[NewChunk<'_>],
 ) -> Result<(), AppError> {
-    delete_for_document(tx, target, document_id).await?;
+    delete_for_document(tx, target, tenant_id, document_id).await?;
     if chunks.is_empty() {
         return Ok(());
     }
@@ -97,6 +105,7 @@ pub async fn replace_for_document(
         let metadatas: Vec<String> = batch.iter().map(|c| c.metadata.to_string()).collect();
 
         sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+            .persistent(target.is_shared())
             .bind(tenant_id)
             .bind(document_id)
             .bind(model)

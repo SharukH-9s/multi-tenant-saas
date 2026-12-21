@@ -79,8 +79,25 @@ async fn dedicated_schema_tightened_constraint_and_promotion_columns() {
     };
     let owner = app.owner();
 
-    // 1. Verify partial index tenants_dedicated_schema_idx exists
-    let (idx_count,): (i64,) = sqlx::query_as(
+    // 1. Verify unique partial index tenants_dedicated_schema_unique exists
+    //    and redundant tenants_dedicated_schema_idx was removed (migration 013).
+    let (uniq_def,): (String,) = sqlx::query_as(
+        "SELECT indexdef FROM pg_indexes \
+          WHERE schemaname = 'public' \
+            AND tablename = 'tenants' \
+            AND indexname = 'tenants_dedicated_schema_unique'",
+    )
+    .fetch_one(owner)
+    .await
+    .expect("tenants_dedicated_schema_unique must exist");
+    assert!(
+        uniq_def.contains("CREATE UNIQUE INDEX")
+            && uniq_def.contains("(dedicated_schema)")
+            && uniq_def.contains("WHERE (dedicated_schema IS NOT NULL)"),
+        "unexpected unique index definition: {uniq_def}"
+    );
+
+    let (old_idx_count,): (i64,) = sqlx::query_as(
         "SELECT count(*) FROM pg_indexes \
           WHERE schemaname = 'public' \
             AND tablename = 'tenants' \
@@ -89,7 +106,10 @@ async fn dedicated_schema_tightened_constraint_and_promotion_columns() {
     .fetch_one(owner)
     .await
     .unwrap();
-    assert_eq!(idx_count, 1, "tenants_dedicated_schema_idx must exist");
+    assert_eq!(
+        old_idx_count, 0,
+        "redundant tenants_dedicated_schema_idx must be dropped"
+    );
 
     // 2. Verify promotion_fenced defaults to false and dedicated_schema defaults to NULL
     let tenant_id = app.create_tenant().await;
@@ -130,4 +150,46 @@ async fn dedicated_schema_tightened_constraint_and_promotion_columns() {
         "57-char suffix must violate CHECK constraint: {err}"
     );
     tx.rollback().await.unwrap();
+
+    // 5. Verify tenants_dedicated_schema_unique blocks two tenants from claiming
+    //    the same dedicated_schema even across FORCE RLS boundaries.
+    let tenant_b = app.create_tenant().await;
+    let shared_name = format!("tenant_uniq_{}", &tenant_id.simple().to_string()[..12]);
+    {
+        let mut tx_a = app.owner_scoped_tx(tenant_id, Uuid::nil()).await;
+        sqlx::query("UPDATE tenants SET dedicated_schema = $2 WHERE id = $1")
+            .bind(tenant_id)
+            .bind(&shared_name)
+            .execute(&mut *tx_a)
+            .await
+            .expect("first tenant claims schema");
+        tx_a.commit().await.unwrap();
+    }
+    {
+        let mut tx_b = app.owner_scoped_tx(tenant_b, Uuid::nil()).await;
+        let dup_err = sqlx::query("UPDATE tenants SET dedicated_schema = $2 WHERE id = $1")
+            .bind(tenant_b)
+            .bind(&shared_name)
+            .execute(&mut *tx_b)
+            .await
+            .unwrap_err();
+        assert!(
+            dup_err
+                .to_string()
+                .contains("tenants_dedicated_schema_unique")
+                || dup_err.to_string().contains("duplicate key"),
+            "second tenant must be blocked by unique partial index: {dup_err}"
+        );
+        tx_b.rollback().await.unwrap();
+    }
+    // Clean up committed schema claim
+    {
+        let mut tx_a = app.owner_scoped_tx(tenant_id, Uuid::nil()).await;
+        sqlx::query("UPDATE tenants SET dedicated_schema = NULL WHERE id = $1")
+            .bind(tenant_id)
+            .execute(&mut *tx_a)
+            .await
+            .unwrap();
+        tx_a.commit().await.unwrap();
+    }
 }

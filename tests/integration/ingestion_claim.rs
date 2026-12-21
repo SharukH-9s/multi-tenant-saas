@@ -204,6 +204,26 @@ async fn another_tenants_transaction_cannot_claim() {
 #[tokio::test]
 async fn deleted_document_cancels_the_job() {
     let Some(f) = fixture().await else { return };
+    // Simulate a document entering `deleting` right as a worker claims it
+    // (before HTTP DELETE's synchronous `cancel_for_document` executes).
+    f.owner_exec(
+        "UPDATE documents SET status = 'deleting', deleted_at = now() \
+          WHERE id = (SELECT document_id FROM ingestion_jobs WHERE id = $1)",
+    )
+    .await;
+
+    let result = f.claim().await;
+
+    assert!(matches!(result, ClaimResult::DocumentGone), "{result:?}");
+    let (status, _, lease, locked_until) = f.job().await;
+    assert_eq!(status, "cancelled");
+    assert!(lease.is_none() && locked_until.is_none());
+    assert_ne!(f.document_status().await, "processing");
+}
+
+#[tokio::test]
+async fn http_delete_immediately_cancels_active_ingestion_job() {
+    let Some(f) = fixture().await else { return };
     let (status, body) = f
         .app
         .request(
@@ -218,13 +238,10 @@ async fn deleted_document_cancels_the_job() {
         .await;
     assert!(status.is_success(), "{status} {body}");
 
-    let result = f.claim().await;
-
-    assert!(matches!(result, ClaimResult::DocumentGone), "{result:?}");
-    let (status, _, lease, locked_until) = f.job().await;
-    assert_eq!(status, "cancelled");
+    let (job_status, _, lease, locked_until) = f.job().await;
+    assert_eq!(job_status, "cancelled");
     assert!(lease.is_none() && locked_until.is_none());
-    assert_ne!(f.document_status().await, "processing");
+    assert!(matches!(f.claim().await, ClaimResult::NotClaimable));
 }
 
 #[tokio::test]

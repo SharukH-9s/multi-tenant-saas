@@ -1,7 +1,7 @@
 //! `/api/v1/tenants/:tenant_id/members` — list, update, remove members.
 
 use axum::{
-    extract::{Path, State},
+    extract::{DefaultBodyLimit, Path, State},
     http::StatusCode,
     response::IntoResponse,
     routing::{get, patch},
@@ -13,14 +13,24 @@ use common_errors::{ApiJson, AppError};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::{app_state::AppState, auth::extractors::TenantCtx, services::membership_service};
+use crate::{
+    app_state::AppState,
+    auth::{client_ip::RequestAuditMeta, extractors::TenantCtx},
+    domain::tenant::ActiveOrSuspended,
+    services::membership_service,
+};
+
+const MAX_BODY_BYTES: usize = 32 * 1024;
 
 pub fn router() -> Router<AppState> {
     // Note: mounted under /tenants/:tenant_id by the parent router.
-    Router::new().route("/members", get(list_members)).route(
-        "/members/{user_id}",
-        patch(update_member).delete(remove_member),
-    )
+    Router::new()
+        .route("/members", get(list_members))
+        .route(
+            "/members/{user_id}",
+            patch(update_member).delete(remove_member),
+        )
+        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
 }
 
 // ── Request / response types ──────────────────────────────────────────────────
@@ -74,6 +84,7 @@ async fn list_members(
 async fn update_member(
     State(state): State<AppState>,
     TenantCtx(ctx): TenantCtx,
+    RequestAuditMeta(meta): RequestAuditMeta,
     Path((_tenant_id, target_user_id)): Path<(Uuid, Uuid)>,
     ApiJson(body): ApiJson<UpdateMemberRequest>,
 ) -> Result<Json<MembershipResponse>, AppError> {
@@ -87,12 +98,20 @@ async fn update_member(
         })
         .transpose()?;
 
+    // Parse and validate the new status if provided (only active/suspended allowed).
+    let new_status = body
+        .status
+        .as_deref()
+        .map(|s| ActiveOrSuspended::parse("membership", s))
+        .transpose()?;
+
     let updated = membership_service::update_member(
         &state,
         &ctx,
         target_user_id,
         new_role,
-        body.status.as_deref(),
+        new_status,
+        &meta,
     )
     .await?;
 
@@ -108,8 +127,9 @@ async fn update_member(
 async fn remove_member(
     State(state): State<AppState>,
     TenantCtx(ctx): TenantCtx,
+    RequestAuditMeta(meta): RequestAuditMeta,
     Path((_tenant_id, target_user_id)): Path<(Uuid, Uuid)>,
 ) -> Result<impl IntoResponse, AppError> {
-    membership_service::remove_member(&state, &ctx, target_user_id).await?;
+    membership_service::remove_member(&state, &ctx, target_user_id, &meta).await?;
     Ok(StatusCode::NO_CONTENT)
 }

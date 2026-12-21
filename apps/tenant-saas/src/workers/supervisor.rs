@@ -19,12 +19,21 @@ use crate::{
     workers::{ingestion_consumer, outbox_publisher, sweeper},
 };
 
-/// How long in-flight work gets to finish after shutdown is requested.
-pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
 const RESTART_DELAY: Duration = Duration::from_secs(1);
+const MAX_RESTART_DELAY: Duration = Duration::from_secs(30);
 const RECONCILE_EVERY: Duration = Duration::from_secs(10 * 60);
 const HEARTBEAT_EVERY: Duration = Duration::from_secs(30);
-const GROUP_RETRY: Duration = Duration::from_secs(2);
+
+/// Extracts a concise string message from a `tokio::task::JoinError` panic payload.
+pub(crate) fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> &str {
+    if let Some(s) = payload.downcast_ref::<&'static str>() {
+        s
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.as_str()
+    } else {
+        "non-string panic payload"
+    }
+}
 
 /// `"{hostname}:{pid}:{8 hex}"`. Used as the Redis consumer name and as
 /// `ingestion_jobs.locked_by`, so a stuck job can be traced to a process.
@@ -41,8 +50,11 @@ pub fn worker_id() -> String {
     format!("{host}:{}:{}", std::process::id(), &random[..8])
 }
 
-/// Runs `make()` in a loop. A task that returns or panics is logged and
-/// restarted after `restart_delay`, unless `cancel` fired.
+/// Runs `make()` in a loop. A task that returns or panics unexpectedly is
+/// logged (with exponential backoff) and restarted unless `cancel` fired.
+///
+/// The child task runs inside an inner [`JoinSet`] so aborting the supervisor
+/// cleanly aborts the active child instead of leaking a detached Tokio task.
 pub async fn supervise_with_delay<F, Fut>(
     name: &'static str,
     cancel: CancellationToken,
@@ -52,16 +64,51 @@ pub async fn supervise_with_delay<F, Fut>(
     F: Fn() -> Fut,
     Fut: Future<Output = ()> + Send + 'static,
 {
+    let base_delay = restart_delay.max(Duration::from_millis(1));
+    let max_delay = base_delay.saturating_mul(32).min(MAX_RESTART_DELAY);
+    let mut backoff = base_delay;
+
     while !cancel.is_cancelled() {
-        match tokio::spawn(make()).await {
-            Ok(()) => warn!(task = name, "worker task exited, restarting"),
-            Err(e) if e.is_panic() => error!(task = name, "worker task panicked, restarting"),
-            Err(e) => error!(task = name, error = %e, "worker task failed, restarting"),
+        let started = tokio::time::Instant::now();
+        let mut child = JoinSet::new();
+        child.spawn(make());
+
+        if let Some(outcome) = child.join_next().await {
+            match outcome {
+                Ok(()) if cancel.is_cancelled() => {
+                    info!(task = name, "worker task stopped");
+                    break;
+                }
+                Ok(()) => warn!(task = name, "worker task exited, restarting"),
+                Err(e) if e.is_panic() => {
+                    let payload = e.into_panic();
+                    error!(
+                        task = name,
+                        panic = panic_payload_message(payload.as_ref()),
+                        "worker task panicked"
+                    );
+                    if cancel.is_cancelled() {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    if cancel.is_cancelled() {
+                        break;
+                    }
+                    error!(task = name, error = %e, "worker task failed, restarting");
+                }
+            }
         }
+
+        if started.elapsed() >= max_delay.max(Duration::from_secs(5)) {
+            backoff = base_delay;
+        }
+
         tokio::select! {
             _ = cancel.cancelled() => break,
-            _ = tokio::time::sleep(restart_delay) => {}
+            _ = tokio::time::sleep(backoff) => {}
         }
+        backoff = backoff.saturating_mul(2).min(max_delay);
     }
 }
 
@@ -74,33 +121,19 @@ where
     supervise_with_delay(name, cancel, RESTART_DELAY, make).await;
 }
 
-/// Creates the consumer group, retrying until Redis is reachable. Returns
-/// `false` if shutdown came first.
-async fn ensure_group(streams: &StreamClient, cancel: &CancellationToken) -> bool {
-    loop {
-        match streams.ensure_group().await {
-            Ok(()) => return true,
-            Err(e) => warn!(error = %e, "cannot create consumer group yet, Redis unavailable?"),
-        }
-        tokio::select! {
-            _ = cancel.cancelled() => return false,
-            _ = tokio::time::sleep(GROUP_RETRY) => {}
-        }
-    }
-}
-
-/// Runs every loop until `cancel` fires, then waits up to [`SHUTDOWN_GRACE`].
+/// Runs every loop until `cancel` fires, then waits up to `state.config.shutdown.grace_secs`.
+///
+/// Startup does not block on Redis consumer-group creation so PostgreSQL-only
+/// loops (`sweeper`, `storage_reconciler`, `heartbeat`) start immediately during
+/// a Redis outage; `StreamClient` auto-creates the group via `NOGROUP` healing.
 pub async fn run(
     state: AppState,
     streams: Arc<StreamClient>,
     cancel: CancellationToken,
 ) -> anyhow::Result<()> {
     let worker_id = worker_id();
+    let grace = Duration::from_secs(state.config.shutdown.grace_secs.max(1));
     info!(%worker_id, "worker starting");
-
-    if !ensure_group(&streams, &cancel).await {
-        return Ok(());
-    }
 
     let mut tasks = JoinSet::new();
 
@@ -185,13 +218,11 @@ pub async fn run(
 
     cancel.cancelled().await;
     info!(
-        grace_secs = SHUTDOWN_GRACE.as_secs(),
+        grace_secs = grace.as_secs(),
         "shutdown requested, waiting for tasks"
     );
-    let drained = tokio::time::timeout(SHUTDOWN_GRACE, async {
-        while tasks.join_next().await.is_some() {}
-    })
-    .await;
+    let drained =
+        tokio::time::timeout(grace, async { while tasks.join_next().await.is_some() {} }).await;
     if drained.is_err() {
         warn!("shutdown grace period expired, aborting remaining tasks");
         tasks.abort_all();
@@ -200,24 +231,22 @@ pub async fn run(
     Ok(())
 }
 
-/// Calls the Phase 3 storage reconciler every 10 minutes (shallow passes only).
+/// Calls the Phase 3 storage reconciler every 10 minutes (Pass 1 + Pass 2 via `app_runtime`).
 async fn reconcile_loop(state: AppState, cancel: CancellationToken) {
     let mut ticker = tokio::time::interval(RECONCILE_EVERY);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Consume the immediate t=0 tick so rolling deploys don't stampede on boot.
+    tokio::select! {
+        _ = cancel.cancelled() => return,
+        _ = ticker.tick() => {}
+    }
     loop {
         tokio::select! {
             _ = cancel.cancelled() => return,
             _ = ticker.tick() => {}
         }
-        match storage_reconciler::reconcile(&state, false).await {
-            Ok(report) => info!(
-                retried = report.retried,
-                deleted = report.deleted,
-                still_failing = report.still_failing,
-                finalized = report.finalized,
-                "storage reconcile finished"
-            ),
-            Err(e) => warn!(error = %e, "storage reconcile failed"),
+        if let Err(e) = storage_reconciler::reconcile_runtime(&state).await {
+            warn!(error = %e, "storage reconcile failed");
         }
     }
 }
@@ -273,6 +302,13 @@ async fn heartbeat_loop(
         let stream_len = stats.map(|s| s.len);
         let stream_pending = stats.map(|s| s.pending);
         let jobs_in_flight = ingestion_consumer::jobs_in_flight();
+
+        if let Some((pending, oldest)) = backlog {
+            metrics::gauge!("outbox_pending_events").set(pending as f64);
+            metrics::gauge!("outbox_oldest_event_age_seconds").set(oldest.unwrap_or(0.0));
+        }
+        metrics::gauge!("db_pool_connections_size").set(state.db.size() as f64);
+        metrics::gauge!("db_pool_connections_idle").set(state.db.num_idle() as f64);
 
         info!(
             target: "ingestion",

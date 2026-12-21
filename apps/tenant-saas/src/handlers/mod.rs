@@ -1,8 +1,10 @@
+pub mod audit;
 pub mod auth;
 pub mod documents;
 pub mod health;
 pub mod invitations;
 pub mod members;
+pub mod metrics;
 pub mod rag;
 pub mod search;
 pub mod tenants;

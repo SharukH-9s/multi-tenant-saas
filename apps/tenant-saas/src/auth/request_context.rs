@@ -38,36 +38,47 @@ use std::ops::Deref;
 
 use common_auth::TenantContext;
 
-use crate::domain::chunk::ChunkTarget;
+use crate::domain::{chunk::ChunkTarget, quota::TenantPlan};
 
-/// A verified, per-request context that bundles tenant identity with
-/// chunk-table routing.
+/// A verified, per-request context that bundles tenant identity, chunk-table
+/// routing, and commercial plan tier.
 #[derive(Debug, Clone)]
 pub struct RequestContext {
     inner: TenantContext,
     /// The `document_chunks` table this tenant's chunks live in.
     pub chunk_target: ChunkTarget,
+    /// The tenant's commercial plan (`free`, `pro`, `enterprise`), resolved
+    /// directly in `membership_repo::load_access` with 0 extra DB queries.
+    pub plan: TenantPlan,
 }
 
 impl RequestContext {
-    /// Constructs from a verified `TenantContext` and a resolved `ChunkTarget`.
+    /// Constructs from a verified `TenantContext`, a resolved `ChunkTarget`,
+    /// and the tenant's resolved `TenantPlan`.
     ///
     /// `pub(crate)` — only `auth::tenant_resolver` calls this in production.
-    pub(crate) fn new(inner: TenantContext, chunk_target: ChunkTarget) -> Self {
+    pub(crate) fn new(inner: TenantContext, chunk_target: ChunkTarget, plan: TenantPlan) -> Self {
         Self {
             inner,
             chunk_target,
+            plan,
         }
     }
 
     /// Builds a `RequestContext` targeting the shared `public.document_chunks`
-    /// table (i.e., `ChunkTarget::Shared`).
+    /// table (`ChunkTarget::Shared`) on the `Free` plan.
     ///
     /// Intended for integration tests and evaluation harnesses that construct a
     /// context outside the HTTP middleware, where all test tenants are
     /// unpromoted and therefore use the shared table.
     pub fn for_shared(inner: TenantContext) -> Self {
-        Self::new(inner, ChunkTarget::Shared)
+        Self::new(inner, ChunkTarget::Shared, TenantPlan::Free)
+    }
+
+    /// Overrides the plan on an existing context (for unit/integration tests).
+    pub fn with_plan(mut self, plan: TenantPlan) -> Self {
+        self.plan = plan;
+        self
     }
 }
 

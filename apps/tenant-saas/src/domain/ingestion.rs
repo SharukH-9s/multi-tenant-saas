@@ -129,11 +129,12 @@ pub enum FailureCode {
     DatabaseUnavailable,
     ParseTimeout,
     AttemptsExhausted,
+    QuotaExceeded,
     Internal,
 }
 
 impl FailureCode {
-    pub const ALL: [FailureCode; 14] = [
+    pub const ALL: [FailureCode; 15] = [
         Self::ParseFailed,
         Self::DocumentEmpty,
         Self::DocumentTooLarge,
@@ -147,6 +148,7 @@ impl FailureCode {
         Self::DatabaseUnavailable,
         Self::ParseTimeout,
         Self::AttemptsExhausted,
+        Self::QuotaExceeded,
         Self::Internal,
     ];
 
@@ -165,6 +167,7 @@ impl FailureCode {
             Self::DatabaseUnavailable => "DATABASE_UNAVAILABLE",
             Self::ParseTimeout => "PARSE_TIMEOUT",
             Self::AttemptsExhausted => "ATTEMPTS_EXHAUSTED",
+            Self::QuotaExceeded => "QUOTA_EXCEEDED",
             Self::Internal => "INTERNAL_ERROR",
         }
     }
@@ -184,7 +187,8 @@ impl FailureCode {
             | Self::ObjectCorrupt
             | Self::EmbeddingRejected
             | Self::EmbeddingInvalid
-            | Self::AttemptsExhausted => FailureKind::Permanent,
+            | Self::AttemptsExhausted
+            | Self::QuotaExceeded => FailureKind::Permanent,
         }
     }
 }
@@ -315,6 +319,7 @@ mod tests {
             FailureCode::AttemptsExhausted.kind(),
             FailureKind::Permanent
         );
+        assert_eq!(FailureCode::QuotaExceeded.kind(), FailureKind::Permanent);
         assert_eq!(FailureCode::ParseTimeout.kind(), FailureKind::Transient);
         assert_eq!(
             FailureCode::EmbeddingUnavailable.kind(),

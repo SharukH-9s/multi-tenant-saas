@@ -21,15 +21,15 @@ impl FakeLlm {
     }
 
     fn build_answer(req: &LlmRequest) -> (String, LlmUsage) {
-        let has_s1 = req.user_prompt.contains(r#"<source id="1""#);
-        let has_s2 = req.user_prompt.contains(r#"<source id="2""#);
+        let has_s1 = req.user_prompt.contains(r#"<source id="S1""#);
+        let has_s2 = req.user_prompt.contains(r#"<source id="S2""#);
         let text = match (has_s1, has_s2) {
             (true, true) => {
-                "Based on the authorized documents, the relevant details are supported by [1] and [2]."
+                "Based on the authorized documents, the relevant details are supported by [S1] and [S2]."
                     .to_owned()
             }
             (true, false) => {
-                "Based on the authorized documents, the relevant details are supported by [1]."
+                "Based on the authorized documents, the relevant details are supported by [S1]."
                     .to_owned()
             }
             _ => "No supporting sources were provided to answer this question.".to_owned(),
@@ -105,13 +105,13 @@ mod tests {
         let llm = FakeLlm::new("gpt-4o-mini");
         let req = LlmRequest {
             system_prompt: "sys".into(),
-            user_prompt: r#"<sources><source id="1" title="A">hi</source></sources>"#.into(),
+            user_prompt: r#"<sources><source id="S1" title="A">hi</source></sources>"#.into(),
             max_output_tokens: 100,
             temperature: Some(0.1),
         };
         let done = llm.complete(&req).await.unwrap();
-        assert!(done.text.contains("[1]"));
-        assert!(!done.text.contains("[2]"));
+        assert!(done.text.contains("[S1]"));
+        assert!(!done.text.contains("[S2]"));
 
         let mut stream = llm.stream(&req).await.unwrap();
         let mut collected = String::new();

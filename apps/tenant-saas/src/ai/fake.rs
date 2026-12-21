@@ -57,6 +57,10 @@ impl FakeEmbedder {
 
 #[async_trait]
 impl EmbeddingProvider for FakeEmbedder {
+    fn provider_name(&self) -> &'static str {
+        "fake"
+    }
+
     fn model(&self) -> &str {
         &self.model
     }

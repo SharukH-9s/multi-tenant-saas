@@ -14,12 +14,12 @@
 //! either [`ObjectWriter::finish`](crate::ObjectWriter::finish) or
 //! [`ObjectWriter::abort`](crate::ObjectWriter::abort) on every code path.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
-use futures_util::TryStreamExt;
-use object_store::{path::Path, MultipartUpload, ObjectMeta, ObjectStore, ObjectStoreExt};
+use futures_util::{stream::BoxStream, TryStreamExt};
+use object_store::{path::Path, MultipartUpload, ObjectStore, ObjectStoreExt};
 
 use crate::{FileStorage, ObjectWriter, StorageError, StoredObject};
 
@@ -39,7 +39,10 @@ pub struct ObjectStoreBackend {
 impl ObjectStoreBackend {
     /// Wraps any `ObjectStore` implementation.
     pub fn new(store: Arc<dyn ObjectStore>, part_size: usize) -> Self {
-        Self { store, part_size }
+        Self {
+            store,
+            part_size: part_size.max(1),
+        }
     }
 }
 
@@ -110,35 +113,37 @@ impl FileStorage for ObjectStoreBackend {
     }
 
     async fn list(&self, prefix: &str) -> Result<Vec<StoredObject>, StorageError> {
+        self.list_stream(prefix).await?.try_collect().await
+    }
+
+    async fn list_stream(
+        &self,
+        prefix: &str,
+    ) -> Result<BoxStream<'static, Result<StoredObject, StorageError>>, StorageError> {
         let path = parse_path(prefix)?;
-        let metas: Vec<ObjectMeta> = self
+        let stream = self
             .store
             .list(Some(&path))
-            .try_collect()
-            .await
-            .map_err(map_os_error)?;
-
-        Ok(metas
-            .into_iter()
-            .map(|m| StoredObject {
+            .map_ok(|m| StoredObject {
                 key: m.location.to_string(),
                 size_bytes: m.size,
                 last_modified: m.last_modified,
             })
-            .collect())
+            .map_err(map_os_error);
+        Ok(Box::pin(stream))
     }
 
-    /// Probes reachability by listing a fixed prefix.  Never writes, so a
-    /// readiness check cannot fill the bucket.
+    /// Probes reachability with a bounded `HEAD` on a sentinel key.
+    /// `Ok` and `NotFound` both prove the bucket is reachable without enumerating objects.
     async fn health(&self) -> Result<(), StorageError> {
-        // Any result (empty or not) means the store is reachable.
-        let _ = self
-            .store
-            .list(Some(&Path::parse("__health__").unwrap()))
-            .try_collect::<Vec<_>>()
-            .await
-            .map_err(map_os_error)?;
-        Ok(())
+        let sentinel = Path::parse("__health__").unwrap();
+        match tokio::time::timeout(Duration::from_secs(2), self.store.head(&sentinel)).await {
+            Ok(Ok(_)) | Ok(Err(object_store::Error::NotFound { .. })) => Ok(()),
+            Ok(Err(e)) => Err(map_os_error(e)),
+            Err(_) => Err(StorageError::Unavailable(
+                "storage health check timed out".into(),
+            )),
+        }
     }
 }
 
@@ -215,9 +220,16 @@ impl ObjectWriter for ObjectStoreWriter {
                 // Send the remaining buffer as the final (possibly small) part.
                 if !self.buffer.is_empty() {
                     let tail = self.buffer.split().freeze();
-                    upload.put_part(tail.into()).await.map_err(map_os_error)?;
+                    if let Err(e) = upload.put_part(tail.into()).await {
+                        let _ = upload.abort().await;
+                        return Err(map_os_error(e));
+                    }
                 }
-                upload.complete().await.map(|_| ()).map_err(map_os_error)
+                if let Err(e) = upload.complete().await {
+                    let _ = upload.abort().await;
+                    return Err(map_os_error(e));
+                }
+                Ok(())
             }
         }
     }
@@ -252,5 +264,17 @@ impl ObjectStoreWriter {
             }
         };
         upload.put_part(part.into()).await.map_err(map_os_error)
+    }
+}
+
+impl Drop for ObjectStoreWriter {
+    fn drop(&mut self) {
+        if let Some(mut upload) = self.upload.take() {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    let _ = upload.abort().await;
+                });
+            }
+        }
     }
 }

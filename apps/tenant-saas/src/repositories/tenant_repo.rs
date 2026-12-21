@@ -11,7 +11,10 @@ use sqlx::FromRow;
 use uuid::Uuid;
 
 use super::db_error::map_db_error;
-use crate::domain::chunk::{promotion_lock_key, ChunkTarget};
+use crate::domain::{
+    chunk::{promotion_lock_key, ChunkTarget},
+    tenant::ActiveOrSuspended,
+};
 
 // ── Row types ────────────────────────────────────────────────────────────────
 
@@ -28,8 +31,9 @@ pub struct TenantRow {
     /// `None` → tenant uses `public.document_chunks` (the default).
     /// `Some` → tenant has been promoted to a dedicated schema.
     pub dedicated_schema: Option<String>,
-    /// `true` while a promotion is in progress (Phases 2–3).
-    /// No new ingestion writes are accepted during this window.
+    /// Emergency manual write-fence toggled via `promote-tenant --fence` /
+    /// `--unfence` (or during standalone empty-tenant SQL provisioning).
+    /// Live promotion cutovers serialize via `pg_advisory_xact_lock`.
     pub promotion_fenced: bool,
 }
 
@@ -50,8 +54,7 @@ pub struct UserTenantRow {
 pub struct TenantPatch {
     pub name: Option<String>,
     pub slug: Option<String>,
-    pub plan: Option<String>,
-    pub status: Option<String>,
+    pub status: Option<ActiveOrSuspended>,
 }
 
 // ── Write operations (user-scoped tx) ────────────────────────────────────────
@@ -163,6 +166,22 @@ pub async fn get_by_id(tx: &mut Tx, tenant_id: Uuid) -> Result<TenantRow, AppErr
     .ok_or(AppError::NotFound)
 }
 
+/// Reads the tenant's current `plan` inside an already-open transaction
+/// (e.g. under a quota advisory lock so plan downgrades take effect immediately).
+pub async fn get_plan_in_tx(
+    tx: &mut Tx,
+    tenant_id: Uuid,
+) -> Result<crate::domain::quota::TenantPlan, AppError> {
+    let raw: Option<String> =
+        sqlx::query_scalar("SELECT plan FROM tenants WHERE id = $1 AND status = 'active'")
+            .bind(tenant_id)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(map_db_error)?;
+    let raw = raw.ok_or(AppError::NotFound)?;
+    Ok(crate::domain::quota::TenantPlan::from_db(&raw))
+}
+
 // ── Write operations (tenant-scoped tx) ──────────────────────────────────────
 
 /// Applies a partial update to a tenant and returns the updated row.
@@ -181,8 +200,7 @@ pub async fn update(
         "UPDATE tenants
             SET name   = COALESCE($2, name),
                 slug   = COALESCE($3, slug),
-                plan   = COALESCE($4, plan),
-                status = COALESCE($5, status)
+                status = COALESCE($4, status)
           WHERE id = $1
           RETURNING id, name, slug, plan, status, created_at, updated_at,
                     dedicated_schema, promotion_fenced",
@@ -190,10 +208,10 @@ pub async fn update(
     .bind(tenant_id)
     .bind(patch.name)
     .bind(patch.slug)
-    .bind(patch.plan)
-    .bind(patch.status)
+    .bind(patch.status.map(ActiveOrSuspended::as_str))
     .fetch_optional(&mut **tx)
-    .await?
+    .await
+    .map_err(map_db_error)?
     .ok_or(AppError::NotFound)
 }
 
@@ -211,28 +229,40 @@ pub enum ChunkWriteTarget {
 }
 
 /// Acquires the shared transaction-scoped promotion advisory lock for
-/// `tenant_id`, then reads `(dedicated_schema, promotion_fenced)`.
+/// `tenant_id` and then reads `(dedicated_schema, promotion_fenced)`.
 ///
 /// Must be called **first** in any transaction that mutates `document_chunks`
 /// (before locking `documents` or `ingestion_jobs` rows) to preserve the
 /// deadlock-free lock order (Plan D4).
 ///
 /// - Normal concurrent writers share the lock and do not block each other.
-/// - During a promotion cutover, writers wait briefly for the exclusive lock
-///   to commit, then see the newly committed `dedicated_schema` under
-///   PostgreSQL's `READ COMMITTED` snapshot rules.
+/// - During a promotion cutover, rollback, or manual fence change, writers
+///   wait briefly for the exclusive lock to commit, then observe the newly
+///   committed `(dedicated_schema, promotion_fenced)` under PostgreSQL's
+///   `READ COMMITTED` snapshot rules.
 pub async fn acquire_chunk_write_target(
     tx: &mut Tx,
     tenant_id: Uuid,
 ) -> Result<ChunkWriteTarget, AppError> {
+    // IMPORTANT: Keep lock acquisition and the `public.tenants` read as TWO
+    // separate SQL statements! Under PostgreSQL `READ COMMITTED`, a single
+    // statement (even `WITH _lock AS MATERIALIZED (SELECT pg_advisory_xact_lock_shared(...))
+    // SELECT ... FROM tenants`) takes its MVCC snapshot BEFORE acquiring the
+    // advisory lock — so a writer blocked on a promotion cutover would wake up
+    // with a stale pre-cutover snapshot (`dedicated_schema = NULL`) and write
+    // into `public.document_chunks` after cutover committed.
     sqlx::query("SELECT pg_advisory_xact_lock_shared($1)")
         .bind(promotion_lock_key(tenant_id))
         .execute(&mut **tx)
         .await
         .map_err(map_db_error)?;
 
+    // Fresh READ COMMITTED statement snapshot taken strictly AFTER the lock is
+    // granted — guaranteed to observe any cutover, rollback, or fence commit.
     let (raw_schema, fenced): (Option<String>, bool) = sqlx::query_as(
-        "SELECT dedicated_schema, promotion_fenced FROM public.tenants WHERE id = $1",
+        "SELECT dedicated_schema, promotion_fenced
+           FROM public.tenants
+          WHERE id = $1",
     )
     .bind(tenant_id)
     .fetch_optional(&mut **tx)
@@ -249,37 +279,6 @@ pub async fn acquire_chunk_write_target(
     )?))
 }
 
-/// Returns the `ChunkTarget` for the given tenant, for use by the ingestion
-/// worker path.
-///
-/// Unlike the HTTP path (which resolves `ChunkTarget` once at middleware time
-/// via `tenant_resolver`), the ingestion worker opens a system tenant
-/// transaction and must resolve the target at the execution boundary of each
-/// job, right before writing chunks.
-///
-/// # RLS note
-/// The worker's transaction sets `app.current_tenant_id`. The `tenants`
-/// SELECT policy allows the row for `id = app_tenant_id()`, so this query
-/// is visible under the worker's transaction context.
-///
-/// Returns `AppError::NotFound` when the tenant row does not exist (e.g. a
-/// stale event for a deleted tenant).
-pub async fn get_dedicated_schema(tx: &mut Tx, tenant_id: Uuid) -> Result<ChunkTarget, AppError> {
-    // fetch_optional returns Option<Option<String>>:
-    //   outer None  = no row (tenant does not exist)
-    //   inner None  = row exists, dedicated_schema IS NULL → Shared
-    //   inner Some  = row exists with a dedicated schema name → Dedicated
-    let raw: Option<String> =
-        sqlx::query_scalar("SELECT dedicated_schema FROM tenants WHERE id = $1")
-            .bind(tenant_id)
-            .fetch_optional(&mut **tx)
-            .await
-            .map_err(map_db_error)?
-            .ok_or(AppError::NotFound)?;
-
-    ChunkTarget::from_db_opt(raw.as_deref())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -289,7 +288,6 @@ mod tests {
         let patch = TenantPatch::default();
         assert!(patch.name.is_none());
         assert!(patch.slug.is_none());
-        assert!(patch.plan.is_none());
         assert!(patch.status.is_none());
     }
 

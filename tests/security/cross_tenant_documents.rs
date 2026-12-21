@@ -365,8 +365,8 @@ async fn object_key_never_leaks_in_responses_or_logs() {
         );
     }
 
-    // 2. Logs must never contain the object_key
-    let logs = captured_logs();
+    // 2. Logs must never contain the object_key (strip the legitimate `/api/v1/tenants/.../documents/{id}` HTTP URI path logged by TraceLayer)
+    let logs = captured_logs().replace(&format!("/api/v1/{secret_key}"), "");
     assert!(
         !logs.contains(secret_key),
         "object_key '{secret_key}' found in captured application logs!"

@@ -10,7 +10,11 @@ use tiktoken_rs::CoreBPE;
 use super::parser::{atx_heading, ParsedDocument};
 
 /// Version of parser + normalizer + chunker, stored per chunk.
-pub const EMBEDDING_VERSION: &str = "p4-v1";
+///
+/// Bumped from `p4-v1` to `p4-v2` for section-preserving chunk boundaries,
+/// intra-section-only overlap, hierarchical `heading_path` metadata, and
+/// continuation subchunk heading prefixes.
+pub const EMBEDDING_VERSION: &str = "p4-v2";
 
 #[derive(Debug, Clone)]
 pub struct ChunkerConfig {
@@ -27,6 +31,10 @@ pub struct Chunk {
     pub page_start: Option<u32>,
     pub page_end: Option<u32>,
     pub heading: Option<String>,
+    /// Hierarchical heading breadcrumb (empty for unheaded documents).
+    pub heading_path: Vec<String>,
+    /// 0-based position of this chunk within its logical section.
+    pub section_chunk_index: u32,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -49,7 +57,6 @@ struct Piece {
     sep: &'static str,
     tokens: usize,
     page: Option<u32>,
-    heading: Option<String>,
 }
 
 const PARA_SEP: &str = "\n\n";
@@ -68,8 +75,51 @@ impl Chunker {
     }
 
     pub fn chunk(&self, doc: &ParsedDocument) -> Result<Vec<Chunk>, ChunkError> {
-        let pieces = self.pieces(doc);
         let mut chunks: Vec<Chunk> = Vec::new();
+
+        // Group consecutive sections sharing the exact same logical heading identity
+        // (e.g. a single section continuing across PDF pages, or unheaded prose pages).
+        // Distinct sections are NEVER merged into the same chunk and overlap NEVER
+        // crosses a section boundary.
+        let mut start = 0usize;
+        while start < doc.sections.len() {
+            let head = &doc.sections[start];
+            let mut end = start + 1;
+            while end < doc.sections.len()
+                && doc.sections[end].heading == head.heading
+                && doc.sections[end].heading_path == head.heading_path
+            {
+                end += 1;
+            }
+            self.chunk_section_run(
+                &doc.sections[start..end],
+                head.heading.as_deref(),
+                &head.heading_path,
+                &mut chunks,
+            )?;
+            start = end;
+        }
+
+        if chunks.is_empty() {
+            return Err(ChunkError::Empty);
+        }
+        Ok(chunks)
+    }
+
+    fn chunk_section_run(
+        &self,
+        sections: &[super::parser::Section],
+        heading: Option<&str>,
+        heading_path: &[String],
+        chunks: &mut Vec<Chunk>,
+    ) -> Result<(), ChunkError> {
+        let pieces = self.pieces_for_sections(sections);
+        if pieces.is_empty() {
+            return Ok(());
+        }
+
+        let continuation_prefix = self.continuation_prefix(heading, heading_path);
+        let mut section_chunk_index = 0u32;
 
         // Indices into `pieces` currently in the open chunk, and how many of them are new
         // (not carried over as overlap).
@@ -79,6 +129,12 @@ impl Chunker {
 
         for idx in 0..pieces.len() {
             let piece = &pieces[idx];
+            let active_prefix = if section_chunk_index > 0 {
+                continuation_prefix.as_deref().unwrap_or("")
+            } else {
+                ""
+            };
+
             if cur.is_empty() {
                 cur.push(idx);
                 cur_text = piece.text.clone();
@@ -87,7 +143,12 @@ impl Chunker {
             }
 
             let candidate = format!("{cur_text}{}{}", piece.sep, piece.text);
-            if self.count(&candidate) <= self.cfg.target_tokens {
+            let fits = if active_prefix.is_empty() {
+                self.count(&candidate) <= self.cfg.target_tokens
+            } else {
+                self.count(&format!("{active_prefix}{candidate}")) <= self.cfg.target_tokens
+            };
+            if fits {
                 cur.push(idx);
                 cur_text = candidate;
                 fresh += 1;
@@ -95,7 +156,19 @@ impl Chunker {
             }
 
             if fresh > 0 {
-                self.emit(&pieces, &cur, &cur_text, &mut chunks)?;
+                self.emit(
+                    &pieces,
+                    &cur,
+                    &cur_text,
+                    heading,
+                    heading_path,
+                    active_prefix,
+                    section_chunk_index,
+                    chunks,
+                )?;
+                section_chunk_index += 1;
+
+                let next_prefix = continuation_prefix.as_deref().unwrap_or("");
                 let carried = self.overlap(&pieces, &cur);
                 cur_text = join(&pieces, &carried);
                 cur = carried;
@@ -104,7 +177,12 @@ impl Chunker {
                 } else {
                     format!("{cur_text}{}{}", piece.sep, piece.text)
                 };
-                if cur.is_empty() || self.count(&candidate) <= self.cfg.target_tokens {
+                let candidate_fits = if next_prefix.is_empty() {
+                    self.count(&candidate) <= self.cfg.target_tokens
+                } else {
+                    self.count(&format!("{next_prefix}{candidate}")) <= self.cfg.target_tokens
+                };
+                if cur.is_empty() || candidate_fits {
                     cur.push(idx);
                     cur_text = candidate;
                 } else {
@@ -119,20 +197,52 @@ impl Chunker {
             fresh = 1;
         }
         if fresh > 0 {
-            self.emit(&pieces, &cur, &cur_text, &mut chunks)?;
+            let active_prefix = if section_chunk_index > 0 {
+                continuation_prefix.as_deref().unwrap_or("")
+            } else {
+                ""
+            };
+            self.emit(
+                &pieces,
+                &cur,
+                &cur_text,
+                heading,
+                heading_path,
+                active_prefix,
+                section_chunk_index,
+                chunks,
+            )?;
         }
-
-        if chunks.is_empty() {
-            return Err(ChunkError::Empty);
-        }
-        Ok(chunks)
+        Ok(())
     }
 
+    fn continuation_prefix(
+        &self,
+        heading: Option<&str>,
+        heading_path: &[String],
+    ) -> Option<String> {
+        let breadcrumb = if !heading_path.is_empty() {
+            heading_path.join(" > ")
+        } else {
+            heading?.to_owned()
+        };
+        if breadcrumb.trim().is_empty() {
+            return None;
+        }
+        let prefix = format!("[Section: {breadcrumb}]\n\n");
+        (self.count(&prefix) * 2 <= self.cfg.target_tokens).then_some(prefix)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn emit(
         &self,
         pieces: &[Piece],
         cur: &[usize],
         text: &str,
+        heading: Option<&str>,
+        heading_path: &[String],
+        prefix: &str,
+        section_chunk_index: u32,
         out: &mut Vec<Chunk>,
     ) -> Result<(), ChunkError> {
         if text.trim().is_empty() {
@@ -141,15 +251,33 @@ impl Chunker {
         if out.len() >= self.cfg.max_chunks {
             return Err(ChunkError::TooMany);
         }
+
+        let content = if !prefix.is_empty() {
+            let with_prefix = format!("{prefix}{text}");
+            if self.count(&with_prefix) <= self.cfg.target_tokens {
+                with_prefix
+            } else {
+                text.to_string()
+            }
+        } else {
+            text.to_string()
+        };
+
         let pages = cur.iter().filter_map(|&i| pieces[i].page);
-        let heading = cur.iter().find_map(|&i| pieces[i].heading.clone());
+        let resolved_path = if !heading_path.is_empty() {
+            heading_path.to_vec()
+        } else {
+            heading.map(|h| vec![h.to_owned()]).unwrap_or_default()
+        };
         out.push(Chunk {
             index: out.len() as u32,
-            content: text.to_string(),
-            token_count: self.count(text) as u32,
+            token_count: self.count(&content) as u32,
+            content,
             page_start: pages.clone().min(),
             page_end: pages.max(),
-            heading,
+            heading: heading.map(str::to_owned),
+            heading_path: resolved_path,
+            section_chunk_index,
         });
         Ok(())
     }
@@ -174,17 +302,16 @@ impl Chunker {
         taken
     }
 
-    fn pieces(&self, doc: &ParsedDocument) -> Vec<Piece> {
+    fn pieces_for_sections(&self, sections: &[super::parser::Section]) -> Vec<Piece> {
         let target = self.cfg.target_tokens;
         let mut out = Vec::new();
-        for section in &doc.sections {
+        for section in sections {
             for para in section_paragraphs(&section.text) {
                 let mk = |text: String, sep: &'static str, tokens: usize| Piece {
                     text,
                     sep,
                     tokens,
                     page: section.page,
-                    heading: section.heading.clone(),
                 };
                 let tokens = self.count(&para);
                 if tokens <= target {
@@ -385,6 +512,8 @@ mod tests {
             text: text.to_string(),
             page: None,
             heading: None,
+            heading_path: Vec::new(),
+            heading_level: None,
         }])
     }
 
@@ -500,11 +629,15 @@ mod tests {
                     text: first,
                     page: None,
                     heading: None,
+                    heading_path: Vec::new(),
+                    heading_level: None,
                 },
                 Section {
                     text: format!("# Head\n\n{body}"),
                     page: None,
                     heading: Some("Head".into()),
+                    heading_path: vec!["Head".into()],
+                    heading_level: Some(1),
                 },
             ]);
             let chunks = c.chunk(&d).unwrap();
@@ -542,22 +675,98 @@ mod tests {
     }
 
     #[test]
-    fn heading_is_first_heading_in_chunk() {
-        let d = doc(vec![
-            Section {
-                text: "intro".into(),
-                page: None,
-                heading: None,
-            },
-            Section {
-                text: "# A\n\nbody".into(),
-                page: None,
-                heading: Some("A".into()),
-            },
-        ]);
-        let chunks = chunker(500, 0, 10).chunk(&d).unwrap();
-        assert_eq!(chunks.len(), 1);
-        assert_eq!(chunks[0].heading.as_deref(), Some("A"));
+    fn distinct_sections_never_merge_and_overlap_never_crosses_sections() {
+        let md = b"# IT COMPANY RULE BOOK\n\n\
+## 3. Working Hours, Attendance and Leave\n\n\
+Notify your manager if you will arrive late.\n\n\
+## 5. Dress and Client Interaction\n\n\
+Maintain clean, appropriate attire suitable for your role.\n\n\
+## 7. Passwords and Account Security\n\n\
+Never share passwords or authentication codes.\n\n\
+## 9. Software Development and Code Management\n\n\
+Never publish proprietary source code in public repositories.\n";
+        let limits = ParseLimits {
+            max_pdf_pages: 10,
+            max_chars: 100_000,
+        };
+        let parsed = parse(md, "text/markdown", &limits).unwrap();
+        let chunks = chunker(500, 75, 100).chunk(&parsed).unwrap();
+
+        assert_eq!(chunks.len(), 4);
+        assert_eq!(
+            chunks[0].heading.as_deref(),
+            Some("3. Working Hours, Attendance and Leave")
+        );
+        assert_eq!(
+            chunks[1].heading.as_deref(),
+            Some("5. Dress and Client Interaction")
+        );
+        assert_eq!(
+            chunks[2].heading.as_deref(),
+            Some("7. Passwords and Account Security")
+        );
+        assert_eq!(
+            chunks[3].heading.as_deref(),
+            Some("9. Software Development and Code Management")
+        );
+
+        // Verify zero cross-section content bleed even with overlap_tokens = 75.
+        assert!(!chunks[1].content.contains("arrive late"));
+        assert!(!chunks[3].content.contains("Never share passwords"));
+        assert_eq!(
+            chunks[3].heading_path,
+            vec![
+                "IT COMPANY RULE BOOK",
+                "9. Software Development and Code Management"
+            ]
+        );
+        assert!(chunks.iter().all(|c| c.section_chunk_index == 0));
+    }
+
+    #[test]
+    fn oversized_section_splits_with_continuation_heading_prefix_within_target() {
+        let mut body = String::from("## 9. Software Development and Code Management\n\n");
+        for i in 0..18 {
+            body.push_str(&format!(
+                "Paragraph {i} requires code review, testing, secret management, and approved repositories.\n\n"
+            ));
+        }
+        let d = doc(vec![Section {
+            text: body,
+            page: None,
+            heading: Some("9. Software Development and Code Management".into()),
+            heading_path: vec![
+                "IT COMPANY RULE BOOK".into(),
+                "9. Software Development and Code Management".into(),
+            ],
+            heading_level: Some(2),
+        }]);
+
+        let c = chunker(90, 20, 100);
+        let chunks = c.chunk(&d).unwrap();
+        assert!(
+            chunks.len() >= 3,
+            "expected split chunks, got {}",
+            chunks.len()
+        );
+        assert_eq!(chunks[0].section_chunk_index, 0);
+        assert!(!chunks[0].content.starts_with("[Section:"));
+        for (i, ch) in chunks.iter().enumerate().skip(1) {
+            assert_eq!(ch.section_chunk_index, i as u32);
+            assert!(
+                ch.content.starts_with(
+                    "[Section: IT COMPANY RULE BOOK > 9. Software Development and Code Management]\n\n"
+                ),
+                "continuation chunk {i} missing prefix: {}",
+                ch.content
+            );
+            assert!(ch.token_count as usize <= 90, "chunk {i} exceeded target");
+            assert_eq!(ch.token_count as usize, c.count(&ch.content));
+            assert_eq!(
+                ch.heading.as_deref(),
+                Some("9. Software Development and Code Management")
+            );
+        }
     }
 
     #[test]

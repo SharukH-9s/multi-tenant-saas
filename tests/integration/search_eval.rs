@@ -58,12 +58,29 @@ fn reciprocal_rank(found: &[Found]) -> f64 {
 }
 
 fn ndcg_at(found: &[Found], k: usize) -> f64 {
-    let dcg: f64 = found
-        .iter()
-        .filter_map(|f| f.position.filter(|p| *p < k).map(|p| (p, f.grade)))
+    let ideal_grades: Vec<f64> = found.iter().map(|f| f.grade).collect();
+    ndcg_at_with_ideal(found, &ideal_grades, k)
+}
+
+/// Computes nDCG@k over distinct ranked chunk positions so multiple phrase
+/// labels matching the same chunk never double-count DCG above 1.0.
+fn ndcg_at_with_ideal(found: &[Found], ideal_chunk_grades: &[f64], k: usize) -> f64 {
+    // Deduplicate matched labels by chunk position, keeping the highest grade per chunk.
+    let mut by_pos: BTreeMap<usize, f64> = BTreeMap::new();
+    for f in found {
+        if let Some(p) = f.position.filter(|p| *p < k) {
+            by_pos
+                .entry(p)
+                .and_modify(|g| *g = g.max(f.grade))
+                .or_insert(f.grade);
+        }
+    }
+    let dcg: f64 = by_pos
+        .into_iter()
         .map(|(p, g)| g / (p as f64 + 2.0).log2())
         .sum();
-    let mut grades: Vec<f64> = found.iter().map(|f| f.grade).collect();
+
+    let mut grades = ideal_chunk_grades.to_vec();
     grades.sort_by(|a, b| b.total_cmp(a));
     let ideal: f64 = grades
         .iter()
@@ -74,8 +91,26 @@ fn ndcg_at(found: &[Found], k: usize) -> f64 {
     if ideal == 0.0 {
         0.0
     } else {
-        dcg / ideal
+        (dcg / ideal).min(1.0)
     }
+}
+
+/// Computes the ideal chunk-level grade list from all corpus chunks so multi-label
+/// queries whose phrases land in the same chunk have an accurate denominator.
+fn ideal_grades_for_corpus(labels: &[&Label], corpus: &[Ranked]) -> Vec<f64> {
+    let mut by_chunk: BTreeMap<usize, f64> = BTreeMap::new();
+    for l in labels {
+        if let Some(idx) = corpus
+            .iter()
+            .position(|r| r.title == l.doc && r.content.contains(&l.phrase))
+        {
+            by_chunk
+                .entry(idx)
+                .and_modify(|g| *g = g.max(l.grade))
+                .or_insert(l.grade);
+        }
+    }
+    by_chunk.into_values().collect()
 }
 
 fn norm(s: &str) -> String {
@@ -164,12 +199,12 @@ struct Scores {
 }
 
 impl Scores {
-    fn add(&mut self, found: &[Found], latency_ms: f64) {
+    fn add(&mut self, found: &[Found], ideal_grades: &[f64], latency_ms: f64) {
         self.n += 1;
         self.recall5 += recall_at(found, 5);
         self.recall10 += recall_at(found, 10);
         self.mrr += reciprocal_rank(found);
-        self.ndcg10 += ndcg_at(found, 10);
+        self.ndcg10 += ndcg_at_with_ideal(found, ideal_grades, 10);
         self.latency_ms += latency_ms;
     }
 
@@ -365,6 +400,7 @@ async fn search_eval() {
             "query": q.text,
             "expected": expected_labels,
         });
+        let ideal_grades = ideal_grades_for_corpus(&achievable, &all);
         for mode in modes {
             let (ranked, ms) = match mode {
                 "hybrid" => run_hybrid(&app, &ctx, &q.text).await,
@@ -373,8 +409,12 @@ async fn search_eval() {
             };
             let found = locate(&achievable, &ranked);
             let m = by_mode.entry(mode).or_default();
-            m.entry(q.kind.clone()).or_default().add(&found, ms);
-            m.entry("ALL".into()).or_default().add(&found, ms);
+            m.entry(q.kind.clone())
+                .or_default()
+                .add(&found, &ideal_grades, ms);
+            m.entry("ALL".into())
+                .or_default()
+                .add(&found, &ideal_grades, ms);
 
             let matched_positions: Vec<Option<usize>> = found.iter().map(|f| f.position).collect();
             let retrieved_top_docs: Vec<String> =
@@ -384,7 +424,7 @@ async fn search_eval() {
                 "recall_at_5": round(recall_at(&found, 5)),
                 "recall_at_10": round(recall_at(&found, 10)),
                 "mrr": round(reciprocal_rank(&found)),
-                "ndcg_at_10": round(ndcg_at(&found, 10)),
+                "ndcg_at_10": round(ndcg_at_with_ideal(&found, &ideal_grades, 10)),
                 "latency_ms": round(ms),
                 "matched_positions": matched_positions,
                 "retrieved_top_docs": retrieved_top_docs,
@@ -526,6 +566,12 @@ mod metric_tests {
         assert!((ndcg_at(&swapped, 10) - expected).abs() < 1e-12);
 
         assert_eq!(ndcg_at(&[f(None, 1.0)], 10), 0.0);
+
+        // Two labels landing in the same single chunk at position 0 must NEVER exceed 1.0.
+        let same_chunk = [f(Some(0), 1.0), f(Some(0), 1.0)];
+        let score = ndcg_at_with_ideal(&same_chunk, &[1.0], 10);
+        assert!((score - 1.0).abs() < 1e-12, "got {score}");
+        assert!(ndcg_at(&same_chunk, 10) <= 1.0);
     }
 
     #[test]

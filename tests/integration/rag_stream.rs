@@ -50,7 +50,9 @@ async fn stream_emits_ordered_sse_frames_with_sources_preview_and_verified_citat
         StreamStep::Transient(Some(Duration::from_millis(10))),
         StreamStep::Events(vec![
             Ok(LlmStreamEvent::Delta("TLS 1.3 is mandatory ".into())),
-            Ok(LlmStreamEvent::Delta("per [1] (ignore [99]).".into())),
+            Ok(LlmStreamEvent::Delta(
+                "per [S1] (ignore [S99] and [11]).".into(),
+            )),
             Ok(LlmStreamEvent::Usage(LlmUsage {
                 input_tokens: 90,
                 output_tokens: 14,
@@ -122,6 +124,7 @@ async fn stream_emits_ordered_sse_frames_with_sources_preview_and_verified_citat
     let preview = start["sources"].as_array().unwrap();
     assert_eq!(preview.len(), 1);
     assert_eq!(preview[0]["index"], 1);
+    assert_eq!(preview[0]["source_id"], "S1");
     assert_eq!(preview[0]["document_id"], doc_id.to_string());
     assert_eq!(preview[0]["title"], "Security Manual");
     assert!(preview[0].get("content").is_none());
@@ -137,11 +140,15 @@ async fn stream_emits_ordered_sse_frames_with_sources_preview_and_verified_citat
         .filter(|f| f.event == "token")
         .map(|f| f.data["text"].as_str().unwrap())
         .collect();
-    assert_eq!(answer, "TLS 1.3 is mandatory per [1] (ignore [99]).");
+    assert_eq!(
+        answer,
+        "TLS 1.3 is mandatory per [S1] (ignore [S99] and [11])."
+    );
 
-    // 3. Verified citation frame drops hallucinated [99] and emits only [1].
+    // 3. Verified citation frame drops hallucinated [S99] and bare [11] and emits only [S1].
     let cite = &frames[3].data;
     assert_eq!(cite["index"], 1);
+    assert_eq!(cite["source_id"], "S1");
     assert_eq!(cite["document_id"], doc_id.to_string());
     assert_eq!(cite["chunk_index"], 0);
 
@@ -400,7 +407,7 @@ async fn stream_concurrency_cap_returns_429_with_retry_after() {
             drop_notify: drop_notify.clone(),
         },
         StreamStep::Events(vec![
-            Ok(LlmStreamEvent::Delta("Recovered [1].".into())),
+            Ok(LlmStreamEvent::Delta("Recovered [S1].".into())),
             Ok(LlmStreamEvent::Done {
                 finish_reason: "stop".into(),
             }),

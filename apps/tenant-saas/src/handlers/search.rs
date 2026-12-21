@@ -1,7 +1,12 @@
 //! `POST /tenants/{tenant_id}/search`: hybrid search over the tenant's chunks.
 //! Responses carry snippets only, never full content (ADR-008 S10).
 
-use axum::{extract::State, routing::post, Json, Router};
+use axum::{
+    extract::State,
+    response::{IntoResponse, Response},
+    routing::post,
+    Json, Router,
+};
 use common_errors::{ApiJson, AppError};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -10,7 +15,10 @@ use crate::{
     app_state::AppState,
     auth::extractors::TenantCtx,
     domain::search::SearchQuery,
-    services::search_service::{self, SearchHit},
+    services::{
+        rate_limiter::{with_rate_limit_headers, RateLimitClass},
+        search_service::{self, SearchHit},
+    },
 };
 
 pub fn router() -> Router<AppState> {
@@ -69,16 +77,30 @@ async fn search(
     State(state): State<AppState>,
     TenantCtx(ctx): TenantCtx,
     ApiJson(body): ApiJson<SearchRequest>,
-) -> Result<Json<SearchResponse>, AppError> {
-    let q = SearchQuery::parse(
-        &body.query,
-        body.limit,
-        body.document_ids,
-        &state.config.search,
-    )?;
-    let outcome = search_service::search(&state, &ctx, q).await?;
-    Ok(Json(SearchResponse {
-        mode: outcome.mode.as_str(),
-        results: outcome.hits.into_iter().map(ResultItem::from).collect(),
-    }))
+) -> Response {
+    let rl = match state
+        .rate_limiter
+        .check_tenant(RateLimitClass::Search, ctx.tenant_id(), ctx.plan)
+        .await
+    {
+        Ok(info) => info,
+        Err(rej) => return rej.into_response(),
+    };
+
+    let res: Result<Json<SearchResponse>, AppError> = async {
+        let q = SearchQuery::parse(
+            &body.query,
+            body.limit,
+            body.document_ids,
+            &state.config.search,
+        )?;
+        let outcome = search_service::search(&state, &ctx, q).await?;
+        Ok(Json(SearchResponse {
+            mode: outcome.mode.as_str(),
+            results: outcome.hits.into_iter().map(ResultItem::from).collect(),
+        }))
+    }
+    .await;
+
+    with_rate_limit_headers(rl, res)
 }

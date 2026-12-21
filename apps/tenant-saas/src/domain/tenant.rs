@@ -60,6 +60,33 @@ impl TenantName {
     }
 }
 
+/// Validated mutable lifecycle status (`"active"` or `"suspended"`), shared by
+/// `PATCH /tenants/{id}` and `PATCH /tenants/{id}/members/{user_id}`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActiveOrSuspended {
+    Active,
+    Suspended,
+}
+
+impl ActiveOrSuspended {
+    pub fn parse(entity: &str, raw: &str) -> Result<Self, AppError> {
+        match raw {
+            "active" => Ok(Self::Active),
+            "suspended" => Ok(Self::Suspended),
+            _ => Err(AppError::Validation(format!(
+                "invalid {entity} status '{raw}'; expected 'active' or 'suspended'"
+            ))),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Suspended => "suspended",
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

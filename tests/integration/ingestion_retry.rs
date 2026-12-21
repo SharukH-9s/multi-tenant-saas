@@ -23,7 +23,8 @@ async fn transient_failures_retry_until_success() {
         return;
     };
     fix.publish_pending_events().await;
-    let embedder = ScriptedEmbedder::new([Step::Transient(None), Step::Transient(None)]);
+    // 3 in-place attempts per batch x 2 rounds = 6 Transient steps before round 3 succeeds.
+    let embedder = ScriptedEmbedder::new(std::iter::repeat_with(|| Step::Transient(None)).take(6));
     let deps = fix.deps_with(embedder);
 
     for round in 1..=2 {
@@ -88,7 +89,9 @@ async fn transient_failure_on_last_attempt_keeps_original_code() {
         return;
     };
     fix.set_max_attempts(1).await;
-    let deps = fix.deps_with(ScriptedEmbedder::new([Step::Transient(None)]));
+    let deps = fix.deps_with(ScriptedEmbedder::new(
+        std::iter::repeat_with(|| Step::Transient(None)).take(3),
+    ));
 
     assert_eq!(
         ingestion_service::process(&deps, &fix.event).await,

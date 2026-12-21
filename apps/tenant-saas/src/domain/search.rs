@@ -149,6 +149,108 @@ pub fn rrf(vector: &[Candidate], lexical: &[Candidate], k: u32, limit: usize) ->
     out
 }
 
+/// Rewritten `websearch_to_tsquery` inputs for ranked-OR lexical retrieval.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RankedOrQuery {
+    /// Positive clauses joined with `" OR "` for broad candidate matching,
+    /// `ts_rank` scoring, and `ts_headline` snippet extraction.
+    pub pos_or: String,
+    /// Positive clauses joined with `" "` for `ts_rank_cd` cover-density
+    /// proximity boost when all positive clauses appear in the same chunk.
+    pub pos_and: String,
+    /// `-excluded` terms/phrases joined with `" "`, or `None` if absent.
+    pub neg: Option<String>,
+}
+
+/// Splits a raw user query into positive clauses (joined with `OR` / space)
+/// and `-excluded` clauses, preserving quoted phrases and compound tokens
+/// (such as `SKU-4471`) while letting PostgreSQL `websearch_to_tsquery` handle
+/// stemming, stop words, and forgiving syntax parsing.
+///
+/// Only quotes that open a token (`"phrase"` or `-"phrase"`) enter phrase mode;
+/// embedded mid-word quotes (such as `12" pipe 6" valve`) are stripped so they
+/// neither swallow the rest of the query nor accidentally pair inside
+/// `websearch_to_tsquery`.
+pub fn build_ranked_or_query(query: &str) -> RankedOrQuery {
+    let mut pos: Vec<String> = Vec::new();
+    let mut neg: Vec<String> = Vec::new();
+    let mut seen_pos: HashSet<String> = HashSet::new();
+    let mut seen_neg: HashSet<String> = HashSet::new();
+
+    let mut current = String::new();
+    let mut in_quotes = false;
+
+    let flush = |token: &mut String,
+                 pos: &mut Vec<String>,
+                 neg: &mut Vec<String>,
+                 seen_pos: &mut HashSet<String>,
+                 seen_neg: &mut HashSet<String>| {
+        if token.is_empty() {
+            return;
+        }
+        let tok = std::mem::take(token);
+        // Skip empty quotes (`""` / `-""`).
+        if tok == "\"\"" || tok == "-\"\"" {
+            return;
+        }
+        // Skip standalone dashes (e.g. "Handbook - Annual Leave") so pasted
+        // headings do not accidentally negate the following word.
+        if tok.chars().all(|c| c == '-') {
+            return;
+        }
+        // Skip bare `OR` operators since positive clauses are already joined
+        // with `OR`.
+        if tok.eq_ignore_ascii_case("or") {
+            return;
+        }
+        let key = tok.to_lowercase();
+        if tok.starts_with('-') {
+            if seen_neg.insert(key) {
+                neg.push(tok);
+            }
+        } else if seen_pos.insert(key) {
+            pos.push(tok);
+        }
+    };
+
+    for ch in query.chars() {
+        if ch == '"' {
+            if in_quotes {
+                in_quotes = false;
+                current.push(ch);
+            } else if current.is_empty() || current == "-" {
+                in_quotes = true;
+                current.push(ch);
+            }
+            // Embedded mid-word quotes (e.g. `12"`) are stripped so they never
+            // start a runaway phrase or accidentally pair with a later `"`.
+        } else if ch.is_whitespace() && !in_quotes {
+            flush(
+                &mut current,
+                &mut pos,
+                &mut neg,
+                &mut seen_pos,
+                &mut seen_neg,
+            );
+        } else {
+            current.push(ch);
+        }
+    }
+    flush(
+        &mut current,
+        &mut pos,
+        &mut neg,
+        &mut seen_pos,
+        &mut seen_neg,
+    );
+
+    RankedOrQuery {
+        pos_or: pos.join(" OR "),
+        pos_and: pos.join(" "),
+        neg: (!neg.is_empty()).then(|| neg.join(" ")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -284,5 +386,59 @@ mod tests {
         assert!(SearchQuery::parse(&exact, None, None, &c).is_ok());
         let over = "é".repeat(c.query_max_chars + 1);
         assert!(SearchQuery::parse(&over, None, None, &c).is_err());
+    }
+
+    #[test]
+    fn ranked_or_joins_natural_language_words_and_deduplicates() {
+        let q = build_ranked_or_query("How many annual leave days leave?");
+        assert_eq!(q.pos_or, "How OR many OR annual OR leave OR days OR leave?");
+        assert_eq!(q.pos_and, "How many annual leave days leave?");
+        assert_eq!(q.neg, None);
+
+        let dup = build_ranked_or_query("Leave annual LEAVE policy");
+        assert_eq!(dup.pos_or, "Leave OR annual OR policy");
+        assert_eq!(dup.pos_and, "Leave annual policy");
+        assert_eq!(dup.neg, None);
+    }
+
+    #[test]
+    fn ranked_or_preserves_quoted_phrases_identifiers_and_negations() {
+        let q = build_ranked_or_query("\"annual leave\" SKU-4471 -sick -\"paid time\"");
+        assert_eq!(q.pos_or, "\"annual leave\" OR SKU-4471");
+        assert_eq!(q.pos_and, "\"annual leave\" SKU-4471");
+        assert_eq!(q.neg.as_deref(), Some("-sick -\"paid time\""));
+    }
+
+    #[test]
+    fn ranked_or_skips_standalone_or_and_separator_dashes() {
+        let q = build_ranked_or_query("Handbook - Annual OR Leave");
+        assert_eq!(q.pos_or, "Handbook OR Annual OR Leave");
+        assert_eq!(q.pos_and, "Handbook Annual Leave");
+        assert_eq!(q.neg, None);
+
+        let only_or = build_ranked_or_query("OR --- \"\"");
+        assert!(only_or.pos_or.is_empty());
+        assert!(only_or.pos_and.is_empty());
+        assert_eq!(only_or.neg, None);
+    }
+
+    #[test]
+    fn ranked_or_handles_unbalanced_and_embedded_quotes_safely() {
+        let unbal = build_ranked_or_query("foo \"bar baz");
+        assert_eq!(unbal.pos_or, "foo OR \"bar baz");
+        assert_eq!(unbal.pos_and, "foo \"bar baz");
+        assert_eq!(unbal.neg, None);
+
+        // Mid-word inch marks must NOT swallow the remainder of the query into a phrase
+        // or leave stray quotes that websearch_to_tsquery would pair together.
+        let inch = build_ranked_or_query("12\" pipe 6\" valve");
+        assert_eq!(inch.pos_or, "12 OR pipe OR 6 OR valve");
+        assert_eq!(inch.pos_and, "12 pipe 6 valve");
+        assert_eq!(inch.neg, None);
+
+        let neg_only = build_ranked_or_query("-sick");
+        assert!(neg_only.pos_or.is_empty());
+        assert!(neg_only.pos_and.is_empty());
+        assert_eq!(neg_only.neg.as_deref(), Some("-sick"));
     }
 }

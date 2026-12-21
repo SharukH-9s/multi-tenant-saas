@@ -32,15 +32,21 @@ use crate::{
     app_state::AppState,
     auth::request_context::RequestContext,
     domain::{
+        audit::AuditRequestMeta,
         rag::{
-            assemble_context, build_prompts, estimate_cost_usd, extract_verified_citations,
-            format_cost_numeric, AssembledContext, ContextChunk, RagOperation, RagOutcome,
-            RagQuery, SourceCitation, NO_CONTEXT_ANSWER, PROMPT_VERSION,
+            assemble_context, build_prompts, estimate_cost_usd,
+            extract_verified_citations_detailed, format_cost_numeric, AssembledContext,
+            ContextChunk, RagOperation, RagOutcome, RagQuery, SourceCitation, NO_CONTEXT_ANSWER,
+            PROMPT_VERSION,
         },
         search::SearchQuery,
     },
     repositories::usage_repo::{self, NewUsageRecord},
-    services::search_service::{self, SearchMode},
+    services::{
+        audit_service, check_monthly_ai_quota_in_tx,
+        search_service::{self, SearchMode, SearchOptions},
+        stream_slots::TenantStreamPermit,
+    },
 };
 
 const MAX_RETRY_BACKOFF: Duration = Duration::from_secs(2);
@@ -158,6 +164,8 @@ pub async fn ask(
             retrieval_mode,
             0,
             0,
+            0,
+            0,
             &usage,
             None,
             duration_ms,
@@ -173,6 +181,9 @@ pub async fn ask(
             finish_reason: "no_context".into(),
         });
     }
+
+    // 2b. Monthly AI token & USD quota gate (short read tx before LLM call).
+    enforce_ai_quota(state, ctx, &request_id).await?;
 
     // 3. Circuit breaker gate before external LLM call.
     if state.llm_breaker.is_open() {
@@ -237,8 +248,15 @@ pub async fn ask(
         }
     };
 
-    // 5. Verify citations against retrieved sources (never fabricate).
-    let citations = extract_verified_citations(&completion.text, &assembled.sources);
+    // 5. Verify citations against retrieved sources (never fabricate) and strip
+    //    any out-of-range `[S#]` markers from the returned non-streaming answer.
+    let extracted = extract_verified_citations_detailed(&completion.text, &assembled.sources);
+    record_citation_metrics(
+        RagOperation::Ask,
+        assembled.sources.len(),
+        extracted.verified.len(),
+        extracted.dropped_count,
+    );
     let llm_usage = completion
         .usage
         .unwrap_or_else(|| estimate_fallback_usage(state, &llm_req, &completion.text));
@@ -277,6 +295,8 @@ pub async fn ask(
         retrieval_mode,
         assembled.sources.len(),
         assembled.context_tokens,
+        extracted.verified.len(),
+        extracted.dropped_count,
         &usage,
         None,
         duration_ms,
@@ -287,8 +307,8 @@ pub async fn ask(
         model: state.llm.model().to_owned(),
         prompt_version: PROMPT_VERSION,
         retrieval_mode: retrieval_mode.as_str(),
-        answer: completion.text,
-        citations,
+        answer: extracted.sanitized_answer,
+        citations: extracted.verified,
         usage,
         finish_reason: completion.finish_reason,
     })
@@ -305,22 +325,50 @@ pub async fn ask_stream(
     ctx.require(Permission::DocumentsSearch)?;
     let started = Instant::now();
 
-    // 1. Bound concurrent active SSE streams (ADR-009 R5).
+    // 1. Bound concurrent active SSE streams: per-tenant cap FIRST, then global cap (ADR-009 R5, ADR-010 H2).
+    let tenant_permit = state
+        .tenant_stream_slots
+        .try_acquire(ctx.tenant_id(), ctx.plan)
+        .ok_or_else(|| {
+            metrics::counter!(
+                "rate_limit_rejections_total",
+                "class" => "rag_stream",
+                "outcome" => "sse_tenant",
+            )
+            .increment(1);
+            AppError::TooManyRequests {
+                retry_after_secs: 5,
+            }
+        })?;
     let permit = state
         .rag_stream_slots
         .clone()
         .try_acquire_owned()
-        .map_err(|_| AppError::TooManyRequests {
-            retry_after_secs: 5,
+        .map_err(|_| {
+            metrics::counter!(
+                "rate_limit_rejections_total",
+                "class" => "rag_stream",
+                "outcome" => "sse_global",
+            )
+            .increment(1);
+            AppError::TooManyRequests {
+                retry_after_secs: 5,
+            }
         })?;
+    metrics::gauge!("rag_active_streams").set(state.tenant_stream_slots.total_active() as f64);
 
     // 2. Micro-scoped retrieval BEFORE starting HTTP 200 SSE headers so DB/auth
     //    errors return proper HTTP error status codes.
     let (retrieval_mode, embedding_tokens, assembled) =
         retrieve_and_assemble(state, ctx, &query).await?;
 
-    // 3. Fail fast with HTTP 503 pre-stream if breaker is open (and we need the LLM).
+    // 3. Enforce monthly AI quota and circuit breaker pre-stream (HTTP 429 / 503
+    //    JSON envelope before HTTP 200 SSE headers are sent; `no_context` still
+    //    short-circuits with 0 LLM tokens).
     let tenant_ctx: TenantContext = (**ctx).clone();
+    if !assembled.sources.is_empty() {
+        enforce_ai_quota(state, ctx, &request_id).await?;
+    }
     if !assembled.sources.is_empty() && state.llm_breaker.is_open() {
         let duration_ms = started.elapsed().as_millis() as u64;
         let usage = zero_llm_usage(embedding_tokens, &state.config.rag);
@@ -350,6 +398,7 @@ pub async fn ask_stream(
         embedding_tokens,
         assembled,
         started,
+        _tenant_permit: tenant_permit,
         _permit: permit,
         tx,
     }));
@@ -366,6 +415,7 @@ struct StreamProducerArgs {
     embedding_tokens: u64,
     assembled: AssembledContext,
     started: Instant,
+    _tenant_permit: TenantStreamPermit,
     _permit: OwnedSemaphorePermit,
     tx: mpsc::Sender<Result<Event, Infallible>>,
 }
@@ -380,6 +430,7 @@ async fn run_stream_producer(args: StreamProducerArgs) {
         embedding_tokens,
         assembled,
         started,
+        _tenant_permit,
         _permit,
         tx,
     } = args;
@@ -443,6 +494,8 @@ async fn run_stream_producer(args: StreamProducerArgs) {
             retrieval_mode,
             0,
             0,
+            0,
+            0,
             &usage,
             None,
             duration_ms,
@@ -467,6 +520,18 @@ async fn run_stream_producer(args: StreamProducerArgs) {
     let open_result = tokio::select! {
         biased;
         _ = tx.closed() => {
+            finish_cancelled(&state, &tenant_ctx, &request_id, retrieval_mode, &assembled, &llm_req, "", embedding_tokens, None, started).await;
+            return;
+        }
+        _ = state.shutdown_token.cancelled() => {
+            let _ = tx
+                .send(Ok(sse_json(
+                    "message_end",
+                    &MessageEndPayload {
+                        finish_reason: "shutdown",
+                    },
+                )))
+                .await;
             finish_cancelled(&state, &tenant_ctx, &request_id, retrieval_mode, &assembled, &llm_req, "", embedding_tokens, None, started).await;
             return;
         }
@@ -548,6 +613,32 @@ async fn run_stream_producer(args: StreamProducerArgs) {
                 .await;
                 return;
             }
+            _ = state.shutdown_token.cancelled() => {
+                // Server grace deadline expired: drop upstream and send clean terminal SSE frame.
+                drop(upstream);
+                let _ = tx
+                    .send(Ok(sse_json(
+                        "message_end",
+                        &MessageEndPayload {
+                            finish_reason: "shutdown",
+                        },
+                    )))
+                    .await;
+                finish_cancelled(
+                    &state,
+                    &tenant_ctx,
+                    &request_id,
+                    retrieval_mode,
+                    &assembled,
+                    &llm_req,
+                    &accumulated,
+                    embedding_tokens,
+                    ttft_ms,
+                    started,
+                )
+                .await;
+                return;
+            }
             item = tokio::time::timeout(budget, upstream.next()) => item,
         };
 
@@ -592,7 +683,14 @@ async fn run_stream_producer(args: StreamProducerArgs) {
             Ok(Some(Ok(LlmStreamEvent::Delta(text)))) => {
                 if !got_first_event {
                     got_first_event = true;
-                    ttft_ms = Some(started.elapsed().as_millis() as u64);
+                    let ttft = started.elapsed();
+                    ttft_ms = Some(ttft.as_millis() as u64);
+                    metrics::histogram!(
+                        "ai_llm_ttft_seconds",
+                        "provider" => state.llm.provider_name().to_owned(),
+                        "model" => model.clone(),
+                    )
+                    .record(ttft.as_secs_f64());
                 }
                 accumulated.push_str(&text);
                 let ev = sse_json("token", &TokenPayload { text: &text });
@@ -627,8 +725,14 @@ async fn run_stream_producer(args: StreamProducerArgs) {
 
     // 5. Stream succeeded: emit verified citations, usage, and message_end.
     state.llm_breaker.record_success();
-    let citations = extract_verified_citations(&accumulated, &assembled.sources);
-    for citation in &citations {
+    let extracted = extract_verified_citations_detailed(&accumulated, &assembled.sources);
+    record_citation_metrics(
+        RagOperation::Stream,
+        assembled.sources.len(),
+        extracted.verified.len(),
+        extracted.dropped_count,
+    );
+    for citation in &extracted.verified {
         if tx.send(Ok(sse_json("citation", citation))).await.is_err() {
             finish_cancelled(
                 &state,
@@ -694,6 +798,8 @@ async fn run_stream_producer(args: StreamProducerArgs) {
         retrieval_mode,
         assembled.sources.len(),
         assembled.context_tokens,
+        extracted.verified.len(),
+        extracted.dropped_count,
         &usage,
         ttft_ms,
         duration_ms,
@@ -701,6 +807,33 @@ async fn run_stream_producer(args: StreamProducerArgs) {
 }
 
 // ── Shared helpers ────────────────────────────────────────────────────────────
+
+/// Checks the tenant's current UTC calendar-month AI token & USD quotas in a
+/// short read-only transaction (commits before any LLM I/O).
+async fn enforce_ai_quota(
+    state: &AppState,
+    ctx: &RequestContext,
+    request_id: &str,
+) -> Result<(), AppError> {
+    let acquire_started = Instant::now();
+    let mut tx = begin_tenant_tx(&state.db, ctx).await?;
+    metrics::histogram!("db_pool_acquire_duration_seconds", "operation" => "rag_quota")
+        .record(acquire_started.elapsed().as_secs_f64());
+    let decision =
+        check_monthly_ai_quota_in_tx(&mut tx, ctx.tenant_id(), ctx.plan, &state.config.quota)
+            .await?;
+    tx.commit().await?;
+
+    if let Err((kind, message)) = decision {
+        let meta = AuditRequestMeta {
+            request_id: Some(request_id.to_owned()),
+            source_ip: None,
+        };
+        audit_service::record_quota_exceeded_best_effort(state, ctx, kind, ctx.plan, &meta).await;
+        return Err(AppError::QuotaExceeded(message));
+    }
+    Ok(())
+}
 
 async fn retrieve_and_assemble(
     state: &AppState,
@@ -712,7 +845,15 @@ async fn retrieve_and_assemble(
         limit: query.top_k,
         document_ids: query.document_ids.clone(),
     };
-    let outcome = search_service::search(state, ctx, search_q).await?;
+    let outcome = search_service::search_with_options(
+        state,
+        ctx,
+        search_q,
+        SearchOptions {
+            include_snippets: false,
+        },
+    )
+    .await?;
     let chunks: Vec<ContextChunk> = outcome
         .hits
         .into_iter()
@@ -725,6 +866,7 @@ async fn retrieve_and_assemble(
             page_start: h.page_start,
             page_end: h.page_end,
             heading: h.heading,
+            heading_path: h.heading_path,
             embedding_version: h.embedding_version,
         })
         .collect();
@@ -914,6 +1056,8 @@ async fn emit_stream_error(
         retrieval_mode,
         assembled.sources.len(),
         assembled.context_tokens,
+        0,
+        0,
         &usage,
         None,
         duration_ms,
@@ -967,6 +1111,8 @@ async fn finish_cancelled(
         retrieval_mode,
         assembled.sources.len(),
         assembled.context_tokens,
+        0,
+        0,
         &usage,
         ttft_ms,
         duration_ms,
@@ -986,6 +1132,67 @@ struct UsageWrite<'a> {
 /// numeric/ID fields only (ADR-009 R6, T1 mitigation) so usage remains
 /// alertable/recoverable without breaking a completed user response.
 async fn record_usage_best_effort(state: &AppState, ctx: &TenantContext, w: &UsageWrite<'_>) {
+    let provider = state.llm.provider_name().to_owned();
+    let model = state.llm.model().to_owned();
+    let op = w.operation.as_str();
+    let outcome = w.outcome.as_str();
+    let duration_secs = w.duration_ms as f64 / 1000.0;
+
+    metrics::counter!(
+        "ai_llm_requests_total",
+        "provider" => provider.clone(),
+        "model" => model.clone(),
+        "operation" => op,
+        "outcome" => outcome,
+    )
+    .increment(1);
+    metrics::histogram!(
+        "ai_llm_duration_seconds",
+        "provider" => provider.clone(),
+        "model" => model.clone(),
+        "operation" => op,
+    )
+    .record(duration_secs);
+    if w.operation == RagOperation::Stream {
+        metrics::histogram!("rag_stream_duration_seconds", "outcome" => outcome)
+            .record(duration_secs);
+    }
+    if w.usage.input_tokens > 0 {
+        metrics::counter!(
+            "ai_tokens_total",
+            "provider" => provider.clone(),
+            "model" => model.clone(),
+            "direction" => "input",
+        )
+        .increment(w.usage.input_tokens);
+    }
+    if w.usage.output_tokens > 0 {
+        metrics::counter!(
+            "ai_tokens_total",
+            "provider" => provider.clone(),
+            "model" => model.clone(),
+            "direction" => "output",
+        )
+        .increment(w.usage.output_tokens);
+    }
+    if w.usage.embedding_tokens > 0 {
+        metrics::counter!(
+            "ai_tokens_total",
+            "provider" => provider.clone(),
+            "model" => model.clone(),
+            "direction" => "embedding",
+        )
+        .increment(w.usage.embedding_tokens);
+    }
+    if w.usage.estimated_cost_usd > 0.0 {
+        metrics::gauge!(
+            "ai_estimated_cost_usd_total",
+            "provider" => provider,
+            "model" => model,
+        )
+        .increment(w.usage.estimated_cost_usd);
+    }
+
     let cost_str = format_cost_numeric(w.usage.estimated_cost_usd);
     let rec = NewUsageRecord {
         tenant_id: ctx.tenant_id(),
@@ -1004,7 +1211,10 @@ async fn record_usage_best_effort(state: &AppState, ctx: &TenantContext, w: &Usa
     };
 
     let result: Result<(), AppError> = async {
+        let acquire_started = Instant::now();
         let mut tx = begin_tenant_tx(&state.db, ctx).await?;
+        metrics::histogram!("db_pool_acquire_duration_seconds", "operation" => "usage_write")
+            .record(acquire_started.elapsed().as_secs_f64());
         usage_repo::insert(&mut tx, &rec).await?;
         tx.commit().await?;
         Ok(())
@@ -1033,6 +1243,26 @@ async fn record_usage_best_effort(state: &AppState, ctx: &TenantContext, w: &Usa
     }
 }
 
+fn record_citation_metrics(
+    operation: RagOperation,
+    source_count: usize,
+    verified_count: usize,
+    dropped_count: usize,
+) {
+    let op = operation.as_str();
+    if verified_count > 0 {
+        metrics::counter!("rag_citations_verified_total", "operation" => op)
+            .increment(verified_count as u64);
+    }
+    if dropped_count > 0 {
+        metrics::counter!("rag_citations_dropped_total", "operation" => op)
+            .increment(dropped_count as u64);
+    }
+    if source_count > 0 && verified_count == 0 {
+        metrics::counter!("rag_uncited_answers_total", "operation" => op).increment(1);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn log_rag_completed(
     tenant_id: Uuid,
@@ -1042,6 +1272,8 @@ fn log_rag_completed(
     retrieval_mode: SearchMode,
     source_count: usize,
     context_tokens: usize,
+    verified_citations: usize,
+    dropped_citations: usize,
     usage: &RagUsageSummary,
     ttft_ms: Option<u64>,
     total_ms: u64,
@@ -1056,6 +1288,8 @@ fn log_rag_completed(
         retrieval_mode = retrieval_mode.as_str(),
         source_count,
         context_tokens,
+        verified_citations,
+        dropped_citations,
         input_tokens = usage.input_tokens,
         output_tokens = usage.output_tokens,
         embedding_tokens = usage.embedding_tokens,

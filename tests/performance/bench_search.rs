@@ -1,19 +1,36 @@
 //! Benchmark runner for Phase 5 search validation (ADR-008, Option B.1).
 //!
+//! Calls the **real** production `search_repo` functions (including
+//! `plan_cache_mode = 'force_custom_plan'`, `hnsw.iterative_scan = 'relaxed_order'`,
+//! bound `LIMIT`, `.persistent(target.is_shared())`, ranked-OR `lexical_candidates_parsed`,
+//! and `hydrate_parsed` with/without `ts_headline`) so benchmark results match
+//! production SQL exactly.
+//!
 //! Validates:
-//!   1. ANN Recall under both Representative (in-distribution) and Uniform Random query vectors.
-//!   2. Shared Table HNSW (with tenant filter) vs Dedicated Table HNSW (isolated index).
-//!   3. Parameter sensitivity across ef_search and max_scan_tuples under warm cache.
-//!   4. Query execution plans via EXPLAIN (ANALYZE, BUFFERS).
-//!   5. End-to-end 4-statement SQL search transaction latency (P50/P95/P99).
+//!   1. Index sizes on `public` and dedicated schema (if present).
+//!   2. ANN Recall@30 on Representative (in-distribution) query vectors.
+//!   3. `EXPLAIN (ANALYZE, BUFFERS)` for production vector & ranked-OR lexical SQL.
+//!   4. Component & end-to-end 4-statement SQL latency (P50/P95/P99):
+//!      - Vector branch
+//!      - Ranked-OR lexical branch (short keyword vs 8–12 word natural-language queries)
+//!      - Hydration WITH `ts_headline` (Search API) vs WITHOUT `ts_headline` (RAG)
+//!      - Full 4-statement transaction (shared vs dedicated).
 
 use std::collections::HashSet;
 use std::f64;
-use std::fmt::Write as _;
 use std::time::Instant;
 
+use common_auth::{TenantContext, TenantRole};
+use common_config::SearchConfig;
+use common_database::begin_tenant_tx;
 use sqlx::postgres::PgPoolOptions;
-use sqlx::PgPool;
+use tenant_saas::{
+    domain::{
+        chunk::{ChunkTarget, ValidatedSchema},
+        search::{build_ranked_or_query, rrf},
+    },
+    repositories::search_repo,
+};
 use uuid::Uuid;
 
 const DIM: usize = 1536;
@@ -60,15 +77,8 @@ impl Rng {
     }
 }
 
-fn random_unit_vec(rng: &mut Rng) -> Vec<f32> {
-    let raw: Vec<f64> = (0..DIM).map(|_| rng.next_normal()).collect();
-    let norm = raw.iter().map(|x| x * x).sum::<f64>().sqrt().max(1e-12);
-    raw.iter().map(|x| (x / norm) as f32).collect()
-}
-
 fn parse_vector(s: &str) -> Vec<f32> {
-    let trimmed = s.trim_matches(|c| c == '[' || c == ']');
-    trimmed
+    s.trim_matches(|c| c == '[' || c == ']')
         .split(',')
         .filter_map(|x| x.trim().parse::<f32>().ok())
         .collect()
@@ -83,46 +93,30 @@ fn perturbed_vec(base: &[f32], sigma: f64, rng: &mut Rng) -> Vec<f32> {
     raw.iter().map(|x| (x / norm) as f32).collect()
 }
 
-fn vector_literal(v: &[f32]) -> String {
-    let mut s = String::with_capacity(v.len() * 10 + 2);
-    s.push('[');
-    for (i, x) in v.iter().enumerate() {
-        if i > 0 {
-            s.push(',');
-        }
-        write!(s, "{x:.5}").unwrap();
+fn pct(sorted_ms: &[f64], p: f64) -> f64 {
+    if sorted_ms.is_empty() {
+        return 0.0;
     }
-    s.push(']');
-    s
+    let idx = ((sorted_ms.len() as f64 - 1.0) * p).round() as usize;
+    sorted_ms[idx.min(sorted_ms.len() - 1)]
 }
 
-const SHARED_VECTOR_SQL: &str = "\
-WITH nearest AS MATERIALIZED ( \
-    SELECT id, embedding <=> $2::vector AS distance \
-      FROM public.document_chunks \
-     WHERE tenant_id = $1 \
-     ORDER BY embedding <=> $2::vector \
-     LIMIT $3 \
-) \
-SELECT id FROM nearest ORDER BY distance, id";
-
-const DEDICATED_VECTOR_SQL: &str = "\
-WITH nearest AS MATERIALIZED ( \
-    SELECT id, embedding <=> $1::vector AS distance \
-      FROM tenant_isolated.document_chunks \
-     ORDER BY embedding <=> $1::vector \
-     LIMIT $2 \
-) \
-SELECT id FROM nearest ORDER BY distance, id";
-
-const LEXICAL_CANDIDATE_SQL: &str = "\
-SELECT c.id \
-  FROM public.document_chunks c, websearch_to_tsquery('english', $2) AS q \
- WHERE c.tenant_id = $1 \
-   AND ($3::uuid[] IS NULL OR c.document_id = ANY($3)) \
-   AND c.tsv_content @@ q \
- ORDER BY ts_rank_cd(c.tsv_content, q) DESC, c.id \
- LIMIT $4";
+fn print_dist(label: &str, mut samples: Vec<f64>) {
+    samples.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let avg = if samples.is_empty() {
+        0.0
+    } else {
+        samples.iter().sum::<f64>() / samples.len() as f64
+    };
+    println!(
+        "  {label:<44} => P50={:6.2} ms | P95={:6.2} ms | P99={:6.2} ms | Avg={:6.2} ms (n={})",
+        pct(&samples, 0.50),
+        pct(&samples, 0.95),
+        pct(&samples, 0.99),
+        avg,
+        samples.len()
+    );
+}
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -135,416 +129,512 @@ async fn main() -> anyhow::Result<()> {
             .map(|w| w[1].clone())
             .unwrap_or_else(|| default.to_string())
     };
+    let has_flag = |flag: &str| -> bool { args.iter().any(|a| a == flag) };
 
     let large_tenant: Uuid =
         get_arg("--large-tenant", "deadbeef-0000-0000-0000-00000000002a").parse()?;
-    let _small_tenant: Uuid =
+    let large_user: Uuid =
+        get_arg("--large-user", "deadface-0000-0000-0000-00000000002a").parse()?;
+    let small_tenant: Uuid =
         get_arg("--small-tenant", "cafebabe-0000-0001-0000-00000000002a").parse()?;
+    let dedicated_arg = get_arg("--dedicated-schema", "");
     let seed: u64 = get_arg("--seed", "12345").parse()?;
-    let sql_runs: usize = get_arg("--sql-runs", "50").parse()?;
-    let num_queries: usize = get_arg("--num-queries", "50").parse()?;
-    let ef_search: String = get_arg("--ef-search", "300");
-    let max_scan_tuples: String = get_arg("--max-scan-tuples", "50000");
-    let iterative_scan: String = get_arg("--iterative-scan", "relaxed_order");
-
-    let has_flag = |flag: &str| -> bool { args.iter().any(|a| a == flag) };
-    let _skip_reindex = has_flag("--skip-reindex");
+    let sql_runs: usize = get_arg("--sql-runs", "100").parse()?;
+    let num_queries: usize = get_arg("--num-queries", "30").parse()?;
+    let ef_search: usize = get_arg("--ef-search", "100").parse()?;
     let skip_recall = has_flag("--skip-recall");
     let skip_explain = has_flag("--skip-explain");
 
-    let url = if let Some(pos) = args.iter().position(|a| a == "--database-url") {
-        args.get(pos + 1)
-            .cloned()
-            .expect("--database-url requires an argument")
-    } else {
-        std::env::var("DATABASE_BENCH_URL")
-            .or_else(|_| std::env::var("DATABASE_MIGRATION_URL"))
+    let owner_url = std::env::var("DATABASE_BENCH_URL").unwrap_or_else(|_| {
+        std::env::var("DATABASE_MIGRATION_URL")
             .expect("DATABASE_BENCH_URL or DATABASE_MIGRATION_URL is required")
-    };
+            .replace("/tenant_saas", "/tenant_saas_bench")
+    });
+    let runtime_url = std::env::var("DATABASE_BENCH_RUNTIME_URL").unwrap_or_else(|_| {
+        std::env::var("DATABASE_URL")
+            .expect("DATABASE_BENCH_RUNTIME_URL or DATABASE_URL is required")
+            .replace("/tenant_saas", "/tenant_saas_bench")
+    });
 
-    println!("Connecting to bench DB...");
-    let pool = PgPoolOptions::new()
+    println!("Connecting to bench DB (owner + runtime)...");
+    let owner_pool = PgPoolOptions::new()
         .max_connections(5)
-        .connect(&url)
+        .connect(&owner_url)
+        .await?;
+    let runtime_pool = PgPoolOptions::new()
+        .max_connections(5)
+        .connect(&runtime_url)
         .await?;
 
-    let mut rng = Rng::new(seed);
+    // Discover dedicated schema if specified or already attached to large_tenant
+    let dedicated_schema: Option<String> = if !dedicated_arg.is_empty() {
+        Some(dedicated_arg)
+    } else {
+        let candidate = ValidatedSchema::default_for_tenant(large_tenant)
+            .as_str()
+            .to_owned();
+        let exists: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = $1)")
+                .bind(&candidate)
+                .fetch_one(&owner_pool)
+                .await?;
+        if exists {
+            Some(candidate)
+        } else {
+            let iso: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = 'tenant_isolated')",
+            )
+            .fetch_one(&owner_pool)
+            .await?;
+            iso.then(|| "tenant_isolated".to_owned())
+        }
+    };
+
+    let (public_large_cnt,): (i64,) =
+        sqlx::query_as("SELECT count(*) FROM public.document_chunks WHERE tenant_id = $1")
+            .bind(large_tenant)
+            .fetch_one(&owner_pool)
+            .await?;
+    let (public_small_cnt,): (i64,) =
+        sqlx::query_as("SELECT count(*) FROM public.document_chunks WHERE tenant_id = $1")
+            .bind(small_tenant)
+            .fetch_one(&owner_pool)
+            .await?;
+    println!("Large tenant public chunks : {public_large_cnt}");
+    println!("Small tenant public chunks : {public_small_cnt}");
+    println!("Dedicated schema detected  : {dedicated_schema:?}");
 
     // -----------------------------------------------------------------------
-    // Pre-warm Cache
+    // Pre-warm Cache (ignore error if pg_prewarm extension isn't installed)
     // -----------------------------------------------------------------------
-    println!("\n=== Pre-warming Shared and Dedicated Relations ===");
-    let _ = sqlx::query("SELECT pg_prewarm('public.document_chunks')")
-        .execute(&pool)
-        .await;
-    let _ = sqlx::query("SELECT pg_prewarm('public.document_chunks_embedding_hnsw_idx')")
-        .execute(&pool)
-        .await;
-    let _ = sqlx::query("SELECT pg_prewarm('tenant_isolated.document_chunks')")
-        .execute(&pool)
-        .await;
-    let _ = sqlx::query("SELECT pg_prewarm('tenant_isolated.document_chunks_embedding_hnsw_idx')")
-        .execute(&pool)
-        .await;
-    println!("Pre-warm complete.");
+    println!("\n=== Pre-warming Relations ===");
+    for rel in [
+        "public.document_chunks",
+        "public.document_chunks_embedding_hnsw_idx",
+        "public.document_chunks_tsv_idx",
+    ] {
+        let _ = sqlx::query("SELECT pg_prewarm($1)")
+            .bind(rel)
+            .execute(&owner_pool)
+            .await;
+    }
+    if let Some(ref schema) = dedicated_schema {
+        for suffix in [
+            "document_chunks",
+            "document_chunks_embedding_hnsw_idx",
+            "document_chunks_tsv_idx",
+        ] {
+            let rel = format!("{schema}.{suffix}");
+            let _ = sqlx::query("SELECT pg_prewarm($1)")
+                .bind(&rel)
+                .execute(&owner_pool)
+                .await;
+        }
+    }
 
     // -----------------------------------------------------------------------
-    // 1. REINDEX and Sizes
+    // 1. Relation & Index Sizes
     // -----------------------------------------------------------------------
-    println!("\n=== Index Sizes ===");
-    let sizes: Vec<(String, i64)> = sqlx::query_as(
-        "SELECT relname::text, pg_relation_size(c.oid)
-         FROM pg_class c
-         JOIN pg_namespace n ON n.oid = c.relnamespace
-         WHERE relname IN (
-            'document_chunks', 'document_chunks_embedding_hnsw_idx', 'document_chunks_tsv_idx'
-         )
-         AND n.nspname IN ('public', 'tenant_isolated')",
+    println!("\n=== Relation & Index Sizes ===");
+    let mut schemas = vec!["public".to_owned()];
+    if let Some(ref s) = dedicated_schema {
+        schemas.push(s.clone());
+    }
+    let sizes: Vec<(String, String, i64)> = sqlx::query_as(
+        "SELECT n.nspname::text, c.relname::text, pg_relation_size(c.oid)
+           FROM pg_class c
+           JOIN pg_namespace n ON n.oid = c.relnamespace
+          WHERE n.nspname = ANY($1)
+            AND c.relname IN (
+                'document_chunks',
+                'document_chunks_embedding_hnsw_idx',
+                'document_chunks_tsv_idx',
+                'document_chunks_position_unique',
+                'document_chunks_pkey'
+            )
+          ORDER BY n.nspname, pg_relation_size(c.oid) DESC",
     )
-    .fetch_all(&pool)
+    .bind(&schemas)
+    .fetch_all(&owner_pool)
     .await?;
-    for (name, size) in &sizes {
+    for (ns, name, size) in &sizes {
         println!(
-            "  {name}: {size} bytes ({:.2} MiB)",
+            "  {ns}.{name:<38}: {:.2} MiB ({size} bytes)",
             *size as f64 / 1_048_576.0
         );
     }
 
     // -----------------------------------------------------------------------
-    // 2. Query Generation: Representative vs Uniform Random
+    // 2. Sample In-Distribution Query Vectors
     // -----------------------------------------------------------------------
-    println!("\nGenerating {num_queries} queries for each distribution...");
-
-    // 2.1 Uniform Random (Unrepresentative Baseline)
-    let random_queries: Vec<String> = (0..num_queries)
-        .map(|_| vector_literal(&random_unit_vec(&mut rng)))
-        .collect();
-
-    // 2.2 Representative (In-Distribution, sampled from large tenant corpus + perturbation)
-    let raw_rows: Vec<(String,)> = sqlx::query_as(
-        "SELECT embedding::text FROM public.document_chunks WHERE tenant_id = $1 LIMIT $2",
-    )
+    let mut rng = Rng::new(seed);
+    let sample_table = if public_large_cnt > 0 {
+        "public.document_chunks".to_owned()
+    } else if let Some(ref s) = dedicated_schema {
+        format!("{s}.document_chunks")
+    } else {
+        anyhow::bail!("No chunks found for large tenant {large_tenant} in public or dedicated");
+    };
+    let raw_rows: Vec<(String,)> = sqlx::query_as(sqlx::AssertSqlSafe(
+        format!("SELECT embedding::text FROM {sample_table} WHERE tenant_id = $1 LIMIT $2")
+            .as_str(),
+    ))
     .bind(large_tenant)
     .bind(num_queries as i64)
-    .fetch_all(&pool)
+    .fetch_all(&owner_pool)
     .await?;
-
-    let representative_queries: Vec<String> = raw_rows
+    let query_vecs: Vec<Vec<f32>> = raw_rows
         .into_iter()
         .map(|(s,)| {
             let base = parse_vector(&s);
-            let perturbed = perturbed_vec(&base, 0.05, &mut rng);
-            vector_literal(&perturbed)
+            assert_eq!(base.len(), DIM);
+            perturbed_vec(&base, 0.05, &mut rng)
         })
         .collect();
     println!(
-        "Generated {} random and {} representative queries.",
-        random_queries.len(),
-        representative_queries.len()
+        "\nSampled {} in-distribution query vectors (sigma=0.05).",
+        query_vecs.len()
     );
 
+    let search_cfg = SearchConfig {
+        ef_search,
+        statement_timeout_ms: 30_000,
+        ..SearchConfig::default()
+    };
+    let large_ctx =
+        TenantContext::from_verified_membership(large_tenant, large_user, TenantRole::Owner);
+
     // -----------------------------------------------------------------------
-    // 3. ANN Recall: Shared vs Dedicated on Both Query Distributions
+    // 3. ANN Recall (Production `search_repo::vector_candidates` vs Exact)
     // -----------------------------------------------------------------------
     if !skip_recall {
-        println!("\n=== ANN Recall Study: Shared Table vs Isolated Dedicated Table ===");
+        println!(
+            "\n=== Production ANN Recall@30 (Representative Vectors, ef_search={ef_search}) ==="
+        );
+        let mut targets: Vec<(&str, ChunkTarget)> = Vec::new();
+        if public_large_cnt > 0 {
+            targets.push(("SHARED (public)", ChunkTarget::Shared));
+        }
+        if let Some(ref s) = dedicated_schema {
+            if let Ok(v) = ValidatedSchema::from_db(s) {
+                let (cnt,): (i64,) = sqlx::query_as(sqlx::AssertSqlSafe(
+                    format!("SELECT count(*) FROM {s}.document_chunks WHERE tenant_id = $1")
+                        .as_str(),
+                ))
+                .bind(large_tenant)
+                .fetch_one(&owner_pool)
+                .await?;
+                if cnt > 0 {
+                    targets.push(("DEDICATED", ChunkTarget::Dedicated(v)));
+                }
+            }
+        }
 
-        for (dist_name, q_list) in [
-            ("Uniform Random", &random_queries),
-            ("Representative (In-Distribution)", &representative_queries),
-        ] {
-            println!(
-                "\n>>> Evaluating Query Distribution: [{dist_name}] ({} queries, top-30) <<<",
-                q_list.len()
-            );
-
-            // Compute Ground Truth (Exact Brute-Force)
-            println!("  Computing exact ground truth (enable_indexscan = off)...");
-            let mut ground_truth_sets = Vec::with_capacity(q_list.len());
-            for q_vec in q_list {
-                let mut tx = pool.begin().await?;
+        for (label, target) in &targets {
+            let mut gt_sets = Vec::with_capacity(query_vecs.len());
+            for qv in &query_vecs {
+                let mut tx = begin_tenant_tx(&runtime_pool, &large_ctx).await?;
+                search_repo::apply_settings(&mut tx, &search_cfg).await?;
+                // Exact kNN ground-truth scans bypass HNSW and can exceed the 5s
+                // production search timeout on cold 100k+ TOAST tables.
+                sqlx::query("SET LOCAL statement_timeout = '60s'")
+                    .execute(&mut *tx)
+                    .await?;
                 sqlx::query("SET LOCAL enable_indexscan = off")
                     .execute(&mut *tx)
                     .await?;
-                let rows: Vec<(Uuid,)> = sqlx::query_as(SHARED_VECTOR_SQL)
-                    .bind(large_tenant)
-                    .bind(q_vec)
-                    .bind(30i64)
-                    .fetch_all(&mut *tx)
+                sqlx::query("SET LOCAL enable_bitmapscan = off")
+                    .execute(&mut *tx)
                     .await?;
+                let cands =
+                    search_repo::vector_candidates(&mut tx, target, large_tenant, qv, None, 30)
+                        .await?;
                 tx.rollback().await?;
-                let set: HashSet<Uuid> = rows.into_iter().map(|(id,)| id).collect();
-                ground_truth_sets.push(set);
-            }
-
-            // Benchmark Configurations to Test
-            let configs = vec![
-                (
-                    "100",
-                    "20000",
-                    "relaxed_order",
-                    "Baseline (ef=100, scan=20k)",
-                ),
-                ("300", "50000", "relaxed_order", "Tuned (ef=300, scan=50k)"),
-            ];
-
-            // A. Shared Table
-            for (ef, max_scan, iter_mode, label) in &configs {
-                let mut recalls = Vec::with_capacity(q_list.len());
-                let mut latencies_ms = Vec::with_capacity(q_list.len());
-
-                for (q_vec, gt) in q_list.iter().zip(&ground_truth_sets) {
-                    let mut tx = pool.begin().await?;
-                    sqlx::query("SET LOCAL enable_seqscan = off")
-                        .execute(&mut *tx)
-                        .await?;
-                    sqlx::query("SET LOCAL enable_indexscan = on")
-                        .execute(&mut *tx)
-                        .await?;
-                    sqlx::query(
-                        "SELECT set_config('hnsw.ef_search', $1, true), \
-                                set_config('hnsw.iterative_scan', $2, true), \
-                                set_config('hnsw.max_scan_tuples', $3, true)",
-                    )
-                    .bind(ef)
-                    .bind(iter_mode)
-                    .bind(max_scan)
-                    .execute(&mut *tx)
-                    .await?;
-
-                    let t0 = Instant::now();
-                    let rows: Vec<(Uuid,)> = sqlx::query_as(SHARED_VECTOR_SQL)
-                        .bind(large_tenant)
-                        .bind(q_vec)
-                        .bind(30i64)
-                        .fetch_all(&mut *tx)
-                        .await?;
-                    let elapsed = t0.elapsed().as_secs_f64() * 1000.0;
-                    latencies_ms.push(elapsed);
-                    tx.rollback().await?;
-
-                    let result_set: HashSet<Uuid> = rows.into_iter().map(|(id,)| id).collect();
-                    let matches = gt.intersection(&result_set).count();
-                    recalls.push(matches as f64 / gt.len().max(1) as f64);
-                }
-
-                latencies_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
-                let avg_recall: f64 = recalls.iter().sum::<f64>() / recalls.len() as f64;
-                let p50 = latencies_ms[latencies_ms.len() * 50 / 100];
-                let p95 = latencies_ms[latencies_ms.len() * 95 / 100];
-                let avg_lat = latencies_ms.iter().sum::<f64>() / latencies_ms.len() as f64;
-
-                println!(
-                    "  [SHARED TABLE]    {label:<28} => Recall@30 = {avg_recall:.4} | P50 = {p50:6.2} ms | P95 = {p95:6.2} ms | Avg = {avg_lat:6.2} ms"
+                gt_sets.push(
+                    cands
+                        .into_iter()
+                        .map(|c| c.chunk_id)
+                        .collect::<HashSet<_>>(),
                 );
             }
 
-            // B. Dedicated Table
-            for (ef, max_scan, iter_mode, label) in &configs {
-                let mut recalls = Vec::with_capacity(q_list.len());
-                let mut latencies_ms = Vec::with_capacity(q_list.len());
-
-                for (q_vec, gt) in q_list.iter().zip(&ground_truth_sets) {
-                    let mut tx = pool.begin().await?;
-                    sqlx::query("SET LOCAL enable_seqscan = off")
-                        .execute(&mut *tx)
+            let mut recalls = Vec::with_capacity(query_vecs.len());
+            let mut lats = Vec::with_capacity(query_vecs.len());
+            for (qv, gt) in query_vecs.iter().zip(&gt_sets) {
+                let mut tx = begin_tenant_tx(&runtime_pool, &large_ctx).await?;
+                search_repo::apply_settings(&mut tx, &search_cfg).await?;
+                let t0 = Instant::now();
+                let cands =
+                    search_repo::vector_candidates(&mut tx, target, large_tenant, qv, None, 30)
                         .await?;
-                    sqlx::query("SET LOCAL enable_indexscan = on")
-                        .execute(&mut *tx)
-                        .await?;
-                    sqlx::query(
-                        "SELECT set_config('hnsw.ef_search', $1, true), \
-                                set_config('hnsw.iterative_scan', $2, true), \
-                                set_config('hnsw.max_scan_tuples', $3, true)",
-                    )
-                    .bind(ef)
-                    .bind(iter_mode)
-                    .bind(max_scan)
-                    .execute(&mut *tx)
-                    .await?;
-
-                    let t0 = Instant::now();
-                    let rows: Vec<(Uuid,)> = sqlx::query_as(DEDICATED_VECTOR_SQL)
-                        .bind(q_vec)
-                        .bind(30i64)
-                        .fetch_all(&mut *tx)
-                        .await?;
-                    let elapsed = t0.elapsed().as_secs_f64() * 1000.0;
-                    latencies_ms.push(elapsed);
-                    tx.rollback().await?;
-
-                    let result_set: HashSet<Uuid> = rows.into_iter().map(|(id,)| id).collect();
-                    let matches = gt.intersection(&result_set).count();
-                    recalls.push(matches as f64 / gt.len().max(1) as f64);
-                }
-
-                latencies_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
-                let avg_recall: f64 = recalls.iter().sum::<f64>() / recalls.len() as f64;
-                let p50 = latencies_ms[latencies_ms.len() * 50 / 100];
-                let p95 = latencies_ms[latencies_ms.len() * 95 / 100];
-                let avg_lat = latencies_ms.iter().sum::<f64>() / latencies_ms.len() as f64;
-
-                println!(
-                    "  [DEDICATED TABLE] {label:<28} => Recall@30 = {avg_recall:.4} | P50 = {p50:6.2} ms | P95 = {p95:6.2} ms | Avg = {avg_lat:6.2} ms"
-                );
+                lats.push(t0.elapsed().as_secs_f64() * 1000.0);
+                tx.rollback().await?;
+                let got: HashSet<Uuid> = cands.into_iter().map(|c| c.chunk_id).collect();
+                recalls.push(gt.intersection(&got).count() as f64 / gt.len().max(1) as f64);
             }
-        }
-    }
-
-    // -----------------------------------------------------------------------
-    // 4. Query Plans: EXPLAIN (ANALYZE, BUFFERS) with Representative Vector
-    // -----------------------------------------------------------------------
-    if !skip_explain {
-        println!("\n=== Query Plans (Representative Query Vector) ===");
-        let sample_vec = &representative_queries[0];
-
-        async fn explain(pool: &PgPool, name: &str, query: String) -> anyhow::Result<String> {
-            let rows: Vec<(String,)> = sqlx::query_as(sqlx::AssertSqlSafe(query))
-                .fetch_all(pool)
-                .await?;
-            let plan = rows
-                .into_iter()
-                .map(|(s,)| s)
-                .collect::<Vec<_>>()
-                .join("\n");
-            println!("\n--- {name} ---\n{plan}");
-            Ok(plan)
-        }
-
-        let q_shared = format!(
-            "EXPLAIN (ANALYZE, BUFFERS) \
-             WITH nearest AS MATERIALIZED ( \
-                 SELECT id, embedding <=> '{sample_vec}'::vector AS distance \
-                   FROM public.document_chunks \
-                  WHERE tenant_id = '{large_tenant}' \
-                  ORDER BY embedding <=> '{sample_vec}'::vector \
-                  LIMIT 30 \
-             ) \
-             SELECT id FROM nearest ORDER BY distance, id"
-        );
-        explain(
-            &pool,
-            "Shared Table Vector Candidate Plan (Representative Vector)",
-            q_shared,
-        )
-        .await?;
-
-        let q_dedicated = format!(
-            "EXPLAIN (ANALYZE, BUFFERS) \
-             WITH nearest AS MATERIALIZED ( \
-                 SELECT id, embedding <=> '{sample_vec}'::vector AS distance \
-                   FROM tenant_isolated.document_chunks \
-                  ORDER BY embedding <=> '{sample_vec}'::vector \
-                  LIMIT 30 \
-             ) \
-             SELECT id FROM nearest ORDER BY distance, id"
-        );
-        explain(
-            &pool,
-            "Dedicated Table Vector Candidate Plan (Representative Vector)",
-            q_dedicated,
-        )
-        .await?;
-    }
-
-    // -----------------------------------------------------------------------
-    // 5. SQL Latency: End-to-End 4-Statement Search Transaction
-    // -----------------------------------------------------------------------
-    println!("\n=== SQL Latency: {sql_runs} runs on Large Tenant (Warm Cache) ===");
-    let mut latencies_us = Vec::with_capacity(sql_runs);
-
-    let sample_queries = [
-        "policy compliance retention",
-        "authentication token session",
-        "backup recovery incident schedule",
-        "deployment configuration environment",
-        "encryption certificate security access",
-        "approval workflow request response",
-        "threshold metric alert notification",
-        "SKU-1000",
-    ];
-
-    for i in 0..sql_runs {
-        let q_vec = &representative_queries[i % representative_queries.len()];
-        let kw = sample_queries[i % sample_queries.len()];
-
-        let t_start = Instant::now();
-        let mut tx = pool.begin().await?;
-
-        // 1. Settings
-        sqlx::query(
-            "SELECT set_config('hnsw.ef_search', $1, true), \
-                    set_config('hnsw.iterative_scan', $2, true), \
-                    set_config('hnsw.max_scan_tuples', $3, true), \
-                    set_config('statement_timeout', '60000', true)",
-        )
-        .bind(&ef_search)
-        .bind(&iterative_scan)
-        .bind(&max_scan_tuples)
-        .execute(&mut *tx)
-        .await?;
-
-        // 2. Vector candidates
-        let vec_rows: Vec<(Uuid,)> = sqlx::query_as(SHARED_VECTOR_SQL)
-            .bind(large_tenant)
-            .bind(q_vec)
-            .bind(30i64)
-            .fetch_all(&mut *tx)
-            .await?;
-
-        // 3. Lexical candidates
-        let lex_rows: Vec<(Uuid,)> = sqlx::query_as(LEXICAL_CANDIDATE_SQL)
-            .bind(large_tenant)
-            .bind(kw)
-            .bind(None::<&[Uuid]>)
-            .bind(30i64)
-            .fetch_all(&mut *tx)
-            .await?;
-
-        // In-memory RRF (top 10 IDs)
-        let mut combined_ids: Vec<Uuid> = vec_rows.into_iter().map(|(id,)| id).collect();
-        for (id,) in lex_rows {
-            if !combined_ids.contains(&id) {
-                combined_ids.push(id);
-            }
-        }
-        combined_ids.truncate(10);
-
-        // 4. Hydrate
-        let _hydrated: Vec<(Uuid,)> = sqlx::query_as(
-            "SELECT c.id FROM public.document_chunks c \
-             JOIN public.documents d ON d.tenant_id = c.tenant_id AND d.id = c.document_id \
-             WHERE c.tenant_id = $1 AND c.id = ANY($2) AND d.deleted_at IS NULL",
-        )
-        .bind(large_tenant)
-        .bind(&combined_ids)
-        .fetch_all(&mut *tx)
-        .await?;
-
-        tx.commit().await?;
-
-        let elapsed = t_start.elapsed().as_micros() as u64;
-        latencies_us.push(elapsed);
-
-        if (i + 1) % 10 == 0 || i + 1 == sql_runs {
+            let avg_recall = recalls.iter().sum::<f64>() / recalls.len().max(1) as f64;
+            lats.sort_by(|a, b| a.partial_cmp(b).unwrap());
             println!(
-                "  completed {}/{} runs (last: {:.2} ms)",
-                i + 1,
-                sql_runs,
-                elapsed as f64 / 1000.0
+                "  [{label:<16}] Recall@30={avg_recall:.4} | P50={:6.2} ms | P95={:6.2} ms",
+                pct(&lats, 0.50),
+                pct(&lats, 0.95)
             );
         }
     }
 
-    latencies_us.sort_unstable();
-    let p50 = latencies_us[sql_runs * 50 / 100] as f64 / 1000.0;
-    let p95 = latencies_us[sql_runs * 95 / 100] as f64 / 1000.0;
-    let p99 = latencies_us[sql_runs * 99 / 100] as f64 / 1000.0;
-    println!("SQL Latency Results ({sql_runs} runs, Representative Queries):");
-    println!("  P50: {p50:.2} ms");
-    println!("  P95: {p95:.2} ms");
-    println!("  P99: {p99:.2} ms");
+    // -----------------------------------------------------------------------
+    // 4. Production Query Plans (`EXPLAIN (ANALYZE, BUFFERS)`)
+    // -----------------------------------------------------------------------
+    if !skip_explain {
+        println!("\n=== Production Query Plans (force_custom_plan + ranked-OR) ===");
+        let sample_vec = tenant_saas::repositories::chunk_repo::vector_literal(&query_vecs[0]);
+        let nl_query = build_ranked_or_query(
+            "what are the compliance retention policy requirements for security audit logs",
+        );
 
-    println!("\nValidation benchmark complete.");
+        let mut explain_targets: Vec<(&str, String)> = Vec::new();
+        if public_large_cnt > 0 {
+            explain_targets.push(("public", "public.document_chunks".into()));
+        }
+        if let Some(ref s) = dedicated_schema {
+            explain_targets.push((s.as_str(), format!("{s}.document_chunks")));
+        }
+
+        for (name, table) in explain_targets {
+            let mut tx = begin_tenant_tx(&runtime_pool, &large_ctx).await?;
+            search_repo::apply_settings(&mut tx, &search_cfg).await?;
+
+            // Vector plan
+            let v_sql = format!(
+                "EXPLAIN (ANALYZE, BUFFERS) \
+                 WITH nearest AS MATERIALIZED ( \
+                     SELECT id, embedding <=> $2::vector AS distance \
+                       FROM {table} \
+                      WHERE tenant_id = $1 \
+                      ORDER BY embedding <=> $2::vector \
+                      LIMIT $3 \
+                 ) \
+                 SELECT id FROM nearest ORDER BY distance, id"
+            );
+            let v_plan: Vec<(String,)> = sqlx::query_as(sqlx::AssertSqlSafe(v_sql.as_str()))
+                .bind(large_tenant)
+                .bind(&sample_vec)
+                .bind(30i64)
+                .fetch_all(&mut *tx)
+                .await?;
+            println!("\n--- [{name}] Vector Candidates (bound LIMIT 30, force_custom_plan) ---");
+            for (line,) in v_plan {
+                println!("{line}");
+            }
+
+            tx.rollback().await?;
+
+            // Lexical queries execute inside `public.lexical_search_chunks`
+            // (migration 015, SECURITY DEFINER owned by db_owner) so PostgreSQL
+            // can push `tsv_content @@ q` into `document_chunks_tsv_idx` (GIN).
+            let mut lex_tx = owner_pool.begin().await?;
+            search_repo::apply_settings(&mut lex_tx, &search_cfg).await?;
+
+            // Exact identifier via GIN (SKU-1000)
+            let sku_sql = format!(
+                "EXPLAIN (ANALYZE, BUFFERS) \
+                 SELECT c.id \
+                   FROM {table} c, \
+                        websearch_to_tsquery('english', $2) AS q_and \
+                  WHERE c.tenant_id = $1 \
+                    AND c.tsv_content @@ q_and \
+                  ORDER BY ts_rank_cd(c.tsv_content, q_and) DESC, c.id \
+                  LIMIT $3"
+            );
+            let sku_plan: Vec<(String,)> = sqlx::query_as(sqlx::AssertSqlSafe(sku_sql.as_str()))
+                .bind(large_tenant)
+                .bind("SKU-1000")
+                .bind(30i64)
+                .fetch_all(&mut *lex_tx)
+                .await?;
+            println!("\n--- [{name}] Lexical Stage 1: Exact Identifier ('SKU-1000', GIN) ---");
+            for (line,) in sku_plan {
+                println!("{line}");
+            }
+
+            // Stage 1: Strict-AND natural-language lexical plan (GIN + ts_rank_cd)
+            let l1_plan: Vec<(String,)> = sqlx::query_as(sqlx::AssertSqlSafe(sku_sql.as_str()))
+                .bind(large_tenant)
+                .bind(&nl_query.pos_and)
+                .bind(30i64)
+                .fetch_all(&mut *lex_tx)
+                .await?;
+            println!("\n--- [{name}] Lexical Stage 1: Strict-AND (10 words, GIN + ts_rank_cd) ---");
+            for (line,) in l1_plan {
+                println!("{line}");
+            }
+
+            // Stage 2: Ranked-OR fallback natural-language lexical plan (ts_rank only)
+            let empty_ids: Vec<Uuid> = Vec::new();
+            let l2_sql = format!(
+                "EXPLAIN (ANALYZE, BUFFERS) \
+                 SELECT c.id \
+                   FROM {table} c, \
+                        websearch_to_tsquery('english', $2) AS q_or \
+                  WHERE c.tenant_id = $1 \
+                    AND c.tsv_content @@ q_or \
+                    AND NOT (c.id = ANY($3)) \
+                  ORDER BY ts_rank(c.tsv_content, q_or, 32) DESC, c.id \
+                  LIMIT $4"
+            );
+            let l2_plan: Vec<(String,)> = sqlx::query_as(sqlx::AssertSqlSafe(l2_sql.as_str()))
+                .bind(large_tenant)
+                .bind(&nl_query.pos_or)
+                .bind(&empty_ids)
+                .bind(30i64)
+                .fetch_all(&mut *lex_tx)
+                .await?;
+            println!(
+                "\n--- [{name}] Lexical Stage 2: Ranked-OR Fallback (10 words, ts_rank only) ---"
+            );
+            for (line,) in l2_plan {
+                println!("{line}");
+            }
+
+            lex_tx.rollback().await?;
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // 5. Component & Full 4-Statement Latency (Short Keyword vs Natural Language,
+    //    and Search-API Snippets vs RAG No-Snippets)
+    // -----------------------------------------------------------------------
+    let short_queries = [
+        "SKU-1000",
+        "policy compliance retention",
+        "authentication token session",
+        "backup recovery incident",
+    ];
+    let nl_queries = [
+        "how does the backup recovery schedule work during an incident",
+        "what are the compliance retention policy requirements for security audit logs",
+        "explain authentication token session expiration and encryption certificate access rules",
+        "when should threshold metric alerts notify engineering about deployment configuration changes",
+    ];
+
+    let mut bench_targets: Vec<(&str, ChunkTarget)> = Vec::new();
+    if public_large_cnt > 0 {
+        bench_targets.push(("SHARED (public)", ChunkTarget::Shared));
+    }
+    if let Some(ref s) = dedicated_schema {
+        if let Ok(v) = ValidatedSchema::from_db(s) {
+            let (cnt,): (i64,) = sqlx::query_as(sqlx::AssertSqlSafe(
+                format!("SELECT count(*) FROM {s}.document_chunks WHERE tenant_id = $1").as_str(),
+            ))
+            .bind(large_tenant)
+            .fetch_one(&owner_pool)
+            .await?;
+            if cnt > 0 {
+                bench_targets.push(("DEDICATED", ChunkTarget::Dedicated(v)));
+            }
+        }
+    }
+
+    for (label, target) in bench_targets {
+        println!("\n=== Latency Breakdown: [{label}] ({sql_runs} runs, ef_search={ef_search}) ===");
+        let mut vec_ms = Vec::with_capacity(sql_runs);
+        let mut lex_short_ms = Vec::with_capacity(sql_runs);
+        let mut lex_nl_ms = Vec::with_capacity(sql_runs);
+        let mut hydrate_snip_ms = Vec::with_capacity(sql_runs);
+        let mut hydrate_rag_ms = Vec::with_capacity(sql_runs);
+        let mut full_short_ms = Vec::with_capacity(sql_runs);
+        let mut full_nl_search_ms = Vec::with_capacity(sql_runs);
+        let mut full_nl_rag_ms = Vec::with_capacity(sql_runs);
+
+        for i in 0..sql_runs {
+            let qv = &query_vecs[i % query_vecs.len()];
+            let q_short = build_ranked_or_query(short_queries[i % short_queries.len()]);
+            let q_nl = build_ranked_or_query(nl_queries[i % nl_queries.len()]);
+
+            // A. Short keyword full 4-statement search tx (with snippets)
+            let t_full = Instant::now();
+            let mut tx = begin_tenant_tx(&runtime_pool, &large_ctx).await?;
+            search_repo::apply_settings(&mut tx, &search_cfg).await?;
+
+            let t_v = Instant::now();
+            let v_cands =
+                search_repo::vector_candidates(&mut tx, &target, large_tenant, qv, None, 30)
+                    .await?;
+            vec_ms.push(t_v.elapsed().as_secs_f64() * 1000.0);
+
+            let t_ls = Instant::now();
+            let ls_cands = search_repo::lexical_candidates_parsed(
+                &mut tx,
+                &target,
+                large_tenant,
+                &q_short,
+                None,
+                30,
+            )
+            .await?;
+            lex_short_ms.push(t_ls.elapsed().as_secs_f64() * 1000.0);
+
+            let fused_s = rrf(&v_cands, &ls_cands, search_cfg.rrf_k, 10);
+            let ids_s: Vec<Uuid> = fused_s.iter().map(|f| f.chunk_id).collect();
+            let _ =
+                search_repo::hydrate_parsed(&mut tx, &target, large_tenant, &ids_s, &q_short, true)
+                    .await?;
+            tx.commit().await?;
+            full_short_ms.push(t_full.elapsed().as_secs_f64() * 1000.0);
+
+            // B. Natural-language 10-word full search tx (Search API snippets vs RAG no-snippets)
+            let t_nl = Instant::now();
+            let mut tx = begin_tenant_tx(&runtime_pool, &large_ctx).await?;
+            search_repo::apply_settings(&mut tx, &search_cfg).await?;
+            let v_cands =
+                search_repo::vector_candidates(&mut tx, &target, large_tenant, qv, None, 30)
+                    .await?;
+
+            let t_ln = Instant::now();
+            let ln_cands = search_repo::lexical_candidates_parsed(
+                &mut tx,
+                &target,
+                large_tenant,
+                &q_nl,
+                None,
+                30,
+            )
+            .await?;
+            lex_nl_ms.push(t_ln.elapsed().as_secs_f64() * 1000.0);
+
+            let fused_n = rrf(&v_cands, &ln_cands, search_cfg.rrf_k, 10);
+            let ids_n: Vec<Uuid> = fused_n.iter().map(|f| f.chunk_id).collect();
+
+            let t_hs = Instant::now();
+            let _ =
+                search_repo::hydrate_parsed(&mut tx, &target, large_tenant, &ids_n, &q_nl, true)
+                    .await?;
+            let hs = t_hs.elapsed().as_secs_f64() * 1000.0;
+            hydrate_snip_ms.push(hs);
+            full_nl_search_ms.push(t_nl.elapsed().as_secs_f64() * 1000.0);
+
+            let t_hr = Instant::now();
+            let _ =
+                search_repo::hydrate_parsed(&mut tx, &target, large_tenant, &ids_n, &q_nl, false)
+                    .await?;
+            let hr = t_hr.elapsed().as_secs_f64() * 1000.0;
+            hydrate_rag_ms.push(hr);
+            // Approximate RAG total by replacing snippet hydrate time with no-snippet hydrate time
+            full_nl_rag_ms
+                .push((full_nl_search_ms.last().copied().unwrap_or(0.0) - hs + hr).max(0.0));
+            tx.commit().await?;
+        }
+
+        print_dist("Vector candidates (HNSW)", vec_ms);
+        print_dist("Lexical ranked-OR (1-3 words)", lex_short_ms);
+        print_dist("Lexical ranked-OR (8-12 word NL)", lex_nl_ms);
+        print_dist("Hydrate WITH ts_headline (Search API)", hydrate_snip_ms);
+        print_dist("Hydrate WITHOUT ts_headline (RAG)", hydrate_rag_ms);
+        print_dist("Full 4-stmt tx (short keyword, Search)", full_short_ms);
+        print_dist("Full 4-stmt tx (10-word NL, Search)", full_nl_search_ms);
+        print_dist("Full 4-stmt tx (10-word NL, RAG)", full_nl_rag_ms);
+    }
+
+    println!("\nBenchmark complete.");
     Ok(())
 }

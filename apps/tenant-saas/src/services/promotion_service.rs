@@ -1,32 +1,45 @@
-//! 5-phase live tenant promotion protocol (Task 13, Phase 5 / Option B.1).
+//! 5-phase live tenant promotion protocol (Phase 5 / Option B.1).
 //!
-//! Migrates an existing tenant's chunks from `public.document_chunks` into its
-//! own `tenant_<suffix>.document_chunks` schema with zero search downtime,
-//! zero lost ingestion writes or document deletes, and instant rollback.
+//! Migrates an existing (or empty) tenant's chunks from `public.document_chunks`
+//! into its own `tenant_<suffix>.document_chunks` schema with zero search
+//! downtime, zero lost writes or deletes, and true zero-data-loss rollback.
 //!
 //! ## Phases (read top-to-bottom)
 //!
-//! - **Phase 0 (`provision_schema_ddl`)**: creates the schema, table, RLS,
-//!   grants, and GIN index without modifying `public.tenants` (`dedicated_schema`
-//!   stays `NULL` so live search & ingestion continue uninterrupted on `public`).
-//! - **Phase 1 (`phase_1_pre_copy`)**: keyset-paginated batched copy (5,000
-//!   rows/tx) using an explicit 11-column list (excluding generated `tsv_content`)
-//!   and `ON CONFLICT DO NOTHING`.
-//! - **Phase 1b (`build_hnsw_index`)**: builds the dedicated HNSW index
-//!   (`m = 24, ef_construction = 128`) concurrently outside a transaction.
-//!   Auto-drops any `INVALID` leftover from an interrupted prior attempt.
+//! - **Phase 0 (`provision_schema_ddl`)**: creates the schema, single-tenant
+//!   `document_chunks` table (`CHECK (tenant_id = '<uuid>')`), RLS, and grants
+//!   without modifying `public.tenants` or building GIN prematurely. Enforces
+//!   cross-tenant schema ownership before any rows are copied.
+//! - **Phase 1 (`batched_keyset_copy`)**: keyset-paginated batched copy (5,000
+//!   rows/tx) into the GIN-free dedicated heap using an explicit 11-column list
+//!   (excluding generated `tsv_content`) and `ON CONFLICT DO NOTHING`.
+//! - **Phase 1b (`build_gin_index` + `build_hnsw_index`)**: builds the GIN
+//!   full-text index and dedicated HNSW index (`m = 24, ef_construction = 128`)
+//!   concurrently outside any transaction. Auto-drops any `INVALID` leftover.
+//! - **Phase 1c (`phase_1c_catchup_delta`)**: lock-free catch-up pass after
+//!   Phase 1b to absorb the HNSW-build write backlog into the dedicated indexes
+//!   before acquiring any write lock.
 //! - **Phase 2 & 3 (`phase_2_and_3_fence_delta_flip`)**: one short transaction
 //!   that acquires the exclusive per-tenant advisory lock (`pg_advisory_xact_lock`,
 //!   draining in-flight `persist` and `delete` transactions), runs an exact
-//!   `id`-based set diff (pruning deleted/replaced rows and inserting new ones —
-//!   immune to clock skew and MVCC ordering), verifies row-count parity, and
-//!   atomically flips `tenants.dedicated_schema = <schema>, promotion_fenced = false`.
-//! - **Phase 4 (`phase_4_verify`)**: returns parity and index status while
-//!   leaving `public.document_chunks` rows intact for the 24-hour rollback window.
+//!   tenant-scoped `id`-based set diff, verifies row-count parity, and atomically
+//!   flips `tenants.dedicated_schema = <schema>, promotion_fenced = false`.
+//! - **Phase 4**: verifies both GIN and HNSW indexes are valid while leaving
+//!   `public.document_chunks` rows intact for the 24-hour observation window.
 //! - **Phase 5 (`cleanup_public_chunks`)**: run separately by the operator
 //!   (`promote-tenant --cleanup`) after the observation window. Verifies the
-//!   tenant is promoted, unfenced, indexed, and missing zero live chunks before
-//!   batch-deleting old `public.document_chunks` rows.
+//!   tenant is promoted, unfenced, fully indexed (GIN + HNSW), and missing zero
+//!   live documents/chunks before batch-deleting old `public.document_chunks`
+//!   rows. Optional `--reindex-public` calls [`reclaim_public_index`].
+//!
+//! ## Zero-data-loss rollback & manual fencing
+//!
+//! - [`rollback_promotion`] reverse-syncs any post-cutover uploads, re-ingests,
+//!   and soft-deletes from `<schema>.document_chunks` back into
+//!   `public.document_chunks` before atomically clearing `dedicated_schema`.
+//! - [`set_promotion_fence`] exposes the `promotion_fenced` column as an
+//!   emergency manual write-fence (`promote-tenant --fence` / `--unfence`),
+//!   draining in-flight writers under `pg_advisory_xact_lock`.
 //!
 //! ## Pool requirement
 //!
@@ -40,7 +53,11 @@ use tracing::info;
 use uuid::Uuid;
 
 use crate::{
-    domain::chunk::{promotion_lock_key, ValidatedSchema},
+    domain::{
+        audit::{AuditAction, AuditEntry, AuditMetadata, AuditResourceType},
+        chunk::{promotion_lock_key, ValidatedSchema},
+    },
+    repositories::audit_repo,
     services::provision_service,
 };
 use common_errors::AppError;
@@ -61,6 +78,12 @@ const CHUNK_COPY_COLUMNS_P: &str = "\
     p.token_count, p.embedding, p.embedding_model, p.embedding_version, \
     p.metadata, p.created_at";
 
+/// Same 11 columns qualified with table alias `d.` for rollback reverse-sync.
+const CHUNK_COPY_COLUMNS_D: &str = "\
+    d.id, d.tenant_id, d.document_id, d.chunk_index, d.content, \
+    d.token_count, d.embedding, d.embedding_model, d.embedding_version, \
+    d.metadata, d.created_at";
+
 pub const DEFAULT_COPY_BATCH_SIZE: i64 = 5_000;
 pub const DEFAULT_CLEANUP_BATCH_SIZE: i64 = 5_000;
 pub const DEFAULT_CLEANUP_PAUSE: Duration = Duration::from_millis(100);
@@ -71,7 +94,7 @@ pub const DEFAULT_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
 /// Tunable operational parameters with safe production defaults.
 #[derive(Debug, Clone)]
 pub struct PromotionOptions {
-    /// Maximum rows copied per Phase 1 batch transaction.
+    /// Maximum rows copied per Phase 1 / Phase 1c / rollback pre-copy batch tx.
     pub copy_batch_size: i64,
     /// Maximum rows deleted per Phase 5 cleanup batch transaction.
     pub cleanup_batch_size: i64,
@@ -121,15 +144,39 @@ pub struct PromotionReport {
     pub already_promoted: bool,
     pub pre_copy_rows: u64,
     pub pre_copy_batches: u64,
+    pub catchup_pruned_rows: u64,
+    pub catchup_inserted_rows: u64,
     pub delta_pruned_rows: u64,
     pub delta_inserted_rows: u64,
     pub public_chunk_count: i64,
     pub dedicated_chunk_count: i64,
     pub phase0_ddl_ms: u64,
     pub phase1_pre_copy_ms: u64,
+    pub phase1b_gin_ms: u64,
     pub phase1b_hnsw_ms: u64,
+    pub phase1c_catchup_ms: u64,
     pub phase2_3_cutover_ms: u64,
     pub total_ms: u64,
+}
+
+/// Summary returned by [`rollback_promotion`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RollbackReport {
+    pub tenant_id: Uuid,
+    pub previous_schema: Option<String>,
+    pub pre_copied_rows: u64,
+    pub pruned_public_rows: u64,
+    pub restored_rows: u64,
+    pub duration_ms: u64,
+}
+
+/// Summary returned by [`set_promotion_fence`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FenceReport {
+    pub tenant_id: Uuid,
+    pub previous_fenced: bool,
+    pub promotion_fenced: bool,
+    pub duration_ms: u64,
 }
 
 /// Summary returned by [`cleanup_public_chunks`] (Phase 5).
@@ -144,6 +191,14 @@ pub struct CleanupReport {
     pub duration_ms: u64,
 }
 
+/// Summary returned by [`reclaim_public_index`] (`--reindex-public`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReclaimReport {
+    pub vacuum_ms: u64,
+    pub reindex_ms: u64,
+    pub total_ms: u64,
+}
+
 /// Live read-only diagnostic snapshot returned by [`get_promotion_status`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PromotionStatus {
@@ -152,6 +207,7 @@ pub struct PromotionStatus {
     pub dedicated_schema: Option<String>,
     pub promotion_fenced: bool,
     pub schema_exists: bool,
+    pub gin_index_valid: bool,
     pub hnsw_index_valid: bool,
     pub public_chunk_count: i64,
     pub dedicated_chunk_count: Option<i64>,
@@ -159,12 +215,12 @@ pub struct PromotionStatus {
 
 // ── Public API ────────────────────────────────────────────────────────────────
 
-/// Runs Phases 0 → 1 → 1b → 2+3 → 4 for `tenant_id`.
+/// Runs Phases 0 → 1 → 1b (GIN + HNSW) → 1c (lock-free catch-up) → 2+3 → 4
+/// for `tenant_id`.
 ///
 /// Leaves `public.document_chunks` intact so rollback via [`rollback_promotion`]
-/// remains instant and zero-data-loss during the observation window.
-/// Idempotent: safe to re-run after an interruption or on an already-promoted
-/// tenant (same schema).
+/// stays fast and zero-data-loss during the observation window. Idempotent:
+/// safe to re-run after an interruption or on an already-promoted tenant.
 pub async fn promote_tenant(
     owner_pool: &PgPool,
     tenant_id: Uuid,
@@ -181,9 +237,14 @@ pub async fn promote_tenant(
     match classify_preflight(state.as_ref(), schema)? {
         PreflightDecision::AlreadyPromoted => {
             info!(%tenant_id, schema_name = schema, "tenant already promoted to target schema");
+            let t_gin = Instant::now();
+            provision_service::build_gin_index(owner_pool, schema).await?;
+            let phase1b_gin_ms = t_gin.elapsed().as_millis() as u64;
+
             let t_hnsw = Instant::now();
             provision_service::build_hnsw_index(owner_pool, schema).await?;
             let phase1b_hnsw_ms = t_hnsw.elapsed().as_millis() as u64;
+
             let public_chunk_count = count_public_chunks(owner_pool, tenant_id).await?;
             let dedicated_chunk_count =
                 count_dedicated_chunks(owner_pool, schema, tenant_id).await?;
@@ -193,13 +254,17 @@ pub async fn promote_tenant(
                 already_promoted: true,
                 pre_copy_rows: 0,
                 pre_copy_batches: 0,
+                catchup_pruned_rows: 0,
+                catchup_inserted_rows: 0,
                 delta_pruned_rows: 0,
                 delta_inserted_rows: 0,
                 public_chunk_count,
                 dedicated_chunk_count,
                 phase0_ddl_ms: 0,
                 phase1_pre_copy_ms: 0,
+                phase1b_gin_ms,
                 phase1b_hnsw_ms,
+                phase1c_catchup_ms: 0,
                 phase2_3_cutover_ms: 0,
                 total_ms: total_started.elapsed().as_millis() as u64,
             });
@@ -207,13 +272,13 @@ pub async fn promote_tenant(
         PreflightDecision::Proceed => {}
     }
 
-    // ── Phase 0: DDL only (tenants.dedicated_schema stays NULL) ──────────────
+    // ── Phase 0: DDL only (no GIN yet; tenants.dedicated_schema stays NULL) ──
     info!(%tenant_id, schema_name = schema, "Phase 0: provisioning dedicated schema DDL");
     let t_p0 = Instant::now();
     provision_service::provision_schema_ddl(owner_pool, tenant_id, schema).await?;
     let phase0_ddl_ms = t_p0.elapsed().as_millis() as u64;
 
-    // ── Phase 1: Online batched pre-copy ─────────────────────────────────────
+    // ── Phase 1: Online batched pre-copy (into GIN-free dedicated heap) ──────
     info!(
         %tenant_id,
         schema_name = schema,
@@ -221,14 +286,35 @@ pub async fn promote_tenant(
         "Phase 1: starting online batched pre-copy"
     );
     let t_p1 = Instant::now();
-    let pre_copy = phase_1_pre_copy(owner_pool, tenant_id, schema, opts.copy_batch_size).await?;
+    let dedicated_table = format!("{schema}.document_chunks");
+    let pre_copy = batched_keyset_copy(
+        owner_pool,
+        "public.document_chunks",
+        &dedicated_table,
+        tenant_id,
+        opts.copy_batch_size,
+        "Phase 1 pre-copy",
+    )
+    .await?;
     let phase1_pre_copy_ms = t_p1.elapsed().as_millis() as u64;
 
-    // ── Phase 1b: Build HNSW index concurrently (outside any tx) ─────────────
+    // ── Phase 1b: Build GIN + HNSW indexes concurrently (outside any tx) ─────
+    info!(%tenant_id, schema_name = schema, "Phase 1b: building dedicated GIN index");
+    let t_p1b_gin = Instant::now();
+    provision_service::build_gin_index(owner_pool, schema).await?;
+    let phase1b_gin_ms = t_p1b_gin.elapsed().as_millis() as u64;
+
     info!(%tenant_id, schema_name = schema, "Phase 1b: building dedicated HNSW index");
-    let t_p1b = Instant::now();
+    let t_p1b_hnsw = Instant::now();
     provision_service::build_hnsw_index(owner_pool, schema).await?;
-    let phase1b_hnsw_ms = t_p1b.elapsed().as_millis() as u64;
+    let phase1b_hnsw_ms = t_p1b_hnsw.elapsed().as_millis() as u64;
+
+    // ── Phase 1c: Lock-free catch-up delta pass (absorbs Phase 1b backlog) ───
+    info!(%tenant_id, schema_name = schema, "Phase 1c: running lock-free catch-up delta pass");
+    let t_p1c = Instant::now();
+    let catchup =
+        phase_1c_catchup_delta(owner_pool, tenant_id, schema, opts.copy_batch_size).await?;
+    let phase1c_catchup_ms = t_p1c.elapsed().as_millis() as u64;
 
     // ── Phase 2 & 3: Atomic fence, drain, delta sync & schema flip ───────────
     info!(%tenant_id, schema_name = schema, "Phase 2 & 3: acquiring write fence for delta sync and cutover");
@@ -237,10 +323,12 @@ pub async fn promote_tenant(
     let phase2_3_cutover_ms = t_p23.elapsed().as_millis() as u64;
 
     // ── Phase 4: Post-flip verification (public rows kept intact) ────────────
+    let gin_valid = provision_service::gin_index_exists(owner_pool, schema).await?;
     let hnsw_valid = provision_service::hnsw_index_exists(owner_pool, schema).await?;
-    if !hnsw_valid {
+    if !gin_valid || !hnsw_valid {
         return Err(AppError::Internal(format!(
-            "Phase 4 verification failed: HNSW index on {schema}.document_chunks is not valid"
+            "Phase 4 verification failed for {schema}.document_chunks \
+             (gin_valid={gin_valid}, hnsw_valid={hnsw_valid})"
         )));
     }
 
@@ -250,13 +338,17 @@ pub async fn promote_tenant(
         schema_name = schema,
         pre_copy_rows = pre_copy.inserted_rows,
         pre_copy_batches = pre_copy.batches,
+        catchup_pruned = catchup.pruned_rows,
+        catchup_inserted = catchup.inserted_rows,
         delta_pruned = cutover.pruned_rows,
         delta_inserted = cutover.inserted_rows,
         public_chunks = cutover.public_count,
         dedicated_chunks = cutover.dedicated_count,
         phase0_ddl_ms,
         phase1_pre_copy_ms,
+        phase1b_gin_ms,
         phase1b_hnsw_ms,
+        phase1c_catchup_ms,
         phase2_3_cutover_ms,
         total_ms,
         "Phase 4: promotion verified ✓ (public.document_chunks preserved for observation window)"
@@ -268,43 +360,169 @@ pub async fn promote_tenant(
         already_promoted: cutover.already_promoted,
         pre_copy_rows: pre_copy.inserted_rows,
         pre_copy_batches: pre_copy.batches,
+        catchup_pruned_rows: catchup.pruned_rows,
+        catchup_inserted_rows: catchup.inserted_rows,
         delta_pruned_rows: cutover.pruned_rows,
         delta_inserted_rows: cutover.inserted_rows,
         public_chunk_count: cutover.public_count,
         dedicated_chunk_count: cutover.dedicated_count,
         phase0_ddl_ms,
         phase1_pre_copy_ms,
+        phase1b_gin_ms,
         phase1b_hnsw_ms,
+        phase1c_catchup_ms,
         phase2_3_cutover_ms,
         total_ms,
     })
 }
 
-/// Instant, zero-data-loss rollback during the observation window (before Phase 5).
+/// True zero-data-loss rollback to `public.document_chunks`.
 ///
-/// Acquires the exclusive tenant advisory lock so no in-flight chunk writer can
-/// race with the flip, then sets `dedicated_schema = NULL, promotion_fenced = false`.
+/// 1. Runs a lock-free batched pre-copy from `<schema>.document_chunks` back
+///    into `public.document_chunks` so large post-cutover write volumes (or
+///    post-Phase-5 rollbacks) do not extend the write-lock window.
+/// 2. Acquires the exclusive per-tenant advisory lock (`pg_advisory_xact_lock`),
+///    prunes stale rows in `public` (from post-cutover soft-deletes or
+///    re-ingests), delta-inserts any remaining rows from dedicated into
+///    `public`, verifies exact parity, clears `dedicated_schema = NULL` and
+///    `promotion_fenced = false`, and appends an audit log entry.
+///
 /// Never drops the dedicated schema.
 pub async fn rollback_promotion(
     owner_pool: &PgPool,
     tenant_id: Uuid,
     opts: &PromotionOptions,
-) -> Result<(), AppError> {
-    if opts.lock_timeout.is_zero() {
-        return Err(AppError::Validation(
-            "lock_timeout must be greater than 0".into(),
-        ));
+) -> Result<RollbackReport, AppError> {
+    let started = Instant::now();
+    opts.validate()?;
+
+    info!(%tenant_id, "rollback_promotion: starting zero-data-loss rollback to public");
+
+    // 1. Pre-flight check + lock-free reverse pre-copy if currently promoted.
+    let state = provision_service::get_tenant_provision_state(owner_pool, tenant_id)
+        .await?
+        .ok_or(AppError::NotFound)?;
+
+    let mut pre_copied_rows = 0u64;
+    if let Some(ref raw_schema) = state.0 {
+        let validated = ValidatedSchema::from_db(raw_schema)?;
+        let schema = validated.as_str();
+        if provision_service::schema_exists(owner_pool, schema).await? {
+            let dedicated_table = format!("{schema}.document_chunks");
+            let pre = batched_keyset_copy(
+                owner_pool,
+                &dedicated_table,
+                "public.document_chunks",
+                tenant_id,
+                opts.copy_batch_size,
+                "rollback pre-copy",
+            )
+            .await?;
+            pre_copied_rows = pre.inserted_rows;
+        }
     }
 
-    info!(%tenant_id, "rollback_promotion: acquiring advisory lock and reverting to public");
-
+    // 2. Locked cutover transaction: drain writers, reconcile exact set equality
+    //    into public.document_chunks, clear routing, and audit.
     let mut tx =
         provision_service::begin_owner_tenant_tx(owner_pool, tenant_id, "rollback_promotion")
             .await?;
     set_lock_timeout(&mut tx, opts.lock_timeout).await?;
     acquire_exclusive_lock(&mut tx, tenant_id).await?;
 
-    let res = sqlx::query(
+    let row: Option<(Option<String>,)> = sqlx::query_as(
+        "SELECT dedicated_schema
+           FROM public.tenants
+          WHERE id = $1
+            FOR UPDATE",
+    )
+    .bind(tenant_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| AppError::Internal(format!("rollback_promotion: tenant lock failed: {e}")))?;
+
+    let Some((previous_schema,)) = row else {
+        let _ = tx.rollback().await;
+        return Err(AppError::NotFound);
+    };
+
+    let mut pruned_public_rows = 0u64;
+    let mut delta_restored_rows = 0u64;
+
+    if let Some(ref raw_schema) = previous_schema {
+        let validated = ValidatedSchema::from_db(raw_schema)?;
+        let schema = validated.as_str();
+
+        let exists: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = $1)")
+                .bind(schema)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|e| {
+                    AppError::Internal(format!(
+                        "rollback_promotion: pg_namespace check failed: {e}"
+                    ))
+                })?;
+
+        if exists {
+            // Remove rows in public whose id disappeared from dedicated
+            // (covers post-cutover soft-deletes and old chunks of re-ingested docs).
+            let prune_public_sql = format!(
+                "DELETE FROM public.document_chunks p \
+                  WHERE p.tenant_id = $1 \
+                    AND NOT EXISTS ( \
+                        SELECT 1 \
+                          FROM {schema}.document_chunks d \
+                         WHERE d.tenant_id = $1 \
+                           AND d.id = p.id \
+                    )"
+            );
+            pruned_public_rows = sqlx::query(sqlx::AssertSqlSafe(prune_public_sql.as_str()))
+                .bind(tenant_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| {
+                    AppError::Internal(format!("rollback_promotion: public prune failed: {e}"))
+                })?
+                .rows_affected();
+
+            // Copy any remaining rows from dedicated back into public.
+            let restore_sql = format!(
+                "INSERT INTO public.document_chunks ({CHUNK_COPY_COLUMNS}) \
+                 SELECT {CHUNK_COPY_COLUMNS_D} \
+                   FROM {schema}.document_chunks d \
+                  WHERE d.tenant_id = $1 \
+                    AND NOT EXISTS ( \
+                        SELECT 1 \
+                          FROM public.document_chunks p \
+                         WHERE p.tenant_id = $1 \
+                           AND p.id = d.id \
+                    )"
+            );
+            delta_restored_rows = sqlx::query(sqlx::AssertSqlSafe(restore_sql.as_str()))
+                .bind(tenant_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| {
+                    AppError::Internal(format!("rollback_promotion: reverse delta failed: {e}"))
+                })?
+                .rows_affected();
+
+            let dedicated_table = format!("{schema}.document_chunks");
+            let public_count =
+                count_chunks_in_tx(&mut tx, "public.document_chunks", tenant_id).await?;
+            let dedicated_count = count_chunks_in_tx(&mut tx, &dedicated_table, tenant_id).await?;
+            if public_count != dedicated_count {
+                let _ = tx.rollback().await;
+                return Err(AppError::Internal(format!(
+                    "rollback_promotion parity mismatch for tenant {tenant_id}: \
+                     public={public_count}, dedicated={dedicated_count}"
+                )));
+            }
+        }
+    }
+
+    sqlx::query(
         "UPDATE public.tenants
             SET dedicated_schema = NULL,
                 promotion_fenced = false
@@ -319,10 +537,25 @@ pub async fn rollback_promotion(
         ))
     })?;
 
-    if res.rows_affected() == 0 {
-        let _ = tx.rollback().await;
-        return Err(AppError::NotFound);
-    }
+    let total_restored = pre_copied_rows + delta_restored_rows;
+    audit_repo::insert(
+        &mut tx,
+        &AuditEntry {
+            tenant_id,
+            actor_user_id: None,
+            action: AuditAction::TenantPromotionRolledBack,
+            resource_type: AuditResourceType::Tenant,
+            resource_id: Some(tenant_id.to_string()),
+            request_id: None,
+            source_ip: None,
+            metadata: AuditMetadata::tenant_promotion_rolled_back(
+                previous_schema.as_deref(),
+                total_restored,
+                pruned_public_rows,
+            ),
+        },
+    )
+    .await?;
 
     tx.commit().await.map_err(|e| {
         AppError::Internal(format!(
@@ -330,18 +563,109 @@ pub async fn rollback_promotion(
         ))
     })?;
 
-    info!(%tenant_id, "rollback_promotion: tenant reverted to public.document_chunks ✓");
-    Ok(())
+    let duration_ms = started.elapsed().as_millis() as u64;
+    info!(
+        %tenant_id,
+        previous_schema = ?previous_schema.as_deref(),
+        pre_copied_rows,
+        pruned_public_rows,
+        restored_rows = total_restored,
+        duration_ms,
+        "rollback_promotion: tenant reverted to public.document_chunks ✓"
+    );
+
+    Ok(RollbackReport {
+        tenant_id,
+        previous_schema,
+        pre_copied_rows,
+        pruned_public_rows,
+        restored_rows: total_restored,
+        duration_ms,
+    })
+}
+
+/// Emergency manual write-fence toggle (`promote-tenant --fence` / `--unfence`).
+///
+/// Acquires the exclusive per-tenant advisory lock (`pg_advisory_xact_lock`)
+/// before mutating `tenants.promotion_fenced` so in-flight ingestion persists
+/// and document deletes drain cleanly.
+pub async fn set_promotion_fence(
+    owner_pool: &PgPool,
+    tenant_id: Uuid,
+    fenced: bool,
+    opts: &PromotionOptions,
+) -> Result<FenceReport, AppError> {
+    let started = Instant::now();
+    if opts.lock_timeout.is_zero() {
+        return Err(AppError::Validation(
+            "lock_timeout must be greater than 0".into(),
+        ));
+    }
+
+    let mut tx =
+        provision_service::begin_owner_tenant_tx(owner_pool, tenant_id, "set_promotion_fence")
+            .await?;
+    set_lock_timeout(&mut tx, opts.lock_timeout).await?;
+    acquire_exclusive_lock(&mut tx, tenant_id).await?;
+
+    let existing: Option<(bool,)> = sqlx::query_as(
+        "SELECT promotion_fenced
+           FROM public.tenants
+          WHERE id = $1
+            FOR UPDATE",
+    )
+    .bind(tenant_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| AppError::Internal(format!("set_promotion_fence: lock tenant failed: {e}")))?;
+
+    let Some((previous_fenced,)) = existing else {
+        let _ = tx.rollback().await;
+        return Err(AppError::NotFound);
+    };
+
+    sqlx::query("UPDATE public.tenants SET promotion_fenced = $2 WHERE id = $1")
+        .bind(tenant_id)
+        .bind(fenced)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| {
+            AppError::Internal(format!(
+                "set_promotion_fence: failed to update tenant {tenant_id}: {e}"
+            ))
+        })?;
+
+    tx.commit().await.map_err(|e| {
+        AppError::Internal(format!(
+            "set_promotion_fence: commit failed for tenant {tenant_id}: {e}"
+        ))
+    })?;
+
+    let duration_ms = started.elapsed().as_millis() as u64;
+    info!(
+        %tenant_id,
+        previous_fenced,
+        promotion_fenced = fenced,
+        duration_ms,
+        "set_promotion_fence: updated ✓"
+    );
+
+    Ok(FenceReport {
+        tenant_id,
+        previous_fenced,
+        promotion_fenced: fenced,
+        duration_ms,
+    })
 }
 
 /// Phase 5: deferred batched deletion of old rows from `public.document_chunks`.
 ///
 /// Enforces hard safety preconditions before deleting a single row:
 /// 1. Tenant exists, has `dedicated_schema IS NOT NULL`, and `promotion_fenced = false`.
-/// 2. Dedicated schema exists and its HNSW index is valid (`indisvalid = true`).
+/// 2. Dedicated schema exists and both GIN and HNSW indexes are valid (`indisvalid = true`).
 /// 3. Zero live (`documents.deleted_at IS NULL`) chunks in `public.document_chunks`
-///    are missing from the dedicated table (tolerates documents legitimately
-///    soft-deleted during the observation window).
+///    are missing from the dedicated table (tolerates both documents soft-deleted
+///    and documents cleanly re-ingested with new chunk UUIDs during the observation window).
 ///
 /// Each delete batch runs in its own short transaction under the shared
 /// advisory lock and re-verifies the tenant is still promoted before deleting.
@@ -376,14 +700,16 @@ pub async fn cleanup_public_chunks(
     let validated = ValidatedSchema::from_db(&raw_schema)?;
     let schema = validated.as_str();
 
-    // ── Precondition 2: dedicated schema & valid HNSW index must exist ───────
+    // ── Precondition 2: dedicated schema & valid GIN + HNSW indexes exist ────
     let schema_ok = provision_service::schema_exists(owner_pool, schema).await?;
+    let gin_ok = provision_service::gin_index_exists(owner_pool, schema).await?;
     let hnsw_ok = provision_service::hnsw_index_exists(owner_pool, schema).await?;
-    if !schema_ok || !hnsw_ok {
+    if !schema_ok || !gin_ok || !hnsw_ok {
         return Err(AppError::Conflict {
             code: "DEDICATED_SCHEMA_NOT_READY",
             message: format!(
-                "Dedicated schema '{schema}' is not ready (schema_exists={schema_ok}, hnsw_valid={hnsw_ok})"
+                "Dedicated schema '{schema}' is not ready \
+                 (schema_exists={schema_ok}, gin_valid={gin_ok}, hnsw_valid={hnsw_ok})"
             ),
         });
     }
@@ -473,6 +799,60 @@ pub async fn cleanup_public_chunks(
     })
 }
 
+/// Optional post-cleanup maintenance (`promote-tenant --cleanup --reindex-public`).
+///
+/// Runs `REINDEX INDEX CONCURRENTLY public.document_chunks_embedding_hnsw_idx`
+/// **before** `VACUUM public.document_chunks` outside any transaction block so
+/// dead HNSW graph entries left by Phase 5 bulk deletions are reclaimed from
+/// shared RAM and disk without wasting minutes repairing dead vectors inside
+/// the doomed bloated HNSW graph (pgvector's HNSW `ambulkdelete` scans and
+/// re-links every dead node during `VACUUM`).
+///
+/// Order matters:
+/// 1. `REINDEX INDEX CONCURRENTLY` builds a compact HNSW index over only live
+///    rows, atomically swaps it in, and drops the old bloated HNSW index.
+/// 2. `VACUUM public.document_chunks` then cleans dead heap/GIN/B-tree tuples
+///    against the small fresh HNSW index in seconds instead of minutes.
+pub async fn reclaim_public_index(owner_pool: &PgPool) -> Result<ReclaimReport, AppError> {
+    let total_started = Instant::now();
+
+    info!(
+        "reclaim_public_index: running REINDEX INDEX CONCURRENTLY public.document_chunks_embedding_hnsw_idx"
+    );
+    let t_reidx = Instant::now();
+    sqlx::query("REINDEX INDEX CONCURRENTLY public.document_chunks_embedding_hnsw_idx")
+        .execute(owner_pool)
+        .await
+        .map_err(|e| {
+            AppError::Internal(format!(
+                "REINDEX INDEX CONCURRENTLY public.document_chunks_embedding_hnsw_idx failed: {e}"
+            ))
+        })?;
+    let reindex_ms = t_reidx.elapsed().as_millis() as u64;
+
+    info!(
+        reindex_ms,
+        "reclaim_public_index: running VACUUM public.document_chunks"
+    );
+    let t_vac = Instant::now();
+    sqlx::query("VACUUM public.document_chunks")
+        .execute(owner_pool)
+        .await
+        .map_err(|e| AppError::Internal(format!("VACUUM public.document_chunks failed: {e}")))?;
+    let vacuum_ms = t_vac.elapsed().as_millis() as u64;
+    let total_ms = total_started.elapsed().as_millis() as u64;
+
+    info!(
+        reindex_ms,
+        vacuum_ms, total_ms, "reclaim_public_index: complete ✓"
+    );
+    Ok(ReclaimReport {
+        vacuum_ms,
+        reindex_ms,
+        total_ms,
+    })
+}
+
 /// Returns a read-only diagnostic snapshot of a tenant's promotion state.
 pub async fn get_promotion_status(
     owner_pool: &PgPool,
@@ -488,10 +868,13 @@ pub async fn get_promotion_status(
             .ok_or(AppError::NotFound)?;
 
     let schema_exists = provision_service::schema_exists(owner_pool, schema).await?;
-    let hnsw_index_valid = if schema_exists {
-        provision_service::hnsw_index_exists(owner_pool, schema).await?
+    let (gin_index_valid, hnsw_index_valid) = if schema_exists {
+        (
+            provision_service::gin_index_exists(owner_pool, schema).await?,
+            provision_service::hnsw_index_exists(owner_pool, schema).await?,
+        )
     } else {
-        false
+        (false, false)
     };
     let public_chunk_count = count_public_chunks(owner_pool, tenant_id).await?;
     let dedicated_chunk_count = if schema_exists {
@@ -506,6 +889,7 @@ pub async fn get_promotion_status(
         dedicated_schema,
         promotion_fenced,
         schema_exists,
+        gin_index_valid,
         hnsw_index_valid,
         public_chunk_count,
         dedicated_chunk_count,
@@ -537,7 +921,7 @@ fn classify_preflight(
             code: "PROVISION_INCOMPLETE",
             message: format!(
                 "Tenant has dedicated_schema '{existing}' registered while promotion_fenced = true; \
-                 finish or roll back standalone provisioning before promoting"
+                 unfence or roll back before re-running promotion"
             ),
         }),
         (Some(other), _) => Err(AppError::Conflict {
@@ -556,25 +940,28 @@ struct PreCopySummary {
     batches: u64,
 }
 
-/// Phase 1: copies `public.document_chunks` to `<schema>.document_chunks` in
-/// keyset-paginated batches ordered by `(document_id, chunk_index)` (backed by
-/// the existing `document_chunks_position_unique` index).
-async fn phase_1_pre_copy(
+/// Keyset-paginated batched copy between `src_table` and `dst_table` ordered by
+/// `(document_id, chunk_index)` (backed by `document_chunks_position_unique`).
+/// Used by both Phase 1 (`public → dedicated`) and rollback pre-copy
+/// (`dedicated → public`).
+async fn batched_keyset_copy(
     owner_pool: &PgPool,
+    src_table: &str,
+    dst_table: &str,
     tenant_id: Uuid,
-    schema: &str,
     batch_size: i64,
+    phase_label: &str,
 ) -> Result<PreCopySummary, AppError> {
     let first_sql = format!(
         "WITH batch AS ( \
              SELECT {CHUNK_COPY_COLUMNS} \
-               FROM public.document_chunks \
+               FROM {src_table} \
               WHERE tenant_id = $1 \
               ORDER BY document_id, chunk_index \
               LIMIT $2 \
          ), \
          ins AS ( \
-             INSERT INTO {schema}.document_chunks ({CHUNK_COPY_COLUMNS}) \
+             INSERT INTO {dst_table} ({CHUNK_COPY_COLUMNS}) \
              SELECT {CHUNK_COPY_COLUMNS} FROM batch \
              ON CONFLICT DO NOTHING \
              RETURNING 1 \
@@ -595,14 +982,14 @@ async fn phase_1_pre_copy(
     let next_sql = format!(
         "WITH batch AS ( \
              SELECT {CHUNK_COPY_COLUMNS} \
-               FROM public.document_chunks \
+               FROM {src_table} \
               WHERE tenant_id = $1 \
                 AND (document_id, chunk_index) > ($2, $3) \
               ORDER BY document_id, chunk_index \
               LIMIT $4 \
          ), \
          ins AS ( \
-             INSERT INTO {schema}.document_chunks ({CHUNK_COPY_COLUMNS}) \
+             INSERT INTO {dst_table} ({CHUNK_COPY_COLUMNS}) \
              SELECT {CHUNK_COPY_COLUMNS} FROM batch \
              ON CONFLICT DO NOTHING \
              RETURNING 1 \
@@ -629,17 +1016,17 @@ async fn phase_1_pre_copy(
         let mut tx = owner_pool
             .begin()
             .await
-            .map_err(|e| AppError::Internal(format!("Phase 1 pre-copy begin failed: {e}")))?;
+            .map_err(|e| AppError::Internal(format!("{phase_label} begin failed: {e}")))?;
 
-        // SAFETY: `schema` was validated via `ValidatedSchema::from_db` and
-        // `CHUNK_COPY_COLUMNS` is a compile-time constant.
+        // SAFETY: table identifiers come exclusively from `"public.document_chunks"`
+        // or a `ValidatedSchema`, and `CHUNK_COPY_COLUMNS` is a compile-time constant.
         let step: Option<(Uuid, i32, i64, i64)> = match cursor {
             None => sqlx::query_as(sqlx::AssertSqlSafe(first_sql.as_str()))
                 .bind(tenant_id)
                 .bind(batch_size)
                 .fetch_optional(&mut *tx)
                 .await
-                .map_err(|e| AppError::Internal(format!("Phase 1 pre-copy batch failed: {e}")))?,
+                .map_err(|e| AppError::Internal(format!("{phase_label} batch failed: {e}")))?,
             Some((last_doc_id, last_chunk_idx)) => {
                 sqlx::query_as(sqlx::AssertSqlSafe(next_sql.as_str()))
                     .bind(tenant_id)
@@ -648,15 +1035,13 @@ async fn phase_1_pre_copy(
                     .bind(batch_size)
                     .fetch_optional(&mut *tx)
                     .await
-                    .map_err(|e| {
-                        AppError::Internal(format!("Phase 1 pre-copy batch failed: {e}"))
-                    })?
+                    .map_err(|e| AppError::Internal(format!("{phase_label} batch failed: {e}")))?
             }
         };
 
         tx.commit()
             .await
-            .map_err(|e| AppError::Internal(format!("Phase 1 pre-copy commit failed: {e}")))?;
+            .map_err(|e| AppError::Internal(format!("{phase_label} commit failed: {e}")))?;
 
         let Some((last_doc_id, last_chunk_idx, scanned, inserted)) = step else {
             break;
@@ -667,11 +1052,11 @@ async fn phase_1_pre_copy(
         inserted_rows += inserted.max(0) as u64;
         info!(
             %tenant_id,
-            schema_name = schema,
+            phase = phase_label,
             batch = batches,
             scanned_rows,
             inserted_rows,
-            "Phase 1 pre-copy progress"
+            "batched keyset copy progress"
         );
 
         if scanned < batch_size {
@@ -683,6 +1068,78 @@ async fn phase_1_pre_copy(
     Ok(PreCopySummary {
         inserted_rows,
         batches,
+    })
+}
+
+struct CatchupSummary {
+    pruned_rows: u64,
+    inserted_rows: u64,
+}
+
+/// Phase 1c: lock-free catch-up pass run after Phase 1b (GIN + HNSW build) and
+/// before Phase 2+3 takes the exclusive advisory lock. Absorbs the write backlog
+/// accumulated during the HNSW build into the dedicated indexes with zero write
+/// blocking so the locked cutover window stays sub-second.
+async fn phase_1c_catchup_delta(
+    owner_pool: &PgPool,
+    tenant_id: Uuid,
+    schema: &str,
+    batch_size: i64,
+) -> Result<CatchupSummary, AppError> {
+    // 1. Prune stale rows deleted/replaced during Phase 1 / 1b.
+    let prune_sql = format!(
+        "DELETE FROM {schema}.document_chunks d \
+          WHERE d.tenant_id = $1 \
+            AND NOT EXISTS ( \
+                SELECT 1 \
+                  FROM public.document_chunks p \
+                 WHERE p.tenant_id = $1 \
+                   AND p.id = d.id \
+            )"
+    );
+    let pruned_rows = sqlx::query(sqlx::AssertSqlSafe(prune_sql.as_str()))
+        .bind(tenant_id)
+        .execute(owner_pool)
+        .await
+        .map_err(|e| AppError::Internal(format!("Phase 1c catch-up prune failed: {e}")))?
+        .rows_affected();
+
+    // 2. Insert rows added to public during Phase 1 / 1b in bounded batches.
+    let insert_sql = format!(
+        "INSERT INTO {schema}.document_chunks ({CHUNK_COPY_COLUMNS}) \
+         SELECT {CHUNK_COPY_COLUMNS_P} \
+           FROM public.document_chunks p \
+          WHERE p.tenant_id = $1 \
+            AND NOT EXISTS ( \
+                SELECT 1 \
+                  FROM {schema}.document_chunks d \
+                 WHERE d.tenant_id = $1 \
+                   AND d.id = p.id \
+            ) \
+          ORDER BY p.document_id, p.chunk_index \
+          LIMIT $2 \
+         ON CONFLICT DO NOTHING"
+    );
+
+    let mut inserted_rows = 0u64;
+    loop {
+        let batch_inserted = sqlx::query(sqlx::AssertSqlSafe(insert_sql.as_str()))
+            .bind(tenant_id)
+            .bind(batch_size)
+            .execute(owner_pool)
+            .await
+            .map_err(|e| AppError::Internal(format!("Phase 1c catch-up insert failed: {e}")))?
+            .rows_affected();
+
+        inserted_rows += batch_inserted;
+        if batch_inserted == 0 || (batch_inserted as i64) < batch_size {
+            break;
+        }
+    }
+
+    Ok(CatchupSummary {
+        pruned_rows,
+        inserted_rows,
     })
 }
 
@@ -743,16 +1200,17 @@ async fn phase_2_and_3_fence_delta_flip(
         });
     }
 
-    // 3. Prune any rows in dedicated whose id disappeared from public
-    //    (covers documents soft-deleted or re-ingested during Phase 1 / 1b).
+    // 3. Prune any rows in dedicated (strictly scoped to d.tenant_id = $1!)
+    //    whose id disappeared from public during Phase 1 / 1b / 1c.
     let prune_sql = format!(
         "DELETE FROM {schema}.document_chunks d \
-          WHERE NOT EXISTS ( \
-              SELECT 1 \
-                FROM public.document_chunks p \
-               WHERE p.id = d.id \
-                 AND p.tenant_id = $1 \
-          )"
+          WHERE d.tenant_id = $1 \
+            AND NOT EXISTS ( \
+                SELECT 1 \
+                  FROM public.document_chunks p \
+                 WHERE p.tenant_id = $1 \
+                   AND p.id = d.id \
+            )"
     );
     let pruned_rows = sqlx::query(sqlx::AssertSqlSafe(prune_sql.as_str()))
         .bind(tenant_id)
@@ -771,7 +1229,8 @@ async fn phase_2_and_3_fence_delta_flip(
             AND NOT EXISTS ( \
                 SELECT 1 \
                   FROM {schema}.document_chunks d \
-                 WHERE d.id = p.id \
+                 WHERE d.tenant_id = $1 \
+                   AND d.id = p.id \
             )"
     );
     let inserted_rows = sqlx::query(sqlx::AssertSqlSafe(delta_sql.as_str()))
@@ -805,7 +1264,21 @@ async fn phase_2_and_3_fence_delta_flip(
     .bind(schema)
     .execute(&mut *tx)
     .await
-    .map_err(|e| AppError::Internal(format!("Phase 3 schema flip failed: {e}")))?;
+    .map_err(|e| {
+        if let sqlx::Error::Database(ref db_err) = e {
+            if db_err.code().as_deref() == Some("23505")
+                && db_err.constraint() == Some("tenants_dedicated_schema_unique")
+            {
+                return AppError::Conflict {
+                    code: "SCHEMA_ALREADY_CLAIMED",
+                    message: format!(
+                        "Dedicated schema '{schema}' is already owned by another tenant"
+                    ),
+                };
+            }
+        }
+        AppError::Internal(format!("Phase 3 schema flip failed: {e}"))
+    })?;
 
     if flipped.rows_affected() != 1 {
         let _ = tx.rollback().await;
@@ -814,6 +1287,21 @@ async fn phase_2_and_3_fence_delta_flip(
             flipped.rows_affected()
         )));
     }
+
+    audit_repo::insert(
+        &mut tx,
+        &AuditEntry {
+            tenant_id,
+            actor_user_id: None,
+            action: AuditAction::TenantPromoted,
+            resource_type: AuditResourceType::Tenant,
+            resource_id: Some(tenant_id.to_string()),
+            request_id: None,
+            source_ip: None,
+            metadata: AuditMetadata::tenant_promoted(schema, dedicated_count),
+        },
+    )
+    .await?;
 
     tx.commit()
         .await
@@ -840,7 +1328,7 @@ async fn delete_one_public_batch(
     let mut tx =
         provision_service::begin_owner_tenant_tx(owner_pool, tenant_id, "Phase 5 cleanup").await?;
 
-    // Shared lock serializes cleanly against a concurrent --rollback.
+    // Shared lock serializes cleanly against a concurrent --rollback or --fence.
     sqlx::query("SELECT pg_advisory_xact_lock_shared($1)")
         .bind(promotion_lock_key(tenant_id))
         .execute(&mut *tx)
@@ -982,7 +1470,16 @@ async fn count_chunks_in_tx(
 }
 
 /// Counts live (`documents.deleted_at IS NULL`) chunks in `public.document_chunks`
-/// for `tenant_id` that are missing from `<schema>.document_chunks`.
+/// for `tenant_id` that are NOT covered by `<schema>.document_chunks`.
+///
+/// A chunk is considered covered if either:
+/// 1. Its exact `id` exists in `<schema>.document_chunks`, OR
+/// 2. Its parent document was cleanly re-ingested on the dedicated schema during
+///    the observation window (`doc.status = 'ready'`, `doc.chunk_count > 0`, and
+///    `<schema>.document_chunks` holds `doc.chunk_count` chunks for that document).
+///
+/// Partial or full chunk loss in `<schema>.document_chunks` still triggers
+/// `CLEANUP_PARITY_MISMATCH`.
 async fn count_missing_live_chunks(
     owner_pool: &PgPool,
     schema: &str,
@@ -998,7 +1495,18 @@ async fn count_missing_live_chunks(
             AND NOT EXISTS ( \
                 SELECT 1 \
                   FROM {schema}.document_chunks d \
-                 WHERE d.id = p.id \
+                 WHERE d.tenant_id = $1 \
+                   AND d.id = p.id \
+            ) \
+            AND NOT ( \
+                doc.status = 'ready' \
+                AND doc.chunk_count > 0 \
+                AND ( \
+                    SELECT count(*) \
+                      FROM {schema}.document_chunks d2 \
+                     WHERE d2.tenant_id = $1 \
+                       AND d2.document_id = doc.id \
+                ) = doc.chunk_count \
             )"
     );
     let (missing,): (i64,) = sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str()))
@@ -1050,19 +1558,23 @@ mod tests {
     #[test]
     fn copy_column_lists_match_and_exclude_generated_tsv_content() {
         let bare: Vec<&str> = CHUNK_COPY_COLUMNS.split(',').map(str::trim).collect();
-        let qualified: Vec<&str> = CHUNK_COPY_COLUMNS_P
+        let qualified_p: Vec<&str> = CHUNK_COPY_COLUMNS_P
             .split(',')
             .map(|c| c.trim().strip_prefix("p.").expect("p. prefix"))
             .collect();
+        let qualified_d: Vec<&str> = CHUNK_COPY_COLUMNS_D
+            .split(',')
+            .map(|c| c.trim().strip_prefix("d.").expect("d. prefix"))
+            .collect();
 
-        assert_eq!(bare, qualified);
+        assert_eq!(bare, qualified_p);
+        assert_eq!(bare, qualified_d);
         assert_eq!(bare.len(), 11);
         assert!(
             !bare.contains(&"tsv_content"),
             "GENERATED ALWAYS column tsv_content must be excluded from INSERT"
         );
 
-        // Cross-check every copied column exists in 004_ingestion.sql.
         let sql = include_str!("../../migrations/004_ingestion.sql");
         let table = sql
             .split("CREATE TABLE document_chunks")
@@ -1078,13 +1590,11 @@ mod tests {
 
     #[test]
     fn preflight_classification_covers_all_states() {
-        // Missing tenant -> NotFound
         assert!(matches!(
             classify_preflight(None, "tenant_abc"),
             Err(AppError::NotFound)
         ));
 
-        // Unpromoted (unfenced or manually fenced) -> Proceed
         assert_eq!(
             classify_preflight(Some(&(None, false)), "tenant_abc").unwrap(),
             PreflightDecision::Proceed
@@ -1094,13 +1604,11 @@ mod tests {
             PreflightDecision::Proceed
         );
 
-        // Already promoted to same schema and unfenced -> AlreadyPromoted
         assert_eq!(
             classify_preflight(Some(&(Some("tenant_abc".into()), false)), "tenant_abc").unwrap(),
             PreflightDecision::AlreadyPromoted
         );
 
-        // Interrupted Task 12 provision (same schema + fenced) -> PROVISION_INCOMPLETE
         assert!(matches!(
             classify_preflight(Some(&(Some("tenant_abc".into()), true)), "tenant_abc"),
             Err(AppError::Conflict {
@@ -1109,7 +1617,6 @@ mod tests {
             })
         ));
 
-        // Already promoted to a different schema -> ALREADY_PROMOTED
         assert!(matches!(
             classify_preflight(Some(&(Some("tenant_other".into()), false)), "tenant_abc"),
             Err(AppError::Conflict {

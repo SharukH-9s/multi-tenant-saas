@@ -5,6 +5,7 @@
 //! Modules added in Task 8: `tenant_repo`. `membership_repo` has only the
 //! resolver query so far; Task 8 adds member management.
 
+pub mod audit_repo;
 pub mod chunk_repo;
 pub mod db_error;
 pub mod document_repo;

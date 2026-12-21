@@ -221,3 +221,64 @@ async fn dead_redis_is_unavailable_and_health_is_false() {
     let ack = tokio::time::timeout(bound, client.ack(&["1-0".into()])).await;
     assert!(matches!(ack.unwrap(), Err(StreamError::Unavailable(_))));
 }
+
+#[tokio::test]
+async fn nogroup_auto_heals_after_stream_deleted() {
+    let Some(f) = Fixture::new().await else {
+        return;
+    };
+    f.client.ensure_group().await.unwrap();
+    let e1 = event();
+    f.client.publish(&e1, Uuid::new_v4()).await.unwrap();
+    let first = f.client.read("c1", 10).await.unwrap();
+    assert_eq!(first.len(), 1);
+    f.client.ack(&[first[0].stream_id.clone()]).await.unwrap();
+
+    // Simulate Redis restart / FLUSHALL / stream eviction wiping the key & consumer group.
+    let mut raw = f.raw().await;
+    let _: i64 = redis::cmd("DEL")
+        .arg(&f.stream)
+        .query_async(&mut raw)
+        .await
+        .unwrap();
+
+    // stats(), reclaim(), and read() must recreate the group automatically via ensure_group().
+    let stats = f
+        .client
+        .stats()
+        .await
+        .expect("stats must auto-heal NOGROUP");
+    assert_eq!(stats.len, 0);
+    assert_eq!(stats.pending, 0);
+
+    let _: i64 = redis::cmd("DEL")
+        .arg(&f.stream)
+        .query_async(&mut raw)
+        .await
+        .unwrap();
+    let (_, reclaimed) = f
+        .client
+        .reclaim("c1", 0, "0-0", 10)
+        .await
+        .expect("reclaim must auto-heal NOGROUP");
+    assert!(reclaimed.is_empty());
+
+    let _: i64 = redis::cmd("DEL")
+        .arg(&f.stream)
+        .query_async(&mut raw)
+        .await
+        .unwrap();
+    let e2 = event();
+    f.client.publish(&e2, Uuid::new_v4()).await.unwrap();
+    // Group does not exist on the recreated stream until read() triggers NOGROUP -> ensure_group() -> XREADGROUP.
+    let healed = f
+        .client
+        .read("c1", 10)
+        .await
+        .expect("read must auto-heal NOGROUP");
+    assert_eq!(healed.len(), 1);
+    assert_eq!(healed[0].event.as_ref().unwrap(), &e2);
+    f.client.ack(&[healed[0].stream_id.clone()]).await.unwrap();
+
+    f.cleanup().await;
+}

@@ -6,7 +6,10 @@ use std::time::Duration;
 use axum::{
     extract::State,
     http::HeaderMap,
-    response::sse::{KeepAlive, KeepAliveStream, Sse},
+    response::{
+        sse::{KeepAlive, Sse},
+        IntoResponse, Response,
+    },
     routing::post,
     Json, Router,
 };
@@ -18,7 +21,10 @@ use crate::{
     app_state::AppState,
     auth::extractors::TenantCtx,
     domain::rag::RagQuery,
-    services::rag_service::{self, RagAnswer, RagSseStream},
+    services::{
+        rag_service::{self, RagAnswer},
+        rate_limiter::{with_rate_limit_headers, RateLimitClass},
+    },
 };
 
 const SSE_KEEP_ALIVE: Duration = Duration::from_secs(15);
@@ -51,16 +57,30 @@ async fn ask(
     TenantCtx(ctx): TenantCtx,
     headers: HeaderMap,
     ApiJson(body): ApiJson<RagAskRequest>,
-) -> Result<Json<RagAnswer>, AppError> {
-    let query = RagQuery::parse(
-        &body.question,
-        body.top_k,
-        body.document_ids,
-        &state.config.rag,
-    )?;
-    let request_id = extract_request_id(&headers);
-    let answer = rag_service::ask(&state, &ctx, query, request_id).await?;
-    Ok(Json(answer))
+) -> Response {
+    let rl = match state
+        .rate_limiter
+        .check_tenant(RateLimitClass::Rag, ctx.tenant_id(), ctx.plan)
+        .await
+    {
+        Ok(info) => info,
+        Err(rej) => return rej.into_response(),
+    };
+
+    let res: Result<Json<RagAnswer>, AppError> = async {
+        let query = RagQuery::parse(
+            &body.question,
+            body.top_k,
+            body.document_ids,
+            &state.config.rag,
+        )?;
+        let request_id = extract_request_id(&headers);
+        let answer = rag_service::ask(&state, &ctx, query, request_id).await?;
+        Ok(Json(answer))
+    }
+    .await;
+
+    with_rate_limit_headers(rl, res)
 }
 
 async fn ask_stream(
@@ -68,14 +88,29 @@ async fn ask_stream(
     TenantCtx(ctx): TenantCtx,
     headers: HeaderMap,
     ApiJson(body): ApiJson<RagAskRequest>,
-) -> Result<Sse<KeepAliveStream<RagSseStream>>, AppError> {
-    let query = RagQuery::parse(
-        &body.question,
-        body.top_k,
-        body.document_ids,
-        &state.config.rag,
-    )?;
-    let request_id = extract_request_id(&headers);
-    let stream = rag_service::ask_stream(&state, &ctx, query, request_id).await?;
-    Ok(Sse::new(stream).keep_alive(KeepAlive::new().interval(SSE_KEEP_ALIVE).text("keep-alive")))
+) -> Response {
+    let rl = match state
+        .rate_limiter
+        .check_tenant(RateLimitClass::Rag, ctx.tenant_id(), ctx.plan)
+        .await
+    {
+        Ok(info) => info,
+        Err(rej) => return rej.into_response(),
+    };
+
+    let res = async {
+        let query = RagQuery::parse(
+            &body.question,
+            body.top_k,
+            body.document_ids,
+            &state.config.rag,
+        )?;
+        let request_id = extract_request_id(&headers);
+        let stream = rag_service::ask_stream(&state, &ctx, query, request_id).await?;
+        Ok(Sse::new(stream)
+            .keep_alive(KeepAlive::new().interval(SSE_KEEP_ALIVE).text("keep-alive")))
+    }
+    .await;
+
+    with_rate_limit_headers(rl, res)
 }

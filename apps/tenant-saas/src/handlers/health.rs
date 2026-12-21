@@ -8,8 +8,16 @@ pub async fn liveness() -> Json<Value> {
     Json(json!({ "status": "ok" }))
 }
 
-/// The API can serve traffic. In Phase 1 that only depends on PostgreSQL.
+/// The API can serve traffic. Returns `503 {"status": "draining"}` immediately
+/// once graceful shutdown starts so load balancers deregister this instance.
 pub async fn readiness(State(state): State<AppState>) -> (StatusCode, Json<Value>) {
+    if state.is_shutting_down() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "status": "draining" })),
+        );
+    }
+
     match common_database::ping(&state.db).await {
         Ok(()) => (
             StatusCode::OK,

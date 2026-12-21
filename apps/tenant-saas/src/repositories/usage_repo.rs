@@ -53,6 +53,13 @@ pub struct ModelUsageRow {
     pub estimated_cost_usd: f64,
 }
 
+/// Current-month aggregate tokens & estimated USD spend for quota checks (Phase 7).
+#[derive(Debug, Clone, Copy, FromRow)]
+pub struct MonthlyUsageTotals {
+    pub total_tokens: i64,
+    pub total_cost_usd: f64,
+}
+
 /// Appends one usage record and returns its generated UUID.
 pub async fn insert(tx: &mut Tx, rec: &NewUsageRecord<'_>) -> Result<Uuid, AppError> {
     let (id,): (Uuid,) = sqlx::query_as(
@@ -138,4 +145,25 @@ pub async fn summary(
     .map_err(map_db_error)?;
 
     Ok((totals, by_model))
+}
+
+/// Aggregates total AI tokens (`input + output + embedding`) and estimated USD
+/// spend for `tenant_id` from `month_start` onward (dual isolation: RLS + explicit `tenant_id`).
+pub async fn monthly_totals(
+    tx: &mut Tx,
+    tenant_id: Uuid,
+    month_start: DateTime<Utc>,
+) -> Result<MonthlyUsageTotals, AppError> {
+    sqlx::query_as::<_, MonthlyUsageTotals>(
+        "SELECT COALESCE(SUM(input_tokens + output_tokens + embedding_tokens), 0)::bigint AS total_tokens, \
+                COALESCE(SUM(estimated_cost_usd)::double precision, 0.0)                  AS total_cost_usd \
+           FROM public.usage_records \
+          WHERE tenant_id = $1 \
+            AND created_at >= $2",
+    )
+    .bind(tenant_id)
+    .bind(month_start)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(map_db_error)
 }

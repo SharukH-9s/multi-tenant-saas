@@ -181,6 +181,7 @@ async fn promote_full_lifecycle_preserves_search_and_routes_new_writes() {
     );
     assert!(!status.promotion_fenced);
     assert!(status.schema_exists);
+    assert!(status.gin_index_valid);
     assert!(status.hnsw_index_valid);
     assert_eq!(status.public_chunk_count, 3);
     assert_eq!(status.dedicated_chunk_count, Some(3));
@@ -440,7 +441,8 @@ async fn promote_drains_in_flight_writers_and_prunes_soft_deletes() {
         .await;
     assert_eq!(del_status, StatusCode::NO_CONTENT);
 
-    // Promote completes: Phase 3 prunes doc_del's stale chunk from dedicated!
+    // Promote completes: Phase 1c (lock-free catch-up) prunes doc_del's stale chunk
+    // before Phase 2+3 even takes the exclusive lock!
     let report_b = promotion_service::promote_tenant(
         app.owner(),
         tenant_b,
@@ -449,7 +451,8 @@ async fn promote_drains_in_flight_writers_and_prunes_soft_deletes() {
     )
     .await
     .expect("promotion with soft-delete must succeed");
-    assert_eq!(report_b.delta_pruned_rows, 1);
+    assert_eq!(report_b.catchup_pruned_rows, 1);
+    assert_eq!(report_b.delta_pruned_rows, 0);
     assert_eq!(report_b.public_chunk_count, 1);
     assert_eq!(report_b.dedicated_chunk_count, 1);
 
@@ -925,4 +928,352 @@ async fn promote_error_mapping_and_lock_timeout() {
         .await
         .unwrap();
     drop_schema(&app, &schema_a).await;
+}
+
+#[tokio::test]
+async fn rollback_is_zero_data_loss_across_post_cutover_uploads_reingests_and_deletes() {
+    let Some(app) = TestApp::spawn().await else {
+        return;
+    };
+
+    let session = app.create_session().await;
+    let tenant_id = app
+        .seed_membership(session.user_id, "owner", "active")
+        .await;
+    let schema_name = ValidatedSchema::default_for_tenant(tenant_id)
+        .as_str()
+        .to_owned();
+    let opts = PromotionOptions {
+        copy_batch_size: 2,
+        ..Default::default()
+    };
+
+    // 1. Seed 3 documents in public and promote
+    let (doc_keep, _) = upload_and_ingest(
+        &app,
+        tenant_id,
+        &session.access_token,
+        "keep.txt",
+        "Keep Doc",
+        b"Chronos baseline keep document unchanged during observation.",
+    )
+    .await;
+    let (doc_reingest, _) = upload_and_ingest(
+        &app,
+        tenant_id,
+        &session.access_token,
+        "reingest.txt",
+        "Reingest Doc",
+        b"Chronos reingest document original version before promotion.",
+    )
+    .await;
+    let (doc_delete, _) = upload_and_ingest(
+        &app,
+        tenant_id,
+        &session.access_token,
+        "delete.txt",
+        "Delete Doc",
+        b"Chronos deleted document removed during observation window.",
+    )
+    .await;
+
+    promotion_service::promote_tenant(app.owner(), tenant_id, &schema_name, &opts)
+        .await
+        .unwrap();
+
+    // 2. Post-cutover mutations (all target dedicated schema ONLY):
+    //    (a) Upload a brand-new doc4
+    let (doc_new, _) = upload_and_ingest(
+        &app,
+        tenant_id,
+        &session.access_token,
+        "new_post.txt",
+        "New Post-Cutover Doc",
+        b"Chronos post-cutover nebula upload must survive rollback.",
+    )
+    .await;
+
+    //    (b) Re-ingest doc_reingest (replaces its chunk UUID in dedicated while old UUID stays in public)
+    let new_reingest_chunk_vec = vec![0.02f32; 1536];
+    let reingest_chunks = [NewChunk {
+        index: 0,
+        content: "Chronos reingest document UPDATED v2 content after promotion.",
+        token_count: 9,
+        embedding: &new_reingest_chunk_vec,
+        metadata: json!({}),
+    }];
+    {
+        let ctx =
+            TenantContext::from_verified_membership(tenant_id, session.user_id, TenantRole::Owner);
+        let mut tx = begin_tenant_tx(&app.state.db, &ctx).await.unwrap();
+        let ChunkWriteTarget::Ready(target) =
+            tenant_repo::acquire_chunk_write_target(&mut tx, tenant_id)
+                .await
+                .unwrap()
+        else {
+            panic!("expected Ready");
+        };
+        assert!(!target.is_shared());
+        chunk_repo::replace_for_document(
+            &mut tx,
+            &target,
+            tenant_id,
+            doc_reingest,
+            "fake-embed",
+            "p5-reingest",
+            &reingest_chunks,
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    //    (c) Soft-delete doc_delete (removed from dedicated, stale row left in public)
+    let (del_status, _) = app
+        .request(
+            Method::DELETE,
+            &format!("/api/v1/tenants/{tenant_id}/documents/{doc_delete}"),
+            None,
+            Some(&session.access_token),
+        )
+        .await;
+    assert_eq!(del_status, StatusCode::NO_CONTENT);
+
+    // 3. Roll back -> must reverse-sync doc_new, updated doc_reingest, and prune doc_delete!
+    let rb = promotion_service::rollback_promotion(app.owner(), tenant_id, &opts)
+        .await
+        .expect("zero-data-loss rollback must succeed");
+    assert_eq!(rb.previous_schema.as_deref(), Some(schema_name.as_str()));
+    assert!(
+        rb.restored_rows >= 2,
+        "must restore doc_new + v2 doc_reingest: {rb:?}"
+    );
+    assert!(
+        rb.pruned_public_rows >= 2,
+        "must prune doc_delete + old doc_reingest: {rb:?}"
+    );
+
+    // 4. Verify public.document_chunks matches dedicated exactly and HTTP search finds all live docs
+    let (pub_count,): (i64,) =
+        sqlx::query_as("SELECT count(*) FROM public.document_chunks WHERE tenant_id = $1")
+            .bind(tenant_id)
+            .fetch_one(app.owner())
+            .await
+            .unwrap();
+    assert_eq!(pub_count, 3, "keep + reingest v2 + new_post = 3 chunks");
+
+    let new_hits = search_doc_ids(
+        &app,
+        tenant_id,
+        &session.access_token,
+        "post-cutover nebula upload",
+    )
+    .await;
+    assert!(
+        new_hits.contains(&doc_new),
+        "post-cutover upload must remain searchable after rollback: {new_hits:?}"
+    );
+
+    let v2_hits =
+        search_doc_ids(&app, tenant_id, &session.access_token, "UPDATED v2 content").await;
+    assert!(
+        v2_hits.contains(&doc_reingest),
+        "re-ingested v2 content must survive rollback: {v2_hits:?}"
+    );
+
+    let all_hits = search_doc_ids(&app, tenant_id, &session.access_token, "Chronos").await;
+    assert!(all_hits.contains(&doc_keep));
+    assert!(!all_hits.contains(&doc_delete));
+
+    drop_schema(&app, &schema_name).await;
+}
+
+#[tokio::test]
+async fn phase5_cleanup_tolerates_reingest_and_supports_fence_and_reindex_public() {
+    let Some(app) = TestApp::spawn().await else {
+        return;
+    };
+
+    let session = app.create_session().await;
+    let tenant_id = app
+        .seed_membership(session.user_id, "owner", "active")
+        .await;
+    let schema_name = ValidatedSchema::default_for_tenant(tenant_id)
+        .as_str()
+        .to_owned();
+    let opts = PromotionOptions {
+        cleanup_batch_pause: Duration::ZERO,
+        ..Default::default()
+    };
+
+    let (doc1, _) = upload_and_ingest(
+        &app,
+        tenant_id,
+        &session.access_token,
+        "re1.txt",
+        "Reingest One",
+        b"Hyperion telemetry specification revision one.",
+    )
+    .await;
+    let (_doc2, _) = upload_and_ingest(
+        &app,
+        tenant_id,
+        &session.access_token,
+        "re2.txt",
+        "Reingest Two",
+        b"Hyperion navigation calibration manual.",
+    )
+    .await;
+
+    promotion_service::promote_tenant(app.owner(), tenant_id, &schema_name, &opts)
+        .await
+        .unwrap();
+
+    // 1. Re-ingest doc1 on the dedicated schema (replaces chunk UUID; old UUID stays in public)
+    let v = vec![0.03f32; 1536];
+    let replaced = [NewChunk {
+        index: 0,
+        content: "Hyperion telemetry specification revision TWO replaced on dedicated.",
+        token_count: 9,
+        embedding: &v,
+        metadata: json!({}),
+    }];
+    {
+        let ctx =
+            TenantContext::from_verified_membership(tenant_id, session.user_id, TenantRole::Owner);
+        let mut tx = begin_tenant_tx(&app.state.db, &ctx).await.unwrap();
+        let ChunkWriteTarget::Ready(target) =
+            tenant_repo::acquire_chunk_write_target(&mut tx, tenant_id)
+                .await
+                .unwrap()
+        else {
+            panic!("expected Ready");
+        };
+        chunk_repo::replace_for_document(
+            &mut tx,
+            &target,
+            tenant_id,
+            doc1,
+            "fake-embed",
+            "p5-v2",
+            &replaced,
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    // 2. Test emergency manual --fence / --unfence via promotion_service::set_promotion_fence
+    let f_on = promotion_service::set_promotion_fence(app.owner(), tenant_id, true, &opts)
+        .await
+        .expect("fence on must succeed");
+    assert!(!f_on.previous_fenced);
+    assert!(f_on.promotion_fenced);
+
+    // While fenced, Phase 5 cleanup refuses with PROMOTION_FENCED
+    let fenced_err = promotion_service::cleanup_public_chunks(app.owner(), tenant_id, &opts, false)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            fenced_err,
+            AppError::Conflict {
+                code: "PROMOTION_FENCED",
+                ..
+            }
+        ),
+        "expected PROMOTION_FENCED, got: {fenced_err:?}"
+    );
+
+    let f_off = promotion_service::set_promotion_fence(app.owner(), tenant_id, false, &opts)
+        .await
+        .expect("fence off must succeed");
+    assert!(f_off.previous_fenced);
+    assert!(!f_off.promotion_fenced);
+
+    // 3. Phase 5 cleanup MUST succeed despite doc1 having a brand-new chunk UUID in dedicated!
+    let clean = promotion_service::cleanup_public_chunks(app.owner(), tenant_id, &opts, false)
+        .await
+        .expect("cleanup must tolerate re-ingested doc with valid chunk_count in dedicated");
+    assert_eq!(clean.deleted_rows, 2);
+    assert_eq!(clean.remaining_public_rows, 0);
+
+    // 4. Opt-in --reindex-public (`VACUUM` + `REINDEX INDEX CONCURRENTLY`) succeeds as db_owner
+    let reclaim = promotion_service::reclaim_public_index(app.owner())
+        .await
+        .expect("reclaim_public_index must succeed");
+    assert!(reclaim.total_ms >= reclaim.vacuum_ms);
+
+    // Cleanup test schema
+    promotion_service::rollback_promotion(app.owner(), tenant_id, &opts)
+        .await
+        .unwrap();
+    drop_schema(&app, &schema_name).await;
+}
+
+/// Regression test for the PostgreSQL `READ COMMITTED` single-statement MVCC
+/// snapshot race: a writer that calls `acquire_chunk_write_target` while
+/// Phase 2+3 holds the exclusive promotion advisory lock MUST wake up AFTER
+/// cutover commits and observe the newly committed `dedicated_schema` (never
+/// a stale pre-cutover `None` / `ChunkTarget::Shared`).
+#[tokio::test]
+async fn acquire_chunk_write_target_observes_post_cutover_schema_after_waiting() {
+    let Some(app) = TestApp::spawn().await else {
+        return;
+    };
+
+    let session = app.create_session().await;
+    let tenant_id = app
+        .seed_membership(session.user_id, "owner", "active")
+        .await;
+    let schema = ValidatedSchema::default_for_tenant(tenant_id);
+    let schema_name = schema.as_str().to_owned();
+
+    // 1. Simulate Phase 2+3 holding the exclusive promotion lock.
+    let mut cutover_tx = app.owner_scoped_tx(tenant_id, session.user_id).await;
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(tenant_saas::domain::chunk::promotion_lock_key(tenant_id))
+        .execute(&mut *cutover_tx)
+        .await
+        .unwrap();
+
+    // 2. Spawn a concurrent writer that immediately calls `acquire_chunk_write_target`.
+    //    It must block on `pg_advisory_xact_lock_shared` while `cutover_tx` holds the lock.
+    let runtime_pool = app.runtime_pool.clone();
+    let user_id = session.user_id;
+    let writer_task = tokio::spawn(async move {
+        let ctx = TenantContext::from_verified_membership(tenant_id, user_id, TenantRole::Owner);
+        let mut tx = begin_tenant_tx(&runtime_pool, &ctx).await.unwrap();
+        let target = tenant_repo::acquire_chunk_write_target(&mut tx, tenant_id)
+            .await
+            .unwrap();
+        tx.rollback().await.unwrap();
+        target
+    });
+
+    // Give the writer task time to enter and block inside `pg_advisory_xact_lock_shared`.
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(
+        !writer_task.is_finished(),
+        "writer must block while exclusive promotion advisory lock is held"
+    );
+
+    // 3. Commit the cutover update to `tenants.dedicated_schema` and release the lock.
+    sqlx::query("UPDATE public.tenants SET dedicated_schema = $2 WHERE id = $1")
+        .bind(tenant_id)
+        .bind(&schema_name)
+        .execute(&mut *cutover_tx)
+        .await
+        .unwrap();
+    cutover_tx.commit().await.unwrap();
+
+    // 4. Writer wakes up and MUST observe `Dedicated(schema)` — never `Shared`!
+    let target = writer_task.await.unwrap();
+    assert_eq!(
+        target,
+        tenant_repo::ChunkWriteTarget::Ready(tenant_saas::domain::chunk::ChunkTarget::Dedicated(
+            schema
+        )),
+        "writer waiting across cutover MUST observe post-cutover dedicated_schema, not a stale snapshot"
+    );
 }

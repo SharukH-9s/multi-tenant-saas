@@ -190,3 +190,128 @@ async fn app_runtime_permission_restrictions() {
         "app_runtime must not have CREATE table privileges"
     );
 }
+
+#[tokio::test]
+async fn parallel_safe_rls_helpers_preserve_isolation_in_parallel_workers() {
+    let Some(app) = spawn().await else { return };
+
+    // 1. Both RLS GUC helpers must be PARALLEL SAFE (`proparallel = 's'`).
+    let helpers: Vec<(String, String)> = sqlx::query_as(
+        "SELECT p.proname, p.proparallel::text
+           FROM pg_proc p
+           JOIN pg_namespace n ON n.oid = p.pronamespace
+          WHERE n.nspname = 'public'
+            AND p.proname IN ('app_tenant_id', 'app_user_id')
+          ORDER BY p.proname",
+    )
+    .fetch_all(&app.runtime_pool)
+    .await
+    .expect("query pg_proc");
+    assert_eq!(
+        helpers,
+        vec![
+            ("app_tenant_id".to_string(), "s".to_string()),
+            ("app_user_id".to_string(), "s".to_string()),
+        ],
+        "app_tenant_id() and app_user_id() must be PARALLEL SAFE (migration 014)"
+    );
+
+    // 2. Seed two tenants and force parallel worker execution as `app_runtime`.
+    let user_a = Uuid::new_v4();
+    let user_b = Uuid::new_v4();
+    let tenant_a = app.seed_membership(user_a, "owner", "active").await;
+    let tenant_b = app.seed_membership(user_b, "owner", "active").await;
+
+    let mut tx = app.runtime_pool.begin().await.expect("begin");
+    // Force PostgreSQL to pick a real `Gather -> Parallel Seq Scan` plan even
+    // on tiny test tables so this test proves `app_tenant_id()` / `app_user_id()`
+    // are planner-eligible for parallel RLS execution AND preserve isolation.
+    for setting in [
+        "SET LOCAL min_parallel_table_scan_size = 0",
+        "SET LOCAL parallel_setup_cost = 0",
+        "SET LOCAL parallel_tuple_cost = 0",
+        "SET LOCAL enable_indexscan = off",
+        "SET LOCAL enable_bitmapscan = off",
+    ] {
+        sqlx::query(setting)
+            .execute(&mut *tx)
+            .await
+            .expect("set parallel test GUC");
+    }
+    sqlx::query(
+        "SELECT set_config('app.current_tenant_id', $1, true),
+                set_config('app.current_user_id', $2, true)",
+    )
+    .bind(tenant_a.to_string())
+    .bind(user_a.to_string())
+    .execute(&mut *tx)
+    .await
+    .expect("set scope");
+
+    // Verify PostgreSQL actually places a Gather + Parallel Seq Scan node in
+    // the plan for `app_runtime`.
+    let plan_lines: Vec<(String,)> = sqlx::query_as("EXPLAIN SELECT id FROM memberships")
+        .fetch_all(&mut *tx)
+        .await
+        .expect("explain memberships");
+    let plan_text: String = plan_lines
+        .into_iter()
+        .map(|(l,)| l)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        plan_text.contains("Gather") && plan_text.contains("Parallel Seq Scan"),
+        "expected Gather + Parallel Seq Scan node for app_runtime, got:\n{plan_text}"
+    );
+
+    // Parallel worker MUST receive transaction-local GUCs and return only Tenant A.
+    let visible_tenants: Vec<(Uuid,)> = sqlx::query_as("SELECT id FROM tenants")
+        .fetch_all(&mut *tx)
+        .await
+        .expect("parallel select tenants");
+    assert_eq!(
+        visible_tenants,
+        vec![(tenant_a,)],
+        "parallel worker must only return Tenant A"
+    );
+    assert!(
+        !visible_tenants.iter().any(|(id,)| *id == tenant_b),
+        "Tenant B must never leak across parallel worker boundary"
+    );
+
+    let visible_memberships: Vec<(Uuid,)> = sqlx::query_as("SELECT tenant_id FROM memberships")
+        .fetch_all(&mut *tx)
+        .await
+        .expect("parallel select memberships");
+    assert!(!visible_memberships.is_empty());
+    assert!(
+        visible_memberships.iter().all(|(tid,)| *tid == tenant_a),
+        "parallel worker returned foreign tenant membership"
+    );
+
+    tx.rollback().await.expect("rollback");
+
+    // 3. With no GUC set and forced parallel execution, fail closed (0 rows).
+    let mut tx_no_guc = app.runtime_pool.begin().await.expect("begin no guc");
+    for setting in [
+        "SET LOCAL min_parallel_table_scan_size = 0",
+        "SET LOCAL parallel_setup_cost = 0",
+        "SET LOCAL parallel_tuple_cost = 0",
+        "SET LOCAL enable_indexscan = off",
+        "SET LOCAL enable_bitmapscan = off",
+    ] {
+        sqlx::query(setting)
+            .execute(&mut *tx_no_guc)
+            .await
+            .expect("set parallel test GUC");
+    }
+    let no_guc_rows: Vec<(Uuid,)> = sqlx::query_as("SELECT id FROM memberships")
+        .fetch_all(&mut *tx_no_guc)
+        .await
+        .expect("parallel select memberships without guc");
+    assert!(
+        no_guc_rows.is_empty(),
+        "parallel worker without tenant GUC must fail closed"
+    );
+    tx_no_guc.rollback().await.expect("rollback no guc");
+}

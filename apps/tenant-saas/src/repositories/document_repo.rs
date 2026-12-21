@@ -42,6 +42,7 @@ pub struct DocumentRow {
 
 /// Input to [`insert_pending`].
 pub struct NewDocument {
+    pub id: Uuid,
     pub tenant_id: Uuid,
     pub uploaded_by: Uuid,
     pub title: String,
@@ -80,6 +81,13 @@ pub struct OrphanRow {
     pub created_at: DateTime<Utc>,
 }
 
+/// Aggregate live document count and stored bytes for quota enforcement (Phase 7).
+#[derive(Debug, Clone, Copy, FromRow)]
+pub struct DocumentStorageTotals {
+    pub document_count: i64,
+    pub total_bytes: i64,
+}
+
 // ── Document writes (tenant-scoped tx) ───────────────────────────────────────
 
 /// Inserts a pending document, or returns the existing row when the same
@@ -92,89 +100,101 @@ pub struct OrphanRow {
 /// between the two statements, the function retries the INSERT once
 /// before giving up with `AppError::Conflict`.
 pub async fn insert_pending(tx: &mut Tx, new: NewDocument) -> Result<InsertOutcome, AppError> {
-    // Try the insert.  ON CONFLICT (tenant_id, content_hash) WHERE deleted_at IS NULL
-    // causes DO NOTHING when a live duplicate exists — no RETURNING row.
-    let maybe_row = sqlx::query_as::<_, DocumentRow>(
-        "INSERT INTO documents \
-             (tenant_id, uploaded_by, title, original_filename, \
-              content_hash, object_key, mime_type, size_bytes) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
-         ON CONFLICT (tenant_id, content_hash) WHERE deleted_at IS NULL DO NOTHING \
-         RETURNING id, tenant_id, uploaded_by, title, original_filename, \
-                   content_hash, object_key, mime_type, size_bytes, \
-                   status, failure_code, failure_detail, chunk_count, \
-                   created_at, updated_at, deleted_at",
-    )
-    .bind(new.tenant_id)
-    .bind(new.uploaded_by)
-    .bind(&new.title)
-    .bind(&new.original_filename)
-    .bind(&new.content_hash)
-    .bind(&new.object_key)
-    .bind(&new.mime_type)
-    .bind(new.size_bytes)
-    .fetch_optional(&mut **tx)
-    .await
-    .map_err(map_db_error)?;
+    // Try up to twice: on the first conflict, read the live duplicate; if a
+    // concurrent soft-delete removed it between INSERT and SELECT, retry once.
+    for attempt in 0..2 {
+        let maybe_row = sqlx::query_as::<_, DocumentRow>(
+            "INSERT INTO documents \
+                 (id, tenant_id, uploaded_by, title, original_filename, \
+                  content_hash, object_key, mime_type, size_bytes) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
+             ON CONFLICT (tenant_id, content_hash) WHERE deleted_at IS NULL DO NOTHING \
+             RETURNING id, tenant_id, uploaded_by, title, original_filename, \
+                       content_hash, object_key, mime_type, size_bytes, \
+                       status, failure_code, failure_detail, chunk_count, \
+                       created_at, updated_at, deleted_at",
+        )
+        .bind(new.id)
+        .bind(new.tenant_id)
+        .bind(new.uploaded_by)
+        .bind(&new.title)
+        .bind(&new.original_filename)
+        .bind(&new.content_hash)
+        .bind(&new.object_key)
+        .bind(&new.mime_type)
+        .bind(new.size_bytes)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(map_db_error)?;
 
-    if let Some(row) = maybe_row {
-        return Ok(InsertOutcome::Created(row));
+        if let Some(row) = maybe_row {
+            return Ok(InsertOutcome::Created(row));
+        }
+        if attempt == 0 {
+            if let Some(existing) = sqlx::query_as::<_, DocumentRow>(
+                "SELECT id, tenant_id, uploaded_by, title, original_filename, \
+                        content_hash, object_key, mime_type, size_bytes, \
+                        status, failure_code, failure_detail, chunk_count, \
+                        created_at, updated_at, deleted_at \
+                   FROM documents \
+                  WHERE content_hash = $1 AND deleted_at IS NULL",
+            )
+            .bind(&new.content_hash)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(map_db_error)?
+            {
+                return Ok(InsertOutcome::Duplicate(existing));
+            }
+        }
     }
 
-    // No row returned → a live duplicate exists.  Read it.
-    // RLS supplies the tenant restriction.
-    if let Some(existing) = sqlx::query_as::<_, DocumentRow>(
+    Err(AppError::Conflict {
+        code: "CONTENT_HASH_CONFLICT",
+        message: "A document with this content already exists.".into(),
+    })
+}
+
+// ── Document reads (tenant-scoped tx) ────────────────────────────────────────
+
+/// Fetches a single live document by content hash for the current tenant.
+pub async fn find_live_by_content_hash(
+    tx: &mut Tx,
+    tenant_id: Uuid,
+    content_hash: &str,
+) -> Result<Option<DocumentRow>, AppError> {
+    sqlx::query_as::<_, DocumentRow>(
         "SELECT id, tenant_id, uploaded_by, title, original_filename, \
                 content_hash, object_key, mime_type, size_bytes, \
                 status, failure_code, failure_detail, chunk_count, \
                 created_at, updated_at, deleted_at \
            FROM documents \
-          WHERE content_hash = $1 AND deleted_at IS NULL",
+          WHERE tenant_id = $1 AND content_hash = $2 AND deleted_at IS NULL",
     )
-    .bind(&new.content_hash)
+    .bind(tenant_id)
+    .bind(content_hash)
     .fetch_optional(&mut **tx)
     .await
-    .map_err(map_db_error)?
-    {
-        return Ok(InsertOutcome::Duplicate(existing));
-    }
-
-    // The conflicting row vanished between the INSERT and SELECT — an
-    // extremely narrow race where it was soft-deleted concurrently.  Retry
-    // the insert once.  If it fails again, something unexpected happened.
-    let retry = sqlx::query_as::<_, DocumentRow>(
-        "INSERT INTO documents \
-             (tenant_id, uploaded_by, title, original_filename, \
-              content_hash, object_key, mime_type, size_bytes) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
-         ON CONFLICT (tenant_id, content_hash) WHERE deleted_at IS NULL DO NOTHING \
-         RETURNING id, tenant_id, uploaded_by, title, original_filename, \
-                   content_hash, object_key, mime_type, size_bytes, \
-                   status, failure_code, failure_detail, chunk_count, \
-                   created_at, updated_at, deleted_at",
-    )
-    .bind(new.tenant_id)
-    .bind(new.uploaded_by)
-    .bind(&new.title)
-    .bind(&new.original_filename)
-    .bind(&new.content_hash)
-    .bind(&new.object_key)
-    .bind(&new.mime_type)
-    .bind(new.size_bytes)
-    .fetch_optional(&mut **tx)
-    .await
-    .map_err(map_db_error)?;
-
-    match retry {
-        Some(row) => Ok(InsertOutcome::Created(row)),
-        None => Err(AppError::Conflict {
-            code: "CONTENT_HASH_CONFLICT",
-            message: "A document with this content already exists.".into(),
-        }),
-    }
+    .map_err(map_db_error)
 }
 
-// ── Document reads (tenant-scoped tx) ────────────────────────────────────────
+/// Aggregates live (`deleted_at IS NULL`) document count and stored bytes for `tenant_id`.
+/// Enforces dual isolation: RLS + explicit `tenant_id = $1`.
+pub async fn storage_totals(
+    tx: &mut Tx,
+    tenant_id: Uuid,
+) -> Result<DocumentStorageTotals, AppError> {
+    sqlx::query_as::<_, DocumentStorageTotals>(
+        "SELECT COUNT(*)::bigint                     AS document_count, \
+                COALESCE(SUM(size_bytes), 0)::bigint AS total_bytes \
+           FROM documents \
+          WHERE tenant_id = $1 AND deleted_at IS NULL",
+    )
+    .bind(tenant_id)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(map_db_error)
+}
 
 /// Fetches a single document by id.
 ///
@@ -316,6 +336,12 @@ pub async fn mark_deleted(tx: &mut Tx, id: Uuid) -> Result<(), AppError> {
 
 // ── storage_orphans (no tenant scope, raw pool) ──────────────────────────────
 
+const MAX_ORPHAN_ERROR_CHARS: usize = 500;
+
+fn truncate_orphan_error(err: &str) -> String {
+    err.chars().take(MAX_ORPHAN_ERROR_CHARS).collect()
+}
+
 /// Records a storage object that could not be cleaned up by the normal flow.
 ///
 /// The reconciler will retry deletion later.  Upserts so that re-recording
@@ -327,6 +353,7 @@ pub async fn record_orphan(
     reason: &str,
     err: &str,
 ) -> Result<(), AppError> {
+    let err = truncate_orphan_error(err);
     sqlx::query(
         "INSERT INTO storage_orphans (object_key, tenant_id, reason, last_error) \
          VALUES ($1, $2, $3, $4) \
@@ -339,23 +366,39 @@ pub async fn record_orphan(
     .bind(reason)
     .bind(err)
     .execute(pool)
-    .await?;
+    .await
+    .map_err(map_db_error)?;
     Ok(())
 }
 
-/// Returns orphan rows whose `next_attempt_at` has passed.
-pub async fn due_orphans(pool: &PgPool, limit: i64) -> Result<Vec<OrphanRow>, AppError> {
-    Ok(sqlx::query_as::<_, OrphanRow>(
-        "SELECT object_key, tenant_id, reason, attempts, last_error, \
-                next_attempt_at, created_at \
-           FROM storage_orphans \
-          WHERE next_attempt_at <= now() \
-          ORDER BY next_attempt_at \
-          LIMIT $1",
+/// Atomically claims up to `limit` due, non-dead-lettered orphan rows so
+/// multiple worker replicas never delete/increment the same key concurrently.
+pub async fn claim_due_orphans(
+    pool: &PgPool,
+    limit: i64,
+    claim_secs: i32,
+) -> Result<Vec<OrphanRow>, AppError> {
+    sqlx::query_as::<_, OrphanRow>(
+        "UPDATE storage_orphans \
+            SET claimed_until = now() + make_interval(secs => $2) \
+          WHERE object_key IN ( \
+              SELECT object_key \
+                FROM storage_orphans \
+               WHERE dead_lettered_at IS NULL \
+                 AND next_attempt_at <= now() \
+                 AND (claimed_until IS NULL OR claimed_until < now()) \
+               ORDER BY next_attempt_at \
+               LIMIT $1 \
+                 FOR UPDATE SKIP LOCKED \
+          ) \
+          RETURNING object_key, tenant_id, reason, attempts, last_error, \
+                    next_attempt_at, created_at",
     )
     .bind(limit)
+    .bind(claim_secs)
     .fetch_all(pool)
-    .await?)
+    .await
+    .map_err(map_db_error)
 }
 
 /// Removes an orphan record after successful cleanup.
@@ -363,7 +406,8 @@ pub async fn clear_orphan(pool: &PgPool, key: &str) -> Result<(), AppError> {
     sqlx::query("DELETE FROM storage_orphans WHERE object_key = $1")
         .bind(key)
         .execute(pool)
-        .await?;
+        .await
+        .map_err(map_db_error)?;
     Ok(())
 }
 
@@ -372,10 +416,12 @@ pub async fn clear_orphan(pool: &PgPool, key: &str) -> Result<(), AppError> {
 /// Increments the attempt counter and pushes `next_attempt_at` forward
 /// using exponential backoff (2^attempts minutes, capped at 24 hours).
 pub async fn defer_orphan(pool: &PgPool, key: &str, err: &str) -> Result<(), AppError> {
+    let err = truncate_orphan_error(err);
     sqlx::query(
         "UPDATE storage_orphans \
             SET attempts = attempts + 1, \
                 last_error = $2, \
+                claimed_until = NULL, \
                 next_attempt_at = now() + \
                     LEAST(INTERVAL '1 minute' * power(2, attempts), INTERVAL '24 hours') \
           WHERE object_key = $1",
@@ -383,8 +429,74 @@ pub async fn defer_orphan(pool: &PgPool, key: &str, err: &str) -> Result<(), App
     .bind(key)
     .bind(err)
     .execute(pool)
-    .await?;
+    .await
+    .map_err(map_db_error)?;
     Ok(())
+}
+
+/// Marks an orphan as dead-lettered once retry attempts are exhausted,
+/// preserving the audit trail instead of silently deleting the row.
+pub async fn dead_letter_orphan(pool: &PgPool, key: &str, err: &str) -> Result<(), AppError> {
+    let err = truncate_orphan_error(err);
+    sqlx::query(
+        "UPDATE storage_orphans \
+            SET attempts = attempts + 1, \
+                last_error = $2, \
+                claimed_until = NULL, \
+                dead_lettered_at = now() \
+          WHERE object_key = $1",
+    )
+    .bind(key)
+    .bind(err)
+    .execute(pool)
+    .await
+    .map_err(map_db_error)?;
+    Ok(())
+}
+
+/// Returns `true` if any live (`deleted_at IS NULL`) document still references `key`.
+pub async fn is_object_key_live(pool: &PgPool, key: &str) -> Result<bool, AppError> {
+    sqlx::query_scalar::<_, bool>("SELECT public.is_object_key_live($1)")
+        .bind(key)
+        .fetch_one(pool)
+        .await
+        .map_err(map_db_error)
+}
+
+/// Row returned by the narrow Pass-2 `claim_stuck_deleting_documents` helper.
+#[derive(Debug, FromRow)]
+pub struct StuckDeletingRow {
+    pub id: Uuid,
+    pub tenant_id: Uuid,
+    pub object_key: String,
+}
+
+/// Claims documents stuck in `deleting` older than `min_age_secs` via the
+/// narrow `SECURITY DEFINER` helper (works under `app_runtime`).
+pub async fn claim_stuck_deleting_documents(
+    pool: &PgPool,
+    limit: i32,
+    min_age_secs: i32,
+) -> Result<Vec<StuckDeletingRow>, AppError> {
+    sqlx::query_as::<_, StuckDeletingRow>(
+        "SELECT id, tenant_id, object_key \
+           FROM public.claim_stuck_deleting_documents($1, $2)",
+    )
+    .bind(limit)
+    .bind(min_age_secs)
+    .fetch_all(pool)
+    .await
+    .map_err(map_db_error)
+}
+
+/// Transitions a stuck-deleting document to `deleted` via the narrow
+/// `SECURITY DEFINER` helper after its storage object has been removed.
+pub async fn finalize_deleted_document(pool: &PgPool, document_id: Uuid) -> Result<bool, AppError> {
+    sqlx::query_scalar::<_, bool>("SELECT public.finalize_deleted_document($1)")
+        .bind(document_id)
+        .fetch_one(pool)
+        .await
+        .map_err(map_db_error)
 }
 
 #[cfg(test)]

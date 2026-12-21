@@ -36,6 +36,7 @@ pub struct AccessRow {
     pub role: Option<String>,
     pub membership_status: Option<String>,
     pub tenant_status: Option<String>,
+    pub tenant_plan: Option<String>,
     pub dedicated_schema: Option<String>,
 }
 
@@ -92,6 +93,7 @@ pub async fn load_access(
                 m.role,
                 m.status AS membership_status,
                 t.status AS tenant_status,
+                t.plan   AS tenant_plan,
                 t.dedicated_schema
            FROM users u
            LEFT JOIN memberships m ON m.user_id = u.id AND m.tenant_id = $1
@@ -164,7 +166,13 @@ pub async fn accept_invitation(
             SET status = 'active'
           WHERE tenant_id = $1
             AND user_id   = $2
-            AND status    = 'invited'",
+            AND status    = 'invited'
+            AND EXISTS (
+                SELECT 1
+                  FROM tenants t
+                 WHERE t.id = memberships.tenant_id
+                   AND t.status = 'active'
+            )",
     )
     .bind(tenant_id)
     .bind(user_id)
@@ -189,61 +197,64 @@ pub async fn accept_invitation(
 /// parameter — so it cannot be redirected to another tenant.
 pub async fn list_members(tx: &mut Tx) -> Result<Vec<MemberRow>, AppError> {
     Ok(sqlx::query_as::<_, MemberRow>(
-        "SELECT user_id, email, role, status, joined_at
+        "SELECT user_id, email::text AS email, role, status, created_at AS joined_at
            FROM tenant_member_directory()
-          ORDER BY joined_at",
+          ORDER BY created_at",
     )
     .fetch_all(&mut **tx)
     .await?)
 }
 
-/// Loads a single membership by target user id within the current tenant.
+/// Loads a single membership by target user id within the current tenant,
+/// taking an exclusive `FOR UPDATE` row lock to serialize concurrent role/status mutations.
 /// Returns `None` when the membership doesn't exist (RLS hides it too).
-pub async fn find_member(
+pub async fn find_member_for_update(
     tx: &mut Tx,
     target_user_id: Uuid,
 ) -> Result<Option<MembershipRow>, AppError> {
     Ok(sqlx::query_as::<_, MembershipRow>(
         "SELECT id, user_id, role, status, updated_at
            FROM memberships
-          WHERE user_id = $1",
+          WHERE user_id = $1
+          FOR UPDATE",
     )
     .bind(target_user_id)
     .fetch_optional(&mut **tx)
     .await?)
 }
 
-/// Creates or ignores an invited membership for `target_user_id`.
-///
-/// If the user is already a member (any status) the unique constraint fires and
-/// `map_db_error` returns `Conflict { code: "ALREADY_MEMBER" }`. The service
-/// layer catches that specific code for endpoints that want to silently ignore
-/// duplicates (e.g. `POST /invitations` returns 202 regardless).
+/// Inserts an invited membership for `target_user_id`, returning `true` when
+/// created or `false` when the user already holds a membership row (any status)
+/// without aborting the surrounding PostgreSQL transaction.
 pub async fn upsert_invited(
     tx: &mut Tx,
     target_user_id: Uuid,
     role: &str,
     invited_by: Uuid,
-) -> Result<(), AppError> {
+) -> Result<bool, AppError> {
     // `tenant_id` comes from `app.current_tenant_id` via RLS / policy;
     // we still need to pass it explicitly to the INSERT because the GUC is for
     // row filtering (WITH CHECK), not for column defaults.
-    sqlx::query(
+    let inserted: Option<(Uuid,)> = sqlx::query_as(
         "INSERT INTO memberships (tenant_id, user_id, role, status, invited_by)
-         SELECT (SELECT app_tenant_id()), $1, $2, 'invited', $3",
+         SELECT (SELECT app_tenant_id()), $1, $2, 'invited', $3
+         ON CONFLICT (tenant_id, user_id) DO NOTHING
+         RETURNING id",
     )
     .bind(target_user_id)
     .bind(role)
     .bind(invited_by)
-    .execute(&mut **tx)
+    .fetch_optional(&mut **tx)
     .await
     .map_err(map_db_error)?;
-    Ok(())
+    Ok(inserted.is_some())
 }
 
 /// Updates `role` and/or `status` for a membership row.
 ///
 /// Only `Some` fields are changed (COALESCE). Returns the updated row.
+/// When `forbid_owner_target` is `true`, rows currently at `role = 'owner'`
+/// are excluded as defense-in-depth against Admin-vs-Owner promotion races.
 /// If the update would leave the tenant with no active owner, the
 /// `memberships_protect_last_owner` trigger raises P0001/LAST_OWNER,
 /// which `map_db_error` converts to `Conflict { code: "LAST_OWNER" }`.
@@ -252,40 +263,59 @@ pub async fn update_member(
     target_user_id: Uuid,
     role: Option<&str>,
     status: Option<&str>,
+    forbid_owner_target: bool,
 ) -> Result<MembershipRow, AppError> {
     sqlx::query_as::<_, MembershipRow>(
         "UPDATE memberships
             SET role   = COALESCE($2, role),
                 status = COALESCE($3, status)
           WHERE user_id = $1
+            AND (NOT $4 OR role <> 'owner')
           RETURNING id, user_id, role, status, updated_at",
     )
     .bind(target_user_id)
     .bind(role)
     .bind(status)
+    .bind(forbid_owner_target)
     .fetch_optional(&mut **tx)
     .await
     .map_err(map_db_error)?
-    .ok_or(AppError::NotFound)
+    .ok_or_else(|| {
+        if forbid_owner_target {
+            AppError::Forbidden
+        } else {
+            AppError::NotFound
+        }
+    })
 }
 
 /// Removes a membership row from the current tenant.
 ///
 /// If the target is the last active owner the trigger raises LAST_OWNER.
 /// Returns `NotFound` when the membership doesn't exist (also RLS-hidden rows).
-pub async fn delete_member(tx: &mut Tx, target_user_id: Uuid) -> Result<(), AppError> {
+pub async fn delete_member(
+    tx: &mut Tx,
+    target_user_id: Uuid,
+    forbid_owner_target: bool,
+) -> Result<(), AppError> {
     let rows_affected = sqlx::query(
         "DELETE FROM memberships
-          WHERE user_id = $1",
+          WHERE user_id = $1
+            AND (NOT $2 OR role <> 'owner')",
     )
     .bind(target_user_id)
+    .bind(forbid_owner_target)
     .execute(&mut **tx)
     .await
     .map_err(map_db_error)?
     .rows_affected();
 
     if rows_affected == 0 {
-        Err(AppError::NotFound)
+        Err(if forbid_owner_target {
+            AppError::Forbidden
+        } else {
+            AppError::NotFound
+        })
     } else {
         Ok(())
     }

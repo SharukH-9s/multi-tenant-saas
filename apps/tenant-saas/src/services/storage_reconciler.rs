@@ -1,222 +1,270 @@
 //! Storage orphan reconciler.
 //!
-//! Runs three sequential passes to close gaps in the normal upload/delete flows:
+//! Runs three passes to close gaps in the normal upload/delete flows:
 //!
-//! | Pass | What it does |
-//! |------|--------------|
-//! | 1    | Retry recorded orphans (`storage_orphans`) whose backoff timer has expired. |
-//! | 2    | Finalize documents stuck in `deleting` for more than 1 minute. |
-//! | 3    | Deep sweep: enumerate all storage objects and remove unreferenced aged ones. |
+//! | Pass | What it does | Role |
+//! |------|--------------|------|
+//! | 1    | Retry recorded orphans (`storage_orphans`) whose backoff expired. | `app_runtime` |
+//! | 2    | Finalize documents stuck in `deleting` for >1 minute. | `app_runtime` (via narrow `SECURITY DEFINER` helpers) |
+//! | 3    | Deep sweep: stream bucket objects and remove aged unreferenced keys. | `db_owner` (one-shot `reconcile-orphans --deep` CLI) |
 //!
-//! **Pass 3 is opt-in** (`deep = true`). It is expensive on large buckets and
-//! should only be run from a maintenance cron, not the hot request path.
-//!
-//! # RLS note
-//!
-//! The reconciler has no tenant context, so it **must not** use
-//! `begin_tenant_tx`.  `storage_orphans` has no RLS policy.  The owner pool
-//! (if present in `AppState`) sees every tenant's `documents` rows because
-//! `db_owner` owns the table and `documents` uses RLS without `FORCE`, so the
-//! owner is exempt from its policies.  When `owner_pool` is absent, Pass 2 and Pass 3 database
-//! cross-checks are skipped (they log a warning).
+//! Runtime API and worker servers never hold `db_owner` credentials; Pass 1
+//! and Pass 2 run autonomously inside `tenant-saas-worker` using `app_runtime`.
+
+use std::collections::HashSet;
 
 use chrono::{Duration, Utc};
 use common_errors::AppError;
-use sqlx::FromRow;
-use tracing::{info, warn};
-use uuid::Uuid;
+use futures_util::StreamExt;
+use sqlx::PgPool;
+use tracing::{error, info, warn};
 
 use crate::{
     app_state::AppState,
-    repositories::document_repo::{clear_orphan, defer_orphan, due_orphans},
+    repositories::document_repo::{
+        claim_due_orphans, claim_stuck_deleting_documents, clear_orphan, dead_letter_orphan,
+        defer_orphan, finalize_deleted_document, is_object_key_live, record_orphan,
+    },
 };
 
 // ── Constants ────────────────────────────────────────────────────────────────
 
-/// Give up retrying an orphan after this many attempts.
+/// Move an orphan to dead-letter status after this many failed delete attempts.
 const MAX_ORPHAN_ATTEMPTS: i32 = 10;
 
+/// Lease window while one worker replica is deleting a Pass 1 orphan key.
+const ORPHAN_CLAIM_SECS: i32 = 300;
+
+/// Maximum Pass 1 batches per reconcile tick (10 × 100 = 1,000 keys/tick).
+const MAX_PASS1_BATCHES: usize = 10;
+
 /// A document must have been stuck in `deleting` for at least this long before
-/// the reconciler finalizes it.  Prevents racing with the normal delete path.
+/// the reconciler finalizes it. Prevents racing with the normal delete path.
 const STUCK_DELETING_MINS: i64 = 1;
+
+/// Number of aged keys checked per batched `ANY($1)` SQL query in Pass 3.
+const PASS3_LOOKUP_BATCH: usize = 500;
 
 // ── Report ───────────────────────────────────────────────────────────────────
 
 /// Summary returned (and logged) after each reconcile run.
 #[derive(Debug, Default)]
 pub struct ReconcileReport {
-    /// Orphan rows from `storage_orphans` that were attempted this run.
+    /// Orphan rows from `storage_orphans` attempted this run.
     pub retried: usize,
-    /// Of those, keys successfully deleted from storage.
+    /// Of those, keys successfully deleted from storage (or cleared because live).
     pub deleted: usize,
-    /// Of those, keys that failed again (and were deferred or abandoned).
+    /// Of those, keys that failed again (deferred or dead-lettered).
     pub still_failing: usize,
-    /// Objects examined by the deep sweep (Pass 3).
-    pub swept: usize,
+    /// Of `still_failing`, rows moved to `dead_lettered_at` after max attempts.
+    pub dead_lettered: usize,
     /// Documents finalized from `deleting` → `deleted` by Pass 2.
     pub finalized: usize,
-}
-
-// ── Pass-2 row type ───────────────────────────────────────────────────────────
-
-#[derive(Debug, FromRow)]
-struct StuckDeletingRow {
-    id: Uuid,
-    tenant_id: Uuid,
-    object_key: String,
+    /// Objects examined by the deep sweep (Pass 3).
+    pub swept: usize,
+    /// Unreferenced aged objects removed by the deep sweep (Pass 3).
+    pub deep_deleted: usize,
 }
 
 // ── Public API ────────────────────────────────────────────────────────────────
 
-/// Runs all reconciliation passes against the given application state.
+/// Runs Pass 1 and Pass 2 using `state.db` (`app_runtime` only, zero `db_owner` pool).
+pub async fn reconcile_runtime(state: &AppState) -> Result<ReconcileReport, AppError> {
+    reconcile_inner(state, None).await
+}
+
+/// Runs Pass 1, Pass 2, and Pass 3 (`deep` bucket sweep).
 ///
-/// When `deep` is `false`, Pass 3 (full storage enumeration) is skipped.
-/// Pass 1 and Pass 2 are always run.
-pub async fn reconcile(state: &AppState, deep: bool) -> Result<ReconcileReport, AppError> {
+/// Intended only for the one-shot `reconcile-orphans --deep` operator CLI/CronJob
+/// passing an explicit `db_owner` pool.
+pub async fn reconcile_with_deep(
+    state: &AppState,
+    owner_pool: &PgPool,
+) -> Result<ReconcileReport, AppError> {
+    reconcile_inner(state, Some(owner_pool)).await
+}
+
+async fn reconcile_inner(
+    state: &AppState,
+    owner_pool: Option<&PgPool>,
+) -> Result<ReconcileReport, AppError> {
     let mut report = ReconcileReport::default();
 
     pass1_retry_orphans(state, &mut report).await?;
     pass2_finalize_stuck_deleting(state, &mut report).await?;
-
-    if deep {
-        pass3_deep_sweep(state, &mut report).await?;
+    if let Some(pool) = owner_pool {
+        pass3_deep_sweep(state, pool, &mut report).await?;
     }
 
     info!(
+        deep = owner_pool.is_some(),
         retried = report.retried,
         deleted = report.deleted,
         still_failing = report.still_failing,
+        dead_lettered = report.dead_lettered,
         finalized = report.finalized,
         swept = report.swept,
-        "reconcile complete"
+        deep_deleted = report.deep_deleted,
+        "storage reconcile complete"
     );
     Ok(report)
 }
 
-// ── Pass 1: retry recorded orphans ──────────────────────────────────────────
+// ── Pass 1: retry recorded orphans (100% Rust under app_runtime) ─────────────
 
 async fn pass1_retry_orphans(
     state: &AppState,
     report: &mut ReconcileReport,
 ) -> Result<(), AppError> {
-    let orphans = due_orphans(&state.db, 100).await?;
+    for _ in 0..MAX_PASS1_BATCHES {
+        let orphans = claim_due_orphans(&state.db, 100, ORPHAN_CLAIM_SECS).await?;
+        let batch_len = orphans.len();
 
-    for row in orphans {
-        report.retried += 1;
+        for row in orphans {
+            report.retried += 1;
 
-        match state.storage.delete(&row.object_key).await {
-            Ok(()) => {
-                // Key is gone; remove the tracking row.
-                clear_orphan(&state.db, &row.object_key).await?;
-                report.deleted += 1;
-            }
-            Err(e) => {
-                report.still_failing += 1;
-                let err_str = e.to_string();
-
-                if row.attempts + 1 >= MAX_ORPHAN_ATTEMPTS {
-                    // Too many attempts — abandon rather than retry forever.
+            // Safety guard (especially for ambiguous `tx.commit()` failures):
+            // never delete a key from storage if a live document row owns it.
+            match is_object_key_live(&state.db, &row.object_key).await {
+                Ok(true) => {
                     warn!(
-                        key   = %row.object_key,
-                        attempts = row.attempts + 1,
-                        err   = %err_str,
-                        "orphan exceeded max attempts; abandoning"
+                        tenant_id = ?row.tenant_id,
+                        "pass1: orphan key belongs to a live document; clearing orphan row without deleting object"
                     );
-                    clear_orphan(&state.db, &row.object_key).await?;
-                } else {
-                    defer_orphan(&state.db, &row.object_key, &err_str).await?;
+                    if let Err(e) = clear_orphan(&state.db, &row.object_key).await {
+                        warn!(tenant_id = ?row.tenant_id, error = %e, "pass1: failed to clear live-key orphan");
+                    }
+                    continue;
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    warn!(tenant_id = ?row.tenant_id, error = %e, "pass1: live-key check failed; skipping row");
+                    continue;
                 }
             }
+
+            match state.storage.delete(&row.object_key).await {
+                Ok(()) => {
+                    if let Err(e) = clear_orphan(&state.db, &row.object_key).await {
+                        warn!(tenant_id = ?row.tenant_id, error = %e, "pass1: failed to clear deleted orphan");
+                        continue;
+                    }
+                    report.deleted += 1;
+                }
+                Err(e) => {
+                    report.still_failing += 1;
+                    let err_str = e.to_string();
+
+                    if row.attempts + 1 >= MAX_ORPHAN_ATTEMPTS {
+                        error!(
+                            tenant_id = ?row.tenant_id,
+                            attempts = row.attempts + 1,
+                            err = %err_str,
+                            "orphan exceeded max attempts; moving to dead letter"
+                        );
+                        if let Err(db_err) =
+                            dead_letter_orphan(&state.db, &row.object_key, &err_str).await
+                        {
+                            warn!(tenant_id = ?row.tenant_id, error = %db_err, "pass1: failed to dead-letter orphan");
+                            continue;
+                        }
+                        metrics::counter!("storage_orphans_dead_lettered_total").increment(1);
+                        report.dead_lettered += 1;
+                    } else if let Err(db_err) =
+                        defer_orphan(&state.db, &row.object_key, &err_str).await
+                    {
+                        warn!(tenant_id = ?row.tenant_id, error = %db_err, "pass1: failed to defer orphan");
+                    }
+                }
+            }
+        }
+
+        if batch_len < 100 {
+            break;
         }
     }
 
     Ok(())
 }
 
-// ── Pass 2: finalize documents stuck in `deleting` ───────────────────────────
+// ── Pass 2: finalize documents stuck in `deleting` (via SECURITY DEFINER) ────
 
 async fn pass2_finalize_stuck_deleting(
     state: &AppState,
     report: &mut ReconcileReport,
 ) -> Result<(), AppError> {
-    let Some(owner) = &state.owner_pool else {
-        warn!("owner_pool not configured; skipping Pass 2 (stuck-deleting finalization)");
-        return Ok(());
-    };
-
-    let cutoff = Utc::now() - Duration::minutes(STUCK_DELETING_MINS);
-
-    // Query through the owner pool: db_owner owns `documents` (RLS without FORCE), so RLS does not apply to it.
-    let stuck: Vec<StuckDeletingRow> = sqlx::query_as::<_, StuckDeletingRow>(
-        "SELECT id, tenant_id, object_key \
-           FROM documents \
-          WHERE status = 'deleting' \
-            AND deleted_at < $1 \
-          LIMIT 100",
-    )
-    .bind(cutoff)
-    .fetch_all(owner)
-    .await
-    .map_err(|e| AppError::Internal(format!("reconciler pass2 query failed: {e}")))?;
+    let min_age_secs = (STUCK_DELETING_MINS * 60) as i32;
+    let stuck = claim_stuck_deleting_documents(&state.db, 100, min_age_secs).await?;
 
     for row in stuck {
-        // Delete the storage object first.  If this fails, leave the document
-        // in `deleting` so the next reconcile run tries again.
-        match state.storage.delete(&row.object_key).await {
-            Ok(()) => {}
+        // Delete the storage object first. If this fails, record + defer it in
+        // `storage_orphans` so exponential backoff applies and Pass 2 skips it
+        // until the backoff elapses.
+        if let Err(e) = state.storage.delete(&row.object_key).await {
+            let err_str = e.to_string();
+            warn!(
+                doc_id = %row.id,
+                tenant_id = %row.tenant_id,
+                err = %err_str,
+                "pass2: failed to delete storage object; deferring via storage_orphans"
+            );
+            if record_orphan(
+                &state.db,
+                &row.object_key,
+                row.tenant_id,
+                "delete_failed",
+                &err_str,
+            )
+            .await
+            .is_ok()
+            {
+                let _ = defer_orphan(&state.db, &row.object_key, &err_str).await;
+            }
+            continue;
+        }
+
+        match finalize_deleted_document(&state.db, row.id).await {
+            Ok(true) => {
+                info!(
+                    doc_id = %row.id,
+                    tenant_id = %row.tenant_id,
+                    "pass2: finalized stuck-deleting document"
+                );
+                report.finalized += 1;
+            }
+            Ok(false) => {}
             Err(e) => {
                 warn!(
                     doc_id = %row.id,
                     tenant_id = %row.tenant_id,
-                    err = %e,
-                    "pass2: failed to delete storage object; will retry next run"
+                    error = %e,
+                    "pass2: failed to finalize deleted document"
                 );
-                continue;
             }
-        }
-
-        // Mark the document row as deleted, again through the owner pool.
-        let affected = sqlx::query(
-            "UPDATE documents SET status = 'deleted' \
-              WHERE id = $1 AND status = 'deleting'",
-        )
-        .bind(row.id)
-        .execute(owner)
-        .await
-        .map_err(|e| AppError::Internal(format!("reconciler pass2 update failed: {e}")))?
-        .rows_affected();
-
-        if affected > 0 {
-            info!(
-                doc_id    = %row.id,
-                tenant_id = %row.tenant_id,
-                "pass2: finalized stuck-deleting document"
-            );
-            report.finalized += 1;
         }
     }
 
     Ok(())
 }
 
-// ── Pass 3: deep sweep ───────────────────────────────────────────────────────
+// ── Pass 3: deep sweep (streamed listing + batched object_key index lookup) ─
 
-async fn pass3_deep_sweep(state: &AppState, report: &mut ReconcileReport) -> Result<(), AppError> {
-    let Some(owner) = &state.owner_pool else {
-        warn!("owner_pool not configured; skipping Pass 3 (deep sweep)");
-        return Ok(());
-    };
-
-    let retention_secs = state.config.storage.orphan_retention_secs;
-
-    // List every object under the tenant prefix.
-    let objects = state
+async fn pass3_deep_sweep(
+    state: &AppState,
+    owner_pool: &PgPool,
+    report: &mut ReconcileReport,
+) -> Result<(), AppError> {
+    let retention_secs = state.config.storage.orphan_retention_secs as i64;
+    let mut stream = state
         .storage
-        .list("tenants/")
+        .list_stream("tenants/")
         .await
         .map_err(|e| AppError::Internal(format!("reconciler list failed: {e}")))?;
 
-    for obj in objects {
+    let mut aged_batch: Vec<String> = Vec::with_capacity(PASS3_LOOKUP_BATCH);
+
+    while let Some(item) = stream.next().await {
+        let obj = item.map_err(|e| AppError::Internal(format!("reconciler list failed: {e}")))?;
         report.swept += 1;
 
         // ⚠️  AGE GUARD — this is the ONLY protection against deleting objects
@@ -227,36 +275,54 @@ async fn pass3_deep_sweep(state: &AppState, report: &mut ReconcileReport) -> Res
         // `orphan_retention_secs` ago.  Lowering this value below the maximum
         // expected upload duration WILL cause data loss.  Do not remove this
         // guard without a thorough audit.
-        let age_cutoff = Utc::now() - Duration::seconds(retention_secs as i64);
+        let age_cutoff = Utc::now() - Duration::seconds(retention_secs);
         if obj.last_modified > age_cutoff {
-            // Object is too young; skip regardless of database state.
             continue;
         }
 
-        // Check whether any live document references this key (bypassing RLS
-        // by using the owner pool).
-        let referenced: Option<Uuid> = sqlx::query_scalar(
-            "SELECT id FROM documents \
-              WHERE object_key = $1 AND deleted_at IS NULL \
-              LIMIT 1",
-        )
-        .bind(&obj.key)
-        .fetch_optional(owner)
-        .await
-        .map_err(|e| AppError::Internal(format!("reconciler sweep query failed: {e}")))?;
+        aged_batch.push(obj.key);
+        if aged_batch.len() >= PASS3_LOOKUP_BATCH {
+            flush_pass3_batch(state, owner_pool, &mut aged_batch, report).await?;
+        }
+    }
 
-        if referenced.is_some() {
-            // A live document owns this key; leave it alone.
+    if !aged_batch.is_empty() {
+        flush_pass3_batch(state, owner_pool, &mut aged_batch, report).await?;
+    }
+
+    Ok(())
+}
+
+async fn flush_pass3_batch(
+    state: &AppState,
+    owner_pool: &PgPool,
+    batch: &mut Vec<String>,
+    report: &mut ReconcileReport,
+) -> Result<(), AppError> {
+    let live_keys: Vec<String> = sqlx::query_scalar(
+        "SELECT object_key \
+           FROM public.documents \
+          WHERE object_key = ANY($1) \
+            AND deleted_at IS NULL",
+    )
+    .bind(&*batch)
+    .fetch_all(owner_pool)
+    .await
+    .map_err(|e| AppError::Internal(format!("reconciler sweep query failed: {e}")))?;
+
+    let live_set: HashSet<String> = live_keys.into_iter().collect();
+
+    for key in batch.drain(..) {
+        if live_set.contains(&key) {
             continue;
         }
-
-        // Key is old enough and unreferenced: delete it.
-        match state.storage.delete(&obj.key).await {
+        match state.storage.delete(&key).await {
             Ok(()) => {
-                info!(key = %obj.key, "pass3: removed unreferenced orphan object");
+                info!("pass3: removed unreferenced orphan object");
+                report.deep_deleted += 1;
             }
             Err(e) => {
-                warn!(key = %obj.key, err = %e, "pass3: failed to delete orphan object");
+                warn!(err = %e, "pass3: failed to delete orphan object");
             }
         }
     }
@@ -276,8 +342,10 @@ mod tests {
         assert_eq!(r.retried, 0);
         assert_eq!(r.deleted, 0);
         assert_eq!(r.still_failing, 0);
-        assert_eq!(r.swept, 0);
+        assert_eq!(r.dead_lettered, 0);
         assert_eq!(r.finalized, 0);
+        assert_eq!(r.swept, 0);
+        assert_eq!(r.deep_deleted, 0);
     }
 
     #[test]
@@ -292,7 +360,6 @@ mod tests {
 
     #[test]
     fn max_orphan_attempts_is_reasonable() {
-        // Between 3 and 100 — avoids both "too aggressive" and "retry forever" mistakes.
         assert!((3..=100).contains(&MAX_ORPHAN_ATTEMPTS));
     }
 }

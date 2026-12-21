@@ -182,6 +182,13 @@ impl ContentHash {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OriginalFilename(String);
 
+fn is_bidi_or_separator(c: char) -> bool {
+    matches!(
+        c,
+        '\u{200E}' | '\u{200F}' | '\u{2028}' | '\u{2029}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
 impl OriginalFilename {
     /// Parses a raw multipart filename into a sanitized `OriginalFilename`.
     pub fn parse(raw: &str) -> Result<Self, AppError> {
@@ -191,7 +198,14 @@ impl OriginalFilename {
             .rfind(|s| !s.is_empty())
             .unwrap_or("");
 
-        // 2. Strip control characters.
+        // 2. Reject Unicode Bidi overrides & line/paragraph separators (extension spoofing).
+        if name.chars().any(is_bidi_or_separator) {
+            return Err(AppError::Validation(
+                "filename must not contain bidirectional control characters".into(),
+            ));
+        }
+
+        // 3. Strip control characters.
         let name: String = name.chars().filter(|&c| !c.is_control()).collect();
 
         let name = name.trim();
@@ -246,6 +260,14 @@ impl DocumentTitle {
     /// Parses a caller-supplied title.
     pub fn parse(input: &str) -> Result<Self, AppError> {
         let title = input.trim();
+        if title
+            .chars()
+            .any(|c| c.is_control() || is_bidi_or_separator(c))
+        {
+            return Err(AppError::Validation(
+                "title must not contain control or bidirectional characters".into(),
+            ));
+        }
         let len = title.chars().count();
         if (1..=200).contains(&len) {
             Ok(Self(title.to_owned()))

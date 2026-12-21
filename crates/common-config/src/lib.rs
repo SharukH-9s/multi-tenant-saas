@@ -20,6 +20,11 @@ pub struct AppConfig {
     pub ingestion: IngestionConfig,
     pub search: SearchConfig,
     pub rag: RagConfig,
+    pub rate_limit: RateLimitConfig,
+    pub quota: QuotaConfig,
+    pub cache: CacheConfig,
+    pub telemetry: TelemetryConfig,
+    pub shutdown: ShutdownConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -559,6 +564,303 @@ impl RagConfig {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RateLimitConfig {
+    pub window_secs: u64,
+    pub upload_rpm: u32,
+    pub search_rpm: u32,
+    pub rag_rpm: u32,
+    pub pro_multiplier: u32,
+    pub enterprise_multiplier: u32,
+    /// Percentage of the tenant's configured limit enforced by the in-process
+    /// conservative fallback limiter when Redis is unavailable (default 25%).
+    pub local_fallback_pct: u32,
+    /// Maximum number of `(class, tenant_id)` entries kept in the local fallback map.
+    pub max_local_buckets: usize,
+    /// Base concurrent SSE streams per tenant (`free` plan); scaled for higher plans.
+    pub rag_max_streams_per_tenant: usize,
+}
+
+impl Default for RateLimitConfig {
+    fn default() -> Self {
+        Self {
+            window_secs: 60,
+            upload_rpm: 30,
+            search_rpm: 120,
+            rag_rpm: 60,
+            pro_multiplier: 5,
+            enterprise_multiplier: 20,
+            local_fallback_pct: 25,
+            max_local_buckets: 10_000,
+            rag_max_streams_per_tenant: 4,
+        }
+    }
+}
+
+impl RateLimitConfig {
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if !(1..=3600).contains(&self.window_secs) {
+            return Err(ConfigError::Validation(
+                "rate_limit.window_secs".into(),
+                "must be between 1 and 3600".into(),
+            ));
+        }
+        for (field, val) in [
+            ("rate_limit.upload_rpm", self.upload_rpm),
+            ("rate_limit.search_rpm", self.search_rpm),
+            ("rate_limit.rag_rpm", self.rag_rpm),
+        ] {
+            if val == 0 {
+                return Err(ConfigError::Validation(
+                    field.into(),
+                    "must be greater than 0".into(),
+                ));
+            }
+        }
+        for (field, val) in [
+            ("rate_limit.pro_multiplier", self.pro_multiplier),
+            (
+                "rate_limit.enterprise_multiplier",
+                self.enterprise_multiplier,
+            ),
+        ] {
+            if !(1..=1000).contains(&val) {
+                return Err(ConfigError::Validation(
+                    field.into(),
+                    "must be between 1 and 1000".into(),
+                ));
+            }
+        }
+        if !(1..=100).contains(&self.local_fallback_pct) {
+            return Err(ConfigError::Validation(
+                "rate_limit.local_fallback_pct".into(),
+                "must be between 1 and 100".into(),
+            ));
+        }
+        if !(64..=1_000_000).contains(&self.max_local_buckets) {
+            return Err(ConfigError::Validation(
+                "rate_limit.max_local_buckets".into(),
+                "must be between 64 and 1000000".into(),
+            ));
+        }
+        if !(1..=1000).contains(&self.rag_max_streams_per_tenant) {
+            return Err(ConfigError::Validation(
+                "rate_limit.rag_max_streams_per_tenant".into(),
+                "must be between 1 and 1000".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct QuotaConfig {
+    pub free_max_documents: u64,
+    pub free_max_storage_bytes: u64,
+    pub free_max_monthly_tokens: u64,
+    pub free_max_monthly_usd: f64,
+    pub pro_max_documents: u64,
+    pub pro_max_storage_bytes: u64,
+    pub pro_max_monthly_tokens: u64,
+    pub pro_max_monthly_usd: f64,
+    pub enterprise_max_documents: u64,
+    pub enterprise_max_storage_bytes: u64,
+    pub enterprise_max_monthly_tokens: u64,
+    pub enterprise_max_monthly_usd: f64,
+}
+
+impl Default for QuotaConfig {
+    fn default() -> Self {
+        Self {
+            free_max_documents: 50,
+            free_max_storage_bytes: 100 * 1024 * 1024, // 100 MiB
+            free_max_monthly_tokens: 250_000,
+            free_max_monthly_usd: 0.0,
+            pro_max_documents: 2_000,
+            pro_max_storage_bytes: 5 * 1024 * 1024 * 1024, // 5 GiB
+            pro_max_monthly_tokens: 10_000_000,
+            pro_max_monthly_usd: 0.0,
+            enterprise_max_documents: 50_000,
+            enterprise_max_storage_bytes: 100 * 1024 * 1024 * 1024, // 100 GiB
+            enterprise_max_monthly_tokens: 100_000_000,
+            enterprise_max_monthly_usd: 0.0,
+        }
+    }
+}
+
+impl QuotaConfig {
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        let positive = [
+            ("quota.free_max_documents", self.free_max_documents),
+            ("quota.free_max_storage_bytes", self.free_max_storage_bytes),
+            (
+                "quota.free_max_monthly_tokens",
+                self.free_max_monthly_tokens,
+            ),
+            ("quota.pro_max_documents", self.pro_max_documents),
+            ("quota.pro_max_storage_bytes", self.pro_max_storage_bytes),
+            ("quota.pro_max_monthly_tokens", self.pro_max_monthly_tokens),
+            (
+                "quota.enterprise_max_documents",
+                self.enterprise_max_documents,
+            ),
+            (
+                "quota.enterprise_max_storage_bytes",
+                self.enterprise_max_storage_bytes,
+            ),
+            (
+                "quota.enterprise_max_monthly_tokens",
+                self.enterprise_max_monthly_tokens,
+            ),
+        ];
+        for (field, value) in positive {
+            if value == 0 {
+                return Err(ConfigError::Validation(
+                    field.into(),
+                    "must be greater than 0".into(),
+                ));
+            }
+        }
+        for (field, val) in [
+            ("quota.free_max_monthly_usd", self.free_max_monthly_usd),
+            ("quota.pro_max_monthly_usd", self.pro_max_monthly_usd),
+            (
+                "quota.enterprise_max_monthly_usd",
+                self.enterprise_max_monthly_usd,
+            ),
+        ] {
+            if !val.is_finite() || val < 0.0 {
+                return Err(ConfigError::Validation(
+                    field.into(),
+                    "must be a non-negative finite number".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CacheConfig {
+    pub embedding_enabled: bool,
+    pub embedding_ttl_secs: u64,
+    pub redis_timeout_ms: u64,
+}
+
+impl Default for CacheConfig {
+    fn default() -> Self {
+        Self {
+            embedding_enabled: false,
+            embedding_ttl_secs: 1800,
+            redis_timeout_ms: 100,
+        }
+    }
+}
+
+impl CacheConfig {
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if !(1..=86_400).contains(&self.embedding_ttl_secs) {
+            return Err(ConfigError::Validation(
+                "cache.embedding_ttl_secs".into(),
+                "must be between 1 and 86400".into(),
+            ));
+        }
+        if !(10..=5000).contains(&self.redis_timeout_ms) {
+            return Err(ConfigError::Validation(
+                "cache.redis_timeout_ms".into(),
+                "must be between 10 and 5000".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct TelemetryConfig {
+    pub service_name: String,
+    pub otlp_endpoint: Option<String>,
+    pub metrics_auth_token: Option<String>,
+    pub worker_metrics_port: Option<u16>,
+}
+
+impl fmt::Debug for TelemetryConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TelemetryConfig")
+            .field("service_name", &self.service_name)
+            .field("otlp_endpoint", &self.otlp_endpoint)
+            .field(
+                "metrics_auth_token",
+                &self.metrics_auth_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("worker_metrics_port", &self.worker_metrics_port)
+            .finish()
+    }
+}
+
+impl Default for TelemetryConfig {
+    fn default() -> Self {
+        Self {
+            service_name: "tenant-saas".into(),
+            otlp_endpoint: None,
+            metrics_auth_token: None,
+            worker_metrics_port: None,
+        }
+    }
+}
+
+impl TelemetryConfig {
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.service_name.trim().is_empty() || self.service_name.len() > 128 {
+            return Err(ConfigError::Validation(
+                "telemetry.service_name".into(),
+                "must be 1..=128 characters".into(),
+            ));
+        }
+        if let Some(port) = self.worker_metrics_port {
+            if port == 0 {
+                return Err(ConfigError::Validation(
+                    "telemetry.worker_metrics_port".into(),
+                    "must be between 1 and 65535".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShutdownConfig {
+    pub readiness_drain_secs: u64,
+    pub grace_secs: u64,
+}
+
+impl Default for ShutdownConfig {
+    fn default() -> Self {
+        Self {
+            readiness_drain_secs: 0,
+            grace_secs: 15,
+        }
+    }
+}
+
+impl ShutdownConfig {
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.readiness_drain_secs > 60 {
+            return Err(ConfigError::Validation(
+                "shutdown.readiness_drain_secs".into(),
+                "must be between 0 and 60".into(),
+            ));
+        }
+        if !(1..=300).contains(&self.grace_secs) {
+            return Err(ConfigError::Validation(
+                "shutdown.grace_secs".into(),
+                "must be between 1 and 300".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 impl AppConfig {
     /// Loads configuration from the environment (and an optional `.env` file).
     pub fn load() -> Result<Self, ConfigError> {
@@ -788,6 +1090,144 @@ impl AppConfig {
                     )?,
                 }
             },
+            rate_limit: RateLimitConfig {
+                window_secs: number(&get_env, "TENANT_RATE_LIMIT_WINDOW_SECS", 60u64)?,
+                upload_rpm: number(&get_env, "TENANT_RATE_LIMIT_UPLOAD_RPM", 30u32)?,
+                search_rpm: number(&get_env, "TENANT_RATE_LIMIT_SEARCH_RPM", 120u32)?,
+                rag_rpm: number(&get_env, "TENANT_RATE_LIMIT_RAG_RPM", 60u32)?,
+                pro_multiplier: number(&get_env, "TENANT_RATE_LIMIT_PRO_MULTIPLIER", 5u32)?,
+                enterprise_multiplier: number(
+                    &get_env,
+                    "TENANT_RATE_LIMIT_ENTERPRISE_MULTIPLIER",
+                    20u32,
+                )?,
+                local_fallback_pct: number(
+                    &get_env,
+                    "TENANT_RATE_LIMIT_LOCAL_FALLBACK_PCT",
+                    25u32,
+                )?,
+                max_local_buckets: number(
+                    &get_env,
+                    "TENANT_RATE_LIMIT_MAX_LOCAL_BUCKETS",
+                    10_000usize,
+                )?,
+                rag_max_streams_per_tenant: number(&get_env, "RAG_MAX_STREAMS_PER_TENANT", 4usize)?,
+            },
+            quota: {
+                let d = QuotaConfig::default();
+                QuotaConfig {
+                    free_max_documents: number(
+                        &get_env,
+                        "QUOTA_FREE_MAX_DOCUMENTS",
+                        d.free_max_documents,
+                    )?,
+                    free_max_storage_bytes: number(
+                        &get_env,
+                        "QUOTA_FREE_MAX_STORAGE_BYTES",
+                        d.free_max_storage_bytes,
+                    )?,
+                    free_max_monthly_tokens: number(
+                        &get_env,
+                        "QUOTA_FREE_MAX_MONTHLY_TOKENS",
+                        d.free_max_monthly_tokens,
+                    )?,
+                    free_max_monthly_usd: number(
+                        &get_env,
+                        "QUOTA_FREE_MAX_MONTHLY_USD",
+                        d.free_max_monthly_usd,
+                    )?,
+                    pro_max_documents: number(
+                        &get_env,
+                        "QUOTA_PRO_MAX_DOCUMENTS",
+                        d.pro_max_documents,
+                    )?,
+                    pro_max_storage_bytes: number(
+                        &get_env,
+                        "QUOTA_PRO_MAX_STORAGE_BYTES",
+                        d.pro_max_storage_bytes,
+                    )?,
+                    pro_max_monthly_tokens: number(
+                        &get_env,
+                        "QUOTA_PRO_MAX_MONTHLY_TOKENS",
+                        d.pro_max_monthly_tokens,
+                    )?,
+                    pro_max_monthly_usd: number(
+                        &get_env,
+                        "QUOTA_PRO_MAX_MONTHLY_USD",
+                        d.pro_max_monthly_usd,
+                    )?,
+                    enterprise_max_documents: number(
+                        &get_env,
+                        "QUOTA_ENTERPRISE_MAX_DOCUMENTS",
+                        d.enterprise_max_documents,
+                    )?,
+                    enterprise_max_storage_bytes: number(
+                        &get_env,
+                        "QUOTA_ENTERPRISE_MAX_STORAGE_BYTES",
+                        d.enterprise_max_storage_bytes,
+                    )?,
+                    enterprise_max_monthly_tokens: number(
+                        &get_env,
+                        "QUOTA_ENTERPRISE_MAX_MONTHLY_TOKENS",
+                        d.enterprise_max_monthly_tokens,
+                    )?,
+                    enterprise_max_monthly_usd: number(
+                        &get_env,
+                        "QUOTA_ENTERPRISE_MAX_MONTHLY_USD",
+                        d.enterprise_max_monthly_usd,
+                    )?,
+                }
+            },
+            cache: {
+                let emb_provider = text("EMBEDDING_PROVIDER", "fake");
+                let embedding_enabled = match get_env("CACHE_EMBEDDING_ENABLED") {
+                    None => emb_provider != "fake",
+                    Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                        "true" | "1" | "yes" => true,
+                        "false" | "0" | "no" => false,
+                        _ => {
+                            return Err(ConfigError::Validation(
+                                "CACHE_EMBEDDING_ENABLED".into(),
+                                "must be a boolean ('true'/'false' or '1'/'0')".into(),
+                            ));
+                        }
+                    },
+                };
+                CacheConfig {
+                    embedding_enabled,
+                    embedding_ttl_secs: number(&get_env, "CACHE_EMBEDDING_TTL_SECS", 1800u64)?,
+                    redis_timeout_ms: number(&get_env, "CACHE_REDIS_TIMEOUT_MS", 100u64)?,
+                }
+            },
+            telemetry: TelemetryConfig {
+                service_name: text("OTEL_SERVICE_NAME", "tenant-saas"),
+                otlp_endpoint: get_env("OTEL_EXPORTER_OTLP_ENDPOINT")
+                    .filter(|s| !s.trim().is_empty()),
+                metrics_auth_token: get_env("METRICS_AUTH_TOKEN").filter(|s| !s.trim().is_empty()),
+                worker_metrics_port: match get_env("WORKER_METRICS_PORT")
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    None => None,
+                    Some(raw) => Some(raw.parse::<u16>().map_err(|_| {
+                        ConfigError::Validation(
+                            "WORKER_METRICS_PORT".into(),
+                            "must be a valid port number".into(),
+                        )
+                    })?),
+                },
+            },
+            shutdown: {
+                let app_env = text("APP_ENV", "development");
+                let default_drain = if app_env == "development" { 0u64 } else { 5u64 };
+                ShutdownConfig {
+                    readiness_drain_secs: number(
+                        &get_env,
+                        "SHUTDOWN_READINESS_DRAIN_SECS",
+                        default_drain,
+                    )?,
+                    grace_secs: number(&get_env, "SHUTDOWN_GRACE_SECS", 15u64)?,
+                }
+            },
         };
 
         config.validate()?;
@@ -901,6 +1341,11 @@ impl AppConfig {
         self.ingestion.validate()?;
         self.search.validate()?;
         self.rag.validate(self.search.max_limit)?;
+        self.rate_limit.validate()?;
+        self.quota.validate()?;
+        self.cache.validate()?;
+        self.telemetry.validate()?;
+        self.shutdown.validate()?;
         Ok(())
     }
 }
@@ -1514,6 +1959,87 @@ mod tests {
         env.insert("RAG_MAX_CONTEXT_TOKENS", "100");
         assert!(
             matches!(load(&env), Err(ConfigError::Validation(f, _)) if f == "rag.max_context_tokens")
+        );
+    }
+
+    #[test]
+    fn phase7_defaults_and_overrides_load_correctly() {
+        let cfg = load(&mock_env()).unwrap();
+        assert_eq!(cfg.rate_limit, RateLimitConfig::default());
+        assert_eq!(cfg.quota, QuotaConfig::default());
+        assert_eq!(cfg.cache, CacheConfig::default());
+        assert_eq!(cfg.telemetry, TelemetryConfig::default());
+        assert_eq!(cfg.shutdown, ShutdownConfig::default());
+        assert!(!cfg.cache.embedding_enabled);
+
+        let mut env = mock_env();
+        env.insert("APP_ENV", "production");
+        env.insert("EMBEDDING_PROVIDER", "openai");
+        env.insert("EMBEDDING_API_KEY", "sk-test");
+        env.insert("TENANT_RATE_LIMIT_UPLOAD_RPM", "15");
+        env.insert("TENANT_RATE_LIMIT_LOCAL_FALLBACK_PCT", "30");
+        env.insert("RAG_MAX_STREAMS_PER_TENANT", "6");
+        env.insert("QUOTA_FREE_MAX_DOCUMENTS", "10");
+        env.insert("QUOTA_FREE_MAX_MONTHLY_USD", "25.5");
+        env.insert("CACHE_EMBEDDING_TTL_SECS", "900");
+        env.insert("OTEL_EXPORTER_OTLP_ENDPOINT", "http://localhost:4317");
+        env.insert("METRICS_AUTH_TOKEN", "secret-scrape-token");
+        env.insert("WORKER_METRICS_PORT", "9091");
+        env.insert("SHUTDOWN_GRACE_SECS", "20");
+
+        let cfg = load(&env).unwrap();
+        assert!(cfg.cache.embedding_enabled);
+        assert_eq!(cfg.cache.embedding_ttl_secs, 900);
+        assert_eq!(cfg.rate_limit.upload_rpm, 15);
+        assert_eq!(cfg.rate_limit.local_fallback_pct, 30);
+        assert_eq!(cfg.rate_limit.rag_max_streams_per_tenant, 6);
+        assert_eq!(cfg.quota.free_max_documents, 10);
+        assert!((cfg.quota.free_max_monthly_usd - 25.5).abs() < 1e-9);
+        assert_eq!(cfg.shutdown.readiness_drain_secs, 5);
+        assert_eq!(cfg.shutdown.grace_secs, 20);
+        assert_eq!(cfg.telemetry.worker_metrics_port, Some(9091));
+
+        let debug = format!("{:?}", cfg.telemetry);
+        assert!(debug.contains("[REDACTED]"), "{debug}");
+        assert!(!debug.contains("secret-scrape-token"), "{debug}");
+    }
+
+    #[test]
+    fn phase7_validation_rejects_bad_values() {
+        let mut env = mock_env();
+        env.insert("TENANT_RATE_LIMIT_LOCAL_FALLBACK_PCT", "0");
+        assert!(
+            matches!(load(&env), Err(ConfigError::Validation(f, _)) if f == "rate_limit.local_fallback_pct")
+        );
+
+        let mut env = mock_env();
+        env.insert("QUOTA_FREE_MAX_DOCUMENTS", "0");
+        assert!(
+            matches!(load(&env), Err(ConfigError::Validation(f, _)) if f == "quota.free_max_documents")
+        );
+
+        let mut env = mock_env();
+        env.insert("QUOTA_FREE_MAX_MONTHLY_USD", "-1.0");
+        assert!(
+            matches!(load(&env), Err(ConfigError::Validation(f, _)) if f == "quota.free_max_monthly_usd")
+        );
+
+        let mut env = mock_env();
+        env.insert("CACHE_EMBEDDING_ENABLED", "maybe");
+        assert!(
+            matches!(load(&env), Err(ConfigError::Validation(f, _)) if f == "CACHE_EMBEDDING_ENABLED")
+        );
+
+        let mut env = mock_env();
+        env.insert("SHUTDOWN_GRACE_SECS", "0");
+        assert!(
+            matches!(load(&env), Err(ConfigError::Validation(f, _)) if f == "shutdown.grace_secs")
+        );
+
+        let mut env = mock_env();
+        env.insert("WORKER_METRICS_PORT", "0");
+        assert!(
+            matches!(load(&env), Err(ConfigError::Validation(f, _)) if f == "telemetry.worker_metrics_port")
         );
     }
 }

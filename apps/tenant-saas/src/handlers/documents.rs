@@ -6,38 +6,34 @@
 use axum::{
     extract::{DefaultBodyLimit, FromRequest, Multipart, Path, Query, Request, State},
     http::StatusCode,
-    response::IntoResponse,
+    response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
 };
-use bytes::Bytes;
 use chrono::{DateTime, Utc};
+use common_auth::Permission;
 use common_errors::AppError;
 use serde::{Deserialize, Serialize};
-use tower::ServiceBuilder;
-use tower_http::timeout::TimeoutLayer;
 use uuid::Uuid;
 
 use crate::{
     app_state::AppState,
-    auth::extractors::TenantCtx,
-    domain::document::{DocumentTitle, OriginalFilename, SupportedFormat},
+    auth::{client_ip::RequestAuditMeta, extractors::TenantCtx},
+    domain::document::{DocumentStatus, DocumentTitle, OriginalFilename, SupportedFormat},
     repositories::document_repo::{Cursor, DocumentRow},
-    services::document_service::{self, IncomingUpload, ListQuery},
+    services::{
+        document_service::{self, ListQuery, StagedUpload},
+        rate_limiter::{with_rate_limit_headers, RateLimitClass},
+    },
 };
-
-use std::time::Duration;
-
-/// Upload route timeout: 120s overrides the global 30s.
-/// A 20 MiB upload on a slow connection legitimately takes longer than 30s.
-/// The global `TimeoutLayer` is a known envelope gap — it returns a bare 408
-/// without the JSON error envelope.  This route-local layer prevents that
-/// for uploads.
-const UPLOAD_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// 1 MiB headroom above `max_upload_bytes` for multipart overhead (boundary,
 /// headers, `title` field).
 const BODY_LIMIT_HEADROOM: u64 = 1_048_576;
+
+/// Bounds the `title` multipart part so a malicious client cannot force a
+/// multi-megabyte allocation in RAM before `DocumentTitle::parse` runs.
+const MAX_TITLE_FIELD_BYTES: usize = 4096;
 
 /// Extractor that enforces validation checks 1 and 2 before parsing the body:
 ///
@@ -55,7 +51,8 @@ impl FromRequest<AppState> for MultipartUpload {
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
 
-        if !content_type.starts_with("multipart/form-data") {
+        let essence = content_type.split(';').next().unwrap_or("").trim();
+        if !essence.eq_ignore_ascii_case("multipart/form-data") {
             return Err(AppError::UnsupportedMediaType {
                 accepted: "multipart/form-data",
             });
@@ -89,17 +86,11 @@ impl FromRequest<AppState> for MultipartUpload {
 pub fn router(state: &AppState) -> Router<AppState> {
     let max_upload = state.config.storage.max_upload_bytes;
 
-    // Route-local layers for the upload endpoint only.
-    let upload_route = post(upload_document).layer(
-        ServiceBuilder::new()
-            .layer(DefaultBodyLimit::max(
-                (max_upload + BODY_LIMIT_HEADROOM) as usize,
-            ))
-            .layer(TimeoutLayer::with_status_code(
-                StatusCode::REQUEST_TIMEOUT,
-                UPLOAD_TIMEOUT,
-            )),
-    );
+    // Route-local body limit for the upload endpoint (timeout is handled by
+    // `middleware::enforce_route_timeout` at 120 s with the JSON error envelope).
+    let upload_route = post(upload_document).layer(DefaultBodyLimit::max(
+        (max_upload + BODY_LIMIT_HEADROOM) as usize,
+    ));
 
     Router::new()
         .route("/documents", upload_route.get(list_documents))
@@ -158,6 +149,18 @@ fn default_limit() -> i64 {
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
+impl From<DocumentRow> for DocumentStatusResponse {
+    fn from(row: DocumentRow) -> Self {
+        Self {
+            id: row.id,
+            status: row.status,
+            chunk_count: row.chunk_count,
+            failure_code: row.failure_code,
+            updated_at: row.updated_at,
+        }
+    }
+}
+
 fn doc_response(row: DocumentRow) -> DocumentResponse {
     DocumentResponse {
         id: row.id,
@@ -188,95 +191,151 @@ fn multipart_err(e: axum::extract::multipart::MultipartError) -> AppError {
 
 // ── Handlers ─────────────────────────────────────────────────────────────────
 
-/// `POST /documents` — multipart upload.
+/// `POST /documents` — single-pass streaming multipart upload.
 ///
 /// Returns **202** for a new document, **200** for a duplicate.
 ///
-/// The multipart loop:
-/// 1. `title` goes through `field.text()`, bounded by the route body limit.
-/// 2. `file` records the filename, parses the format, then collects chunks.
-/// 3. Unknown field names are skipped.
-/// 4. A second `file` field returns 422.
+/// Streams incoming `file` chunks directly through `UploadValidator` into
+/// `ObjectWriter` without buffering the whole file in RAM.
 async fn upload_document(
     State(state): State<AppState>,
     TenantCtx(ctx): TenantCtx,
+    RequestAuditMeta(meta): RequestAuditMeta,
     MultipartUpload(mut multipart): MultipartUpload,
-) -> Result<impl IntoResponse, AppError> {
-    let mut title_text: Option<String> = None;
-    let mut file_data: Option<(String, SupportedFormat, Vec<Bytes>)> = None;
-
-    while let Some(mut field) = multipart.next_field().await.map_err(multipart_err)? {
-        let field_name = field.name().unwrap_or("").to_owned();
-
-        match field_name.as_str() {
-            "title" => {
-                let text = field.text().await.map_err(multipart_err)?;
-                title_text = Some(text);
-            }
-            "file" => {
-                // A second `file` field is 422.
-                if file_data.is_some() {
-                    return Err(AppError::Validation("only one file part is allowed".into()));
-                }
-
-                // Extract and validate the filename.
-                let raw_filename = field
-                    .file_name()
-                    .map(|s| s.to_owned())
-                    .ok_or_else(|| AppError::Validation("file part must have a filename".into()))?;
-
-                let filename = OriginalFilename::parse(&raw_filename)?;
-                let ext = filename.extension().ok_or_else(|| {
-                    AppError::Validation("filename must have an extension".into())
-                })?;
-                let format = SupportedFormat::from_extension(ext)?;
-
-                // Collect chunks from the multipart field.
-                let mut chunks = Vec::new();
-                while let Some(chunk) = field.chunk().await.map_err(multipart_err)? {
-                    chunks.push(chunk);
-                }
-
-                file_data = Some((filename.as_str().to_owned(), format, chunks));
-            }
-            _ => {
-                // Unknown field — skip without reading.
-                // (Calling .text() or .chunk() would consume the body.)
-            }
-        }
+) -> Response {
+    if let Err(err) = ctx.require(Permission::DocumentsUpload) {
+        return err.into_response();
     }
 
-    // Require exactly one `file` part.
-    let (original_filename, format, chunks) =
-        file_data.ok_or_else(|| AppError::Validation("a 'file' part is required".into()))?;
+    let rl = match state
+        .rate_limiter
+        .check_tenant(RateLimitClass::Upload, ctx.tenant_id(), ctx.plan)
+        .await
+    {
+        Ok(info) => info,
+        Err(rej) => return rej.into_response(),
+    };
+
+    let _upload_permit = match state.upload_slots.clone().try_acquire_owned() {
+        Ok(permit) => permit,
+        Err(_) => {
+            return with_rate_limit_headers(
+                rl,
+                Err::<StatusCode, AppError>(AppError::TooManyRequests {
+                    retry_after_secs: 5,
+                }),
+            );
+        }
+    };
+
+    let mut title_parsed: Option<DocumentTitle> = None;
+    let mut staged: Option<(OriginalFilename, StagedUpload)> = None;
+
+    let parse_result: Result<(), AppError> = async {
+        while let Some(mut field) = multipart.next_field().await.map_err(multipart_err)? {
+            let field_name = field.name().unwrap_or("").to_owned();
+
+            match field_name.as_str() {
+                "title" => {
+                    if title_parsed.is_some() {
+                        return Err(AppError::Validation(
+                            "only one title part is allowed".into(),
+                        ));
+                    }
+                    let mut buf = Vec::new();
+                    while let Some(chunk) = field.chunk().await.map_err(multipart_err)? {
+                        if buf.len() + chunk.len() > MAX_TITLE_FIELD_BYTES {
+                            return Err(AppError::Validation(
+                                "title field exceeds maximum allowed length".into(),
+                            ));
+                        }
+                        buf.extend_from_slice(&chunk);
+                    }
+                    let text = String::from_utf8(buf).map_err(|_| {
+                        AppError::Validation("title field must be valid UTF-8".into())
+                    })?;
+                    title_parsed = Some(DocumentTitle::parse(&text)?);
+                }
+                "file" => {
+                    // A second `file` field is 422.
+                    if staged.is_some() {
+                        return Err(AppError::Validation("only one file part is allowed".into()));
+                    }
+
+                    // Extract and validate the filename.
+                    let raw_filename =
+                        field.file_name().map(|s| s.to_owned()).ok_or_else(|| {
+                            AppError::Validation("file part must have a filename".into())
+                        })?;
+
+                    let filename = OriginalFilename::parse(&raw_filename)?;
+                    let ext = filename.extension().ok_or_else(|| {
+                        AppError::Validation("filename must have an extension".into())
+                    })?;
+                    let format = SupportedFormat::from_extension(ext)?;
+
+                    let mut streamer =
+                        document_service::begin_upload_stream(&state, &ctx, format).await?;
+
+                    loop {
+                        match field.chunk().await {
+                            Ok(Some(chunk)) => streamer.push_chunk(chunk).await?,
+                            Ok(None) => break,
+                            Err(e) => {
+                                streamer.abort().await;
+                                return Err(multipart_err(e));
+                            }
+                        }
+                    }
+
+                    let uploaded = streamer.finish().await?;
+                    staged = Some((filename, uploaded));
+                }
+                _ => {
+                    // Unknown field — skip without reading.
+                }
+            }
+        }
+        Ok(())
+    }
+    .await;
+
+    if let Err(err) = parse_result {
+        if let Some((_, uploaded)) = staged.take() {
+            uploaded.discard("insert_failed").await;
+        }
+        return with_rate_limit_headers(rl, Err::<StatusCode, AppError>(err));
+    }
+
+    let Some((original_filename, uploaded)) = staged.take() else {
+        return with_rate_limit_headers(
+            rl,
+            Err::<StatusCode, AppError>(AppError::Validation("a 'file' part is required".into())),
+        );
+    };
 
     // Derive title: explicit title or fall back to filename stem.
-    let filename_for_title =
-        OriginalFilename::parse(&original_filename).expect("already validated");
-    let title = match title_text {
-        Some(ref t) => DocumentTitle::parse(t)?,
-        None => DocumentTitle::from_filename(&filename_for_title),
-    };
+    let title = title_parsed.unwrap_or_else(|| DocumentTitle::from_filename(&original_filename));
 
-    let result = document_service::upload(
+    let res = document_service::finalize_upload(
         &state,
         &ctx,
-        IncomingUpload {
-            title: title.into_string(),
-            original_filename,
-            format,
-            chunks,
-        },
+        uploaded,
+        title.into_string(),
+        original_filename.as_str().to_owned(),
+        &meta,
     )
-    .await?;
+    .await
+    .map(|result| {
+        let status_code = if result.deduplicated {
+            StatusCode::OK
+        } else {
+            StatusCode::ACCEPTED
+        };
+        (status_code, Json(doc_response(result.document)))
+    });
 
-    let status_code = if result.deduplicated {
-        StatusCode::OK
-    } else {
-        StatusCode::ACCEPTED
-    };
-
-    Ok((status_code, Json(doc_response(result.document))))
+    with_rate_limit_headers(rl, res)
 }
 
 /// `GET /documents` — keyset-paginated list, newest first.
@@ -289,8 +348,25 @@ async fn list_documents(
 
     let cursor = match (query.after_created_at, query.after_id) {
         (Some(ts), Some(id)) => Some(Cursor { created_at: ts, id }),
-        _ => None,
+        (None, None) => None,
+        _ => {
+            return Err(AppError::Validation(
+                "after_created_at and after_id must both be provided together".into(),
+            ));
+        }
     };
+
+    if let Some(ref st) = query.status {
+        let allowed = st
+            .parse::<DocumentStatus>()
+            .ok()
+            .is_some_and(|s| !matches!(s, DocumentStatus::Deleting | DocumentStatus::Deleted));
+        if !allowed {
+            return Err(AppError::Validation(format!(
+                "invalid status filter '{st}'"
+            )));
+        }
+    }
 
     let rows = document_service::list(
         &state,
@@ -323,13 +399,7 @@ async fn get_status(
     Path((_tenant_id, document_id)): Path<(Uuid, Uuid)>,
 ) -> Result<Json<DocumentStatusResponse>, AppError> {
     let row = document_service::get(&state, &ctx, document_id).await?;
-    Ok(Json(DocumentStatusResponse {
-        id: row.id,
-        status: row.status,
-        chunk_count: row.chunk_count,
-        failure_code: row.failure_code,
-        updated_at: row.updated_at,
-    }))
+    Ok(Json(row.into()))
 }
 
 /// `POST /documents/{document_id}/retry` — re-queue a failed document.
@@ -339,27 +409,42 @@ async fn get_status(
 async fn retry_document(
     State(state): State<AppState>,
     TenantCtx(ctx): TenantCtx,
+    RequestAuditMeta(meta): RequestAuditMeta,
     Path((_tenant_id, document_id)): Path<(Uuid, Uuid)>,
-) -> Result<impl IntoResponse, AppError> {
-    let row = document_service::retry(&state, &ctx, document_id).await?;
-    Ok((
-        StatusCode::ACCEPTED,
-        Json(DocumentStatusResponse {
-            id: row.id,
-            status: row.status,
-            chunk_count: row.chunk_count,
-            failure_code: row.failure_code,
-            updated_at: row.updated_at,
-        }),
-    ))
+) -> Response {
+    if !ctx.has(Permission::DocumentsDeleteAny) {
+        if let Err(err) = ctx.require(Permission::DocumentsUpload) {
+            return err.into_response();
+        }
+    }
+
+    let rl = match state
+        .rate_limiter
+        .check_tenant(RateLimitClass::Upload, ctx.tenant_id(), ctx.plan)
+        .await
+    {
+        Ok(info) => info,
+        Err(rej) => return rej.into_response(),
+    };
+
+    let res = document_service::retry(&state, &ctx, document_id, &meta)
+        .await
+        .map(|row| {
+            (
+                StatusCode::ACCEPTED,
+                Json(DocumentStatusResponse::from(row)),
+            )
+        });
+    with_rate_limit_headers(rl, res)
 }
 
 /// `DELETE /documents/{document_id}` — soft-delete + storage cleanup.
 async fn delete_document(
     State(state): State<AppState>,
     TenantCtx(ctx): TenantCtx,
+    RequestAuditMeta(meta): RequestAuditMeta,
     Path((_tenant_id, document_id)): Path<(Uuid, Uuid)>,
 ) -> Result<impl IntoResponse, AppError> {
-    document_service::delete(&state, &ctx, document_id).await?;
+    document_service::delete(&state, &ctx, document_id, &meta).await?;
     Ok(StatusCode::NO_CONTENT)
 }

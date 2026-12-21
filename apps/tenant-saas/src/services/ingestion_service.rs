@@ -27,17 +27,26 @@ use tokio::sync::Semaphore;
 use tracing::{info, warn};
 
 use crate::{
-    ai::{embed_in_batches, EmbeddingError},
+    ai::{embed_in_batches, BatchEmbedOutcome, EmbeddingError},
     app_state::AppState,
-    domain::ingestion::{retry_delay, FailureCode, FailureKind},
+    domain::{
+        ingestion::{retry_delay, FailureCode, FailureKind},
+        rag::{estimate_cost_usd, format_cost_numeric, RagOperation, RagOutcome},
+    },
     ingestion::{
         chunker::{Chunk, ChunkError, Chunker, ChunkerConfig, EMBEDDING_VERSION},
-        parser::{parse, ParseError, ParseLimits, ParsedDocument},
+        parser::{
+            parse, parse_pdf_isolated, resolve_pdf_worker_exe, IsolatedParseError, ParseError,
+            ParseLimits, ParsedDocument,
+        },
     },
     repositories::{
         chunk_repo::NewChunk,
         ingestion_repo::{self, ClaimResult, ClaimedJob},
+        tenant_repo,
+        usage_repo::{self, NewUsageRecord},
     },
+    services::check_monthly_ai_quota_in_tx,
 };
 
 pub struct IngestionDeps {
@@ -146,9 +155,26 @@ fn log_step(step: &str, started: Instant) {
 pub async fn process(deps: &IngestionDeps, event: &IngestionEvent) -> ProcessOutcome {
     let started = Instant::now();
     let outcome = run(deps, event).await;
+    let elapsed = started.elapsed();
+    let outcome_label = match &outcome {
+        ProcessOutcome::Succeeded { chunks } => {
+            metrics::counter!("ingestion_chunks_created_total").increment(*chunks as u64);
+            "succeeded"
+        }
+        ProcessOutcome::RetryScheduled { .. } => "retry_scheduled",
+        ProcessOutcome::Failed { .. } => "failed",
+        ProcessOutcome::Cancelled => "cancelled",
+        ProcessOutcome::Skipped => "skipped",
+        ProcessOutcome::Superseded => "superseded",
+        ProcessOutcome::Poison => "poison",
+        ProcessOutcome::Unavailable => "unavailable",
+    };
+    metrics::counter!("ingestion_jobs_processed_total", "outcome" => outcome_label).increment(1);
+    metrics::histogram!("ingestion_job_duration_seconds", "outcome" => outcome_label)
+        .record(elapsed.as_secs_f64());
     info!(
         outcome = ?outcome,
-        duration_ms = started.elapsed().as_millis() as u64,
+        duration_ms = elapsed.as_millis() as u64,
         "ingestion job processed"
     );
     outcome
@@ -177,8 +203,8 @@ async fn run_pipeline(deps: &IngestionDeps, claimed: &ClaimedJob) -> Result<usiz
     let bytes = download(deps, claimed).await?;
     let document = parse_document(deps, claimed, bytes).await?;
     let chunks = chunk_document(deps, document).await?;
-    let vectors = embed(deps, claimed, &chunks).await?;
-    persist(deps, claimed, &chunks, &vectors).await?;
+    let embedded = embed(deps, claimed, &chunks).await?;
+    persist(deps, claimed, &chunks, &embedded).await?;
     Ok(chunks.len())
 }
 
@@ -294,33 +320,59 @@ async fn parse_document(
 ) -> Result<ParsedDocument, Stop> {
     let started = Instant::now();
     let cfg = &deps.state.config.ingestion;
+    let parse_timeout = Duration::from_secs(cfg.parse_timeout_secs);
 
-    let permit = deps
-        .parse_slots
-        .clone()
-        .acquire_owned()
+    let permit = tokio::time::timeout(parse_timeout, deps.parse_slots.clone().acquire_owned())
         .await
+        .map_err(|_| {
+            failed(
+                FailureCode::ParseTimeout,
+                "timed out waiting for parse slot",
+            )
+        })?
         .map_err(|_| Stop::Unavailable)?;
 
     let limits = ParseLimits {
         max_pdf_pages: cfg.max_pdf_pages,
         max_chars: cfg.max_extracted_chars,
     };
+
+    if claimed.mime_type == "application/pdf" {
+        if let Some(worker_exe) = resolve_pdf_worker_exe() {
+            let _permit = permit;
+            let doc = parse_pdf_isolated(&worker_exe, &bytes, &limits, parse_timeout)
+                .await
+                .map_err(|err| match err {
+                    IsolatedParseError::Timeout => {
+                        failed(FailureCode::ParseTimeout, "parse timed out")
+                    }
+                    IsolatedParseError::Parse(pe) => parse_failure(pe),
+                    IsolatedParseError::Subprocess(why) => {
+                        warn!(error = %why, "isolated pdf parser error");
+                        failed(
+                            FailureCode::ParseFailed,
+                            "corrupt document: pdf parse error",
+                        )
+                    }
+                })?;
+            log_step("parse", started);
+            return Ok(doc);
+        }
+    }
+
     let mime = claimed.mime_type.clone();
     let handle = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         parse(&bytes, &mime, &limits)
     });
-
-    let document =
-        match tokio::time::timeout(Duration::from_secs(cfg.parse_timeout_secs), handle).await {
-            Err(_) => return Err(failed(FailureCode::ParseTimeout, "parse timed out")),
-            Ok(Err(join)) if join.is_panic() => {
-                return Err(failed(FailureCode::ParseFailed, "parser panic"))
-            }
-            Ok(Err(_)) => return Err(failed(FailureCode::Internal, "parser task cancelled")),
-            Ok(Ok(result)) => result.map_err(parse_failure)?,
-        };
+    let document = match tokio::time::timeout(parse_timeout, handle).await {
+        Err(_) => return Err(failed(FailureCode::ParseTimeout, "parse timed out")),
+        Ok(Err(join)) if join.is_panic() => {
+            return Err(failed(FailureCode::ParseFailed, "parser panic"))
+        }
+        Ok(Err(_)) => return Err(failed(FailureCode::Internal, "parser task cancelled")),
+        Ok(Ok(result)) => result.map_err(parse_failure)?,
+    };
 
     log_step("parse", started);
     Ok(document)
@@ -335,6 +387,10 @@ fn parse_failure(e: ParseError) -> Stop {
         ParseError::TooLarge => failed(
             FailureCode::DocumentTooLarge,
             "document text exceeds character limit",
+        ),
+        ParseError::TooManyPages => failed(
+            FailureCode::DocumentTooLarge,
+            "pdf exceeds maximum page count",
         ),
         ParseError::Empty => failed(FailureCode::DocumentEmpty, "document text is empty"),
         ParseError::Corrupt(why) => {
@@ -380,14 +436,84 @@ async fn chunk_document(
 // Step 5: embed (no tx, lease extended after every batch)
 // ---------------------------------------------------------------------------
 
+struct EmbedStageResult {
+    vectors: Vec<Vec<f32>>,
+    prompt_tokens: u64,
+    duration_ms: u64,
+}
+
+async fn check_pre_embed_quota(deps: &IngestionDeps, claimed: &ClaimedJob) -> Result<(), Stop> {
+    let mut tx = begin_system_tenant_tx(&deps.state.db, claimed.tenant_id)
+        .await
+        .map_err(|e| {
+            warn!(error = %e, "database unavailable for pre-embed quota check");
+            Stop::Unavailable
+        })?;
+
+    let plan = match tenant_repo::get_plan_in_tx(&mut tx, claimed.tenant_id).await {
+        Ok(p) => p,
+        Err(AppError::NotFound) => {
+            let _ = tx.rollback().await;
+            return Err(Stop::Superseded);
+        }
+        Err(e) => {
+            warn!(error = %e, "database error reading tenant plan for quota");
+            let _ = tx.rollback().await;
+            return Err(Stop::Unavailable);
+        }
+    };
+
+    let quota_res = match check_monthly_ai_quota_in_tx(
+        &mut tx,
+        claimed.tenant_id,
+        plan,
+        &deps.state.config.quota,
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(e) => {
+            warn!(error = %e, "database error reading monthly usage totals");
+            let _ = tx.rollback().await;
+            return Err(Stop::Unavailable);
+        }
+    };
+
+    tx.commit().await.map_err(|e| {
+        warn!(error = %e, "commit failed on pre-embed quota read");
+        Stop::Unavailable
+    })?;
+
+    quota_res.map_err(|(_, message)| failed(FailureCode::QuotaExceeded, message))
+}
+
 async fn embed(
     deps: &IngestionDeps,
     claimed: &ClaimedJob,
     chunks: &[Chunk],
-) -> Result<Vec<Vec<f32>>, Stop> {
+) -> Result<EmbedStageResult, Stop> {
+    check_pre_embed_quota(deps, claimed).await?;
+
+    let provider = deps.state.embedder.provider_name();
+    let model = deps.state.embedder.model().to_owned();
+    if deps.state.embedding_breaker.is_open() {
+        metrics::counter!(
+            "ai_embed_requests_total",
+            "provider" => provider,
+            "model" => model,
+            "outcome" => "circuit_open",
+        )
+        .increment(1);
+        return Err(Stop::Failed {
+            code: FailureCode::EmbeddingUnavailable,
+            detail: "embedding circuit breaker open".into(),
+            retry_after: Some(Duration::from_secs(15)),
+        });
+    }
+
     let started = Instant::now();
     let cfg = &deps.state.config.ingestion;
-    let texts: Vec<String> = chunks.iter().map(|c| c.content.clone()).collect();
+    let texts: Vec<&str> = chunks.iter().map(|c| c.content.as_str()).collect();
 
     // Stop only when the lease is definitely gone (`Ok(false)`). A database
     // error here is not a reason to throw away paid-for embeddings: `complete`
@@ -406,30 +532,106 @@ async fn embed(
         )
     };
 
-    let vectors = embed_in_batches(
+    let res = embed_in_batches(
         deps.state.embedder.as_ref(),
         &texts,
         cfg.embedding_batch,
         still_ours,
     )
-    .await
-    .map_err(|e| match e {
-        EmbeddingError::Transient { retry_after, .. } => Stop::Failed {
-            code: FailureCode::EmbeddingUnavailable,
-            detail: "embedding failed".into(),
-            retry_after,
-        },
-        EmbeddingError::Permanent { .. } => {
-            failed(FailureCode::EmbeddingRejected, "embedding failed")
-        }
-        EmbeddingError::InvalidResponse { .. } => {
-            failed(FailureCode::EmbeddingInvalid, "embedding failed")
-        }
-    })?
-    .ok_or(Stop::Superseded)?;
+    .await;
 
-    log_step("embed", started);
-    Ok(vectors)
+    let elapsed = started.elapsed();
+    let duration_ms = elapsed.as_millis() as u64;
+    metrics::histogram!(
+        "ai_embed_duration_seconds",
+        "provider" => provider,
+        "model" => model.clone(),
+    )
+    .record(elapsed.as_secs_f64());
+
+    match res {
+        Ok(BatchEmbedOutcome::Complete(out)) => {
+            deps.state.embedding_breaker.record_success();
+            metrics::counter!(
+                "ai_embed_requests_total",
+                "provider" => provider,
+                "model" => model,
+                "outcome" => "succeeded",
+            )
+            .increment(1);
+            log_step("embed", started);
+            Ok(EmbedStageResult {
+                vectors: out.vectors,
+                prompt_tokens: out.prompt_tokens,
+                duration_ms,
+            })
+        }
+        Ok(BatchEmbedOutcome::Stopped { prompt_tokens }) => {
+            metrics::counter!(
+                "ai_embed_requests_total",
+                "provider" => provider,
+                "model" => model,
+                "outcome" => "superseded",
+            )
+            .increment(1);
+            if prompt_tokens > 0 {
+                record_partial_usage_best_effort(
+                    deps,
+                    claimed,
+                    RagOutcome::Cancelled,
+                    prompt_tokens,
+                    duration_ms,
+                )
+                .await;
+            }
+            Err(Stop::Superseded)
+        }
+        Err(err) => {
+            let outcome_label = match &err.error {
+                EmbeddingError::Transient { .. } => {
+                    deps.state.embedding_breaker.record_failure();
+                    "transient_error"
+                }
+                EmbeddingError::InvalidResponse { .. } => {
+                    deps.state.embedding_breaker.record_failure();
+                    "invalid_vector"
+                }
+                EmbeddingError::Permanent { .. } => "permanent_error",
+            };
+            metrics::counter!(
+                "ai_embed_requests_total",
+                "provider" => provider,
+                "model" => model,
+                "outcome" => outcome_label,
+            )
+            .increment(1);
+
+            if err.prompt_tokens_spent > 0 {
+                record_partial_usage_best_effort(
+                    deps,
+                    claimed,
+                    RagOutcome::Failed,
+                    err.prompt_tokens_spent,
+                    duration_ms,
+                )
+                .await;
+            }
+
+            Err(match err.error {
+                EmbeddingError::Transient { retry_after, .. } => Stop::Failed {
+                    code: FailureCode::EmbeddingUnavailable,
+                    detail: "embedding failed".into(),
+                    retry_after,
+                },
+                EmbeddingError::Permanent { .. } => {
+                    failed(FailureCode::EmbeddingRejected, "embedding failed")
+                }
+                EmbeddingError::InvalidResponse { .. } => {
+                    failed(FailureCode::EmbeddingInvalid, "embedding failed")
+                }
+            })
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -440,13 +642,13 @@ async fn persist(
     deps: &IngestionDeps,
     claimed: &ClaimedJob,
     chunks: &[Chunk],
-    vectors: &[Vec<f32>],
+    embedded: &EmbedStageResult,
 ) -> Result<(), Stop> {
     let started = Instant::now();
 
     let new_chunks: Vec<NewChunk<'_>> = chunks
         .iter()
-        .zip(vectors)
+        .zip(&embedded.vectors)
         .map(|(chunk, embedding)| NewChunk {
             index: chunk.index as i32,
             content: &chunk.content,
@@ -456,6 +658,8 @@ async fn persist(
                 "page_start": chunk.page_start,
                 "page_end": chunk.page_end,
                 "heading": chunk.heading,
+                "heading_path": chunk.heading_path,
+                "section_chunk_index": chunk.section_chunk_index,
             }),
         })
         .collect();
@@ -467,53 +671,50 @@ async fn persist(
             Stop::Unavailable
         })?;
 
-    let chunk_target = match crate::repositories::tenant_repo::acquire_chunk_write_target(
-        &mut tx,
-        claimed.tenant_id,
-    )
-    .await
-    {
-        Ok(crate::repositories::tenant_repo::ChunkWriteTarget::Ready(target)) => target,
-        Ok(crate::repositories::tenant_repo::ChunkWriteTarget::Fenced) => {
-            warn!(
-                tenant_id = %claimed.tenant_id,
-                "tenant is promotion-fenced; deferring chunk persistence"
-            );
-            let _ = tx.rollback().await;
-            return Err(Stop::Unavailable);
-        }
-        Err(AppError::NotFound) => {
-            warn!(
-                tenant_id = %claimed.tenant_id,
-                "tenant no longer exists; ingestion job superseded"
-            );
-            let _ = tx.rollback().await;
-            return Err(Stop::Superseded);
-        }
-        Err(AppError::Internal(detail)) => {
-            warn!(
-                tenant_id = %claimed.tenant_id,
-                error = %detail,
-                "invalid dedicated schema invariant in database"
-            );
-            let _ = tx.rollback().await;
-            return Err(failed(
-                FailureCode::Internal,
-                format!("invalid dedicated schema invariant: {detail}"),
-            ));
-        }
-        Err(e) => {
-            warn!(error = %e, "database unavailable for dedicated schema resolution");
-            let _ = tx.rollback().await;
-            return Err(Stop::Unavailable);
-        }
-    };
+    let chunk_target =
+        match tenant_repo::acquire_chunk_write_target(&mut tx, claimed.tenant_id).await {
+            Ok(tenant_repo::ChunkWriteTarget::Ready(target)) => target,
+            Ok(tenant_repo::ChunkWriteTarget::Fenced) => {
+                warn!(
+                    tenant_id = %claimed.tenant_id,
+                    "tenant is promotion-fenced; deferring chunk persistence"
+                );
+                let _ = tx.rollback().await;
+                return Err(Stop::Unavailable);
+            }
+            Err(AppError::NotFound) => {
+                warn!(
+                    tenant_id = %claimed.tenant_id,
+                    "tenant no longer exists; ingestion job superseded"
+                );
+                let _ = tx.rollback().await;
+                return Err(Stop::Superseded);
+            }
+            Err(AppError::Internal(detail)) => {
+                warn!(
+                    tenant_id = %claimed.tenant_id,
+                    error = %detail,
+                    "invalid dedicated schema invariant in database"
+                );
+                let _ = tx.rollback().await;
+                return Err(failed(
+                    FailureCode::Internal,
+                    format!("invalid dedicated schema invariant: {detail}"),
+                ));
+            }
+            Err(e) => {
+                warn!(error = %e, "database unavailable for dedicated schema resolution");
+                let _ = tx.rollback().await;
+                return Err(Stop::Unavailable);
+            }
+        };
 
+    let model = deps.state.embedder.model();
     let completed = ingestion_repo::complete(
         &mut tx,
         &chunk_target,
         claimed,
-        &deps.state.config.ingestion.embedding_model,
+        model,
         EMBEDDING_VERSION,
         &new_chunks,
     )
@@ -532,13 +733,124 @@ async fn persist(
         }
     }
 
+    let (truncated_model, cost_usd) = match insert_embedding_usage_in_tx(
+        &mut tx,
+        deps,
+        claimed,
+        RagOutcome::Succeeded,
+        embedded.prompt_tokens,
+        embedded.duration_ms,
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(e) => {
+            warn!(error = %e, "ingestion usage_records insert failed");
+            let _ = tx.rollback().await;
+            return Err(Stop::Unavailable);
+        }
+    };
+
     tx.commit().await.map_err(|e| {
         warn!(error = %e, "complete commit failed");
         Stop::Unavailable
     })?;
 
+    emit_embedding_usage_metrics(
+        deps.state.embedder.provider_name(),
+        &truncated_model,
+        embedded.prompt_tokens,
+        cost_usd,
+    );
+
     log_step("persist", started);
     Ok(())
+}
+
+async fn insert_embedding_usage_in_tx(
+    tx: &mut Tx,
+    deps: &IngestionDeps,
+    claimed: &ClaimedJob,
+    outcome: RagOutcome,
+    prompt_tokens: u64,
+    duration_ms: u64,
+) -> Result<(String, f64), AppError> {
+    let model: String = deps.state.embedder.model().chars().take(200).collect();
+    let cost_usd = estimate_cost_usd(0, 0, prompt_tokens, &deps.state.config.rag);
+    let cost_str = format_cost_numeric(cost_usd);
+    let req_id = format!("job:{}", claimed.job_id);
+    let rec = NewUsageRecord {
+        tenant_id: claimed.tenant_id,
+        actor_user_id: claimed.uploaded_by,
+        request_id: &req_id,
+        operation: RagOperation::IngestionEmbed,
+        provider: deps.state.embedder.provider_name(),
+        model: &model,
+        prompt_version: EMBEDDING_VERSION,
+        outcome,
+        input_tokens: 0,
+        output_tokens: 0,
+        embedding_tokens: i32::try_from(prompt_tokens).unwrap_or(i32::MAX),
+        estimated_cost_usd: &cost_str,
+        duration_ms: i32::try_from(duration_ms).unwrap_or(i32::MAX),
+    };
+    usage_repo::insert(tx, &rec).await?;
+    Ok((model, cost_usd))
+}
+
+fn emit_embedding_usage_metrics(provider: &str, model: &str, tokens: u64, cost_usd: f64) {
+    if tokens > 0 {
+        metrics::counter!(
+            "ai_tokens_total",
+            "provider" => provider.to_owned(),
+            "model" => model.to_owned(),
+            "direction" => "embedding",
+        )
+        .increment(tokens);
+    }
+    if cost_usd > 0.0 {
+        metrics::gauge!(
+            "ai_estimated_cost_usd_total",
+            "provider" => provider.to_owned(),
+            "model" => model.to_owned(),
+        )
+        .increment(cost_usd);
+    }
+}
+
+async fn record_partial_usage_best_effort(
+    deps: &IngestionDeps,
+    claimed: &ClaimedJob,
+    outcome: RagOutcome,
+    prompt_tokens: u64,
+    duration_ms: u64,
+) {
+    let provider = deps.state.embedder.provider_name();
+    let model: String = deps.state.embedder.model().chars().take(200).collect();
+    let cost_usd = estimate_cost_usd(0, 0, prompt_tokens, &deps.state.config.rag);
+    emit_embedding_usage_metrics(provider, &model, prompt_tokens, cost_usd);
+
+    let res: Result<(), AppError> = async {
+        let mut tx = begin_system_tenant_tx(&deps.state.db, claimed.tenant_id).await?;
+        insert_embedding_usage_in_tx(&mut tx, deps, claimed, outcome, prompt_tokens, duration_ms)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+    .await;
+
+    if let Err(e) = res {
+        tracing::error!(
+            target: "usage",
+            tenant_id = %claimed.tenant_id,
+            request_id = %format!("job:{}", claimed.job_id),
+            operation = RagOperation::IngestionEmbed.as_str(),
+            outcome = outcome.as_str(),
+            embedding_tokens = prompt_tokens,
+            error = %e,
+            "failed to persist partial ingestion usage_records row"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -555,8 +867,12 @@ async fn record_failure(
     detail: &str,
     retry_after: Option<Duration>,
 ) -> ProcessOutcome {
-    let can_retry =
-        code.kind() == FailureKind::Transient && claimed.attempts < claimed.max_attempts;
+    let max_for_code = if code == FailureCode::ParseTimeout {
+        claimed.max_attempts.min(2)
+    } else {
+        claimed.max_attempts
+    };
+    let can_retry = code.kind() == FailureKind::Transient && claimed.attempts < max_for_code;
     if can_retry {
         let delay = backoff(deps, claimed.attempts, retry_after);
         park_for_retry(deps, claimed, code, detail, delay).await

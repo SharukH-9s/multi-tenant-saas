@@ -36,11 +36,17 @@ pub enum AppError {
     #[error("rate limited; retry after {retry_after_secs}s")]
     TooManyRequests { retry_after_secs: u64 },
 
+    #[error("quota exceeded: {0}")]
+    QuotaExceeded(String),
+
     #[error("validation error: {0}")]
     Validation(String),
 
     #[error("payload too large")]
     PayloadTooLarge,
+
+    #[error("request timed out")]
+    RequestTimeout,
 
     #[error("unsupported media type: accepted formats are {accepted}")]
     UnsupportedMediaType { accepted: &'static str },
@@ -86,8 +92,10 @@ impl AppError {
             AppError::InvalidCredentials => "INVALID_CREDENTIALS",
             AppError::Conflict { code, .. } => code,
             AppError::TooManyRequests { .. } => "RATE_LIMITED",
+            AppError::QuotaExceeded(_) => "RATE_LIMITED",
             AppError::Validation(_) => "VALIDATION_ERROR",
             AppError::PayloadTooLarge => "PAYLOAD_TOO_LARGE",
+            AppError::RequestTimeout => "REQUEST_TIMEOUT",
             AppError::UnsupportedMediaType { .. } => "UNSUPPORTED_MEDIA_TYPE",
             AppError::Database(_) => "DATABASE_ERROR",
             AppError::ExternalService(_) => "SERVICE_UNAVAILABLE",
@@ -105,8 +113,10 @@ impl AppError {
             AppError::InvalidCredentials => StatusCode::UNAUTHORIZED,
             AppError::Conflict { .. } => StatusCode::CONFLICT,
             AppError::TooManyRequests { .. } => StatusCode::TOO_MANY_REQUESTS,
+            AppError::QuotaExceeded(_) => StatusCode::TOO_MANY_REQUESTS,
             AppError::Validation(_) => StatusCode::UNPROCESSABLE_ENTITY,
             AppError::PayloadTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+            AppError::RequestTimeout => StatusCode::REQUEST_TIMEOUT,
             AppError::UnsupportedMediaType { .. } => StatusCode::UNSUPPORTED_MEDIA_TYPE,
             AppError::Database(_) => StatusCode::INTERNAL_SERVER_ERROR,
             AppError::ExternalService(_) => StatusCode::SERVICE_UNAVAILABLE,
@@ -122,10 +132,12 @@ impl AppError {
             AppError::BadRequest(msg) => msg.clone(),
             AppError::InvalidCredentials => "Invalid email or password.".into(),
             AppError::TooManyRequests { .. } => "Too many requests. Please try again later.".into(),
+            AppError::QuotaExceeded(msg) => msg.clone(),
             AppError::Validation(msg) => msg.clone(),
             AppError::PayloadTooLarge => {
                 "The uploaded file exceeds the maximum allowed size.".into()
             }
+            AppError::RequestTimeout => "The request timed out.".into(),
             AppError::UnsupportedMediaType { accepted } => {
                 format!("Unsupported media type. Accepted formats: {}.", accepted)
             }
@@ -264,6 +276,20 @@ mod tests {
         .into_response();
         assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(res.headers()["retry-after"], "7");
+        assert!(res.extensions().get::<AppErrorMarker>().is_some());
+    }
+
+    #[test]
+    fn quota_exceeded_maps_to_429_rate_limited_with_safe_message() {
+        let err = AppError::QuotaExceeded("Document quota reached for current plan.".into());
+        assert_eq!(err.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(err.code(), "RATE_LIMITED");
+        assert_eq!(
+            err.safe_message(),
+            "Document quota reached for current plan."
+        );
+        let res = err.into_response();
+        assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
         assert!(res.extensions().get::<AppErrorMarker>().is_some());
     }
 

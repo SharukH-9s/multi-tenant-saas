@@ -378,9 +378,20 @@ async fn main() -> anyhow::Result<()> {
         pre_copy_rps
     );
     println!(
+        "  Phase 1b (GIN CONCURRENTLY)   : {} ms ({:.2} s)",
+        promo_report.phase1b_gin_ms,
+        promo_report.phase1b_gin_ms as f64 / 1000.0
+    );
+    println!(
         "  Phase 1b (HNSW m=24/ef=128)   : {} ms ({:.2} s)",
         promo_report.phase1b_hnsw_ms,
         promo_report.phase1b_hnsw_ms as f64 / 1000.0
+    );
+    println!(
+        "  Phase 1c (Lock-Free Catch-Up) : {} ms (inserted={}, pruned={})",
+        promo_report.phase1c_catchup_ms,
+        promo_report.catchup_inserted_rows,
+        promo_report.catchup_pruned_rows
     );
     println!(
         "  Phase 2+3 (Fence/Delta/Flip)  : {} ms (delta_inserted={}, delta_pruned={})",
@@ -511,7 +522,12 @@ async fn run_one_search(
     let mut tx = begin_tenant_tx(pool, ctx).await?;
 
     // Resolve dedicated_schema per request (same lookup as tenant_resolver.rs).
-    let target: ChunkTarget = tenant_repo::get_dedicated_schema(&mut tx, ctx.tenant_id()).await?;
+    let raw_schema: Option<String> =
+        sqlx::query_scalar("SELECT dedicated_schema FROM public.tenants WHERE id = $1")
+            .bind(ctx.tenant_id())
+            .fetch_one(&mut *tx)
+            .await?;
+    let target: ChunkTarget = ChunkTarget::from_db_opt(raw_schema.as_deref())?;
     search_repo::apply_settings(&mut tx, cfg).await?;
 
     let vec_hits = search_repo::vector_candidates(

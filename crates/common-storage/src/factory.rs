@@ -22,15 +22,19 @@ pub fn build_storage(config: &StorageConfig) -> Result<Arc<dyn FileStorage>, Sto
     match config.backend.as_str() {
         "s3" => build_s3(config),
         "local" => build_local(config),
-        _ => Ok(Arc::new(ObjectStoreBackend::new(
+        "memory" => Ok(Arc::new(ObjectStoreBackend::new(
             Arc::new(InMemory::new()),
             config.part_size_bytes,
+        ))),
+        other => Err(StorageError::Backend(format!(
+            "unsupported storage backend '{other}'; expected 's3', 'local', or 'memory'"
         ))),
     }
 }
 
 fn build_s3(config: &StorageConfig) -> Result<Arc<dyn FileStorage>, StorageError> {
-    use object_store::aws::AmazonS3Builder;
+    use object_store::{aws::AmazonS3Builder, ClientOptions};
+    use std::time::Duration;
 
     let access_key = config.access_key.as_deref().ok_or_else(|| {
         StorageError::Backend("OBJECT_STORAGE_ACCESS_KEY is required for s3 backend".into())
@@ -39,7 +43,13 @@ fn build_s3(config: &StorageConfig) -> Result<Arc<dyn FileStorage>, StorageError
         StorageError::Backend("OBJECT_STORAGE_SECRET_KEY is required for s3 backend".into())
     })?;
 
+    let client_options = ClientOptions::new()
+        .with_allow_http(config.allow_http)
+        .with_connect_timeout(Duration::from_secs(5))
+        .with_timeout(Duration::from_secs(30));
+
     let store = AmazonS3Builder::new()
+        .with_client_options(client_options)
         .with_endpoint(&config.endpoint)
         .with_bucket_name(&config.bucket)
         .with_region(&config.region)

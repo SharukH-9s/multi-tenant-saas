@@ -2,7 +2,7 @@
 //! `/api/v1/tenants/:tenant_id` — read and patch a single tenant.
 
 use axum::{
-    extract::{Query, State},
+    extract::{DefaultBodyLimit, Query, State},
     http::StatusCode,
     response::IntoResponse,
     routing::{get, post},
@@ -15,16 +15,22 @@ use uuid::Uuid;
 
 use crate::{
     app_state::AppState,
-    auth::extractors::{AuthUser, TenantCtx},
-    domain::tenant::{Slug, TenantName},
-    repositories::tenant_repo::TenantPatch,
+    auth::{
+        client_ip::RequestAuditMeta,
+        extractors::{AuthUser, TenantCtx},
+    },
+    domain::tenant::{ActiveOrSuspended, Slug, TenantName},
+    repositories::tenant_repo::{TenantPatch, TenantRow},
     services::tenant_service,
 };
+
+const MAX_BODY_BYTES: usize = 32 * 1024;
 
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/", post(create_tenant).get(list_tenants))
         .route("/{tenant_id}", get(get_tenant).patch(update_tenant))
+        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
 }
 
 // ── Request / response types ──────────────────────────────────────────────────
@@ -47,10 +53,10 @@ fn default_limit() -> i64 {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PatchTenantRequest {
     name: Option<String>,
     slug: Option<String>,
-    plan: Option<String>,
     status: Option<String>,
 }
 
@@ -63,6 +69,20 @@ struct TenantResponse {
     status: String,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
+}
+
+impl From<TenantRow> for TenantResponse {
+    fn from(t: TenantRow) -> Self {
+        Self {
+            id: t.id,
+            name: t.name,
+            slug: t.slug,
+            plan: t.plan,
+            status: t.status,
+            created_at: t.created_at,
+            updated_at: t.updated_at,
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -93,27 +113,22 @@ struct TenantDetailResponse {
 async fn create_tenant(
     State(state): State<AppState>,
     AuthUser(principal): AuthUser,
+    RequestAuditMeta(meta): RequestAuditMeta,
     ApiJson(body): ApiJson<CreateTenantRequest>,
 ) -> Result<impl IntoResponse, AppError> {
     let name = TenantName::parse(&body.name)?;
     let slug = Slug::parse(&body.slug)?;
 
-    let tenant =
-        tenant_service::create_tenant(&state, principal.user_id, name.as_str(), slug.as_str())
-            .await?;
+    let tenant = tenant_service::create_tenant(
+        &state,
+        principal.user_id,
+        name.as_str(),
+        slug.as_str(),
+        &meta,
+    )
+    .await?;
 
-    Ok((
-        StatusCode::CREATED,
-        Json(TenantResponse {
-            id: tenant.id,
-            name: tenant.name,
-            slug: tenant.slug,
-            plan: tenant.plan,
-            status: tenant.status,
-            created_at: tenant.created_at,
-            updated_at: tenant.updated_at,
-        }),
-    ))
+    Ok((StatusCode::CREATED, Json(TenantResponse::from(tenant))))
 }
 
 async fn list_tenants(
@@ -160,28 +175,25 @@ async fn get_tenant(
 async fn update_tenant(
     State(state): State<AppState>,
     TenantCtx(ctx): TenantCtx,
+    RequestAuditMeta(meta): RequestAuditMeta,
     ApiJson(body): ApiJson<PatchTenantRequest>,
 ) -> Result<Json<TenantResponse>, AppError> {
-    // Validate any name/slug that was provided.
+    // Validate any name/slug/status that was provided.
     let name = body.name.as_deref().map(TenantName::parse).transpose()?;
     let slug = body.slug.as_deref().map(Slug::parse).transpose()?;
+    let status = body
+        .status
+        .as_deref()
+        .map(|s| ActiveOrSuspended::parse("tenant", s))
+        .transpose()?;
 
     let patch = TenantPatch {
         name: name.map(|n| n.as_str().to_owned()),
         slug: slug.map(|s| s.as_str().to_owned()),
-        plan: body.plan,
-        status: body.status,
+        status,
     };
 
-    let tenant = tenant_service::update_tenant(&state, &ctx, patch).await?;
+    let tenant = tenant_service::update_tenant(&state, &ctx, patch, &meta).await?;
 
-    Ok(Json(TenantResponse {
-        id: tenant.id,
-        name: tenant.name,
-        slug: tenant.slug,
-        plan: tenant.plan,
-        status: tenant.status,
-        created_at: tenant.created_at,
-        updated_at: tenant.updated_at,
-    }))
+    Ok(Json(TenantResponse::from(tenant)))
 }

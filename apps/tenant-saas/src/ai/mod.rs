@@ -14,7 +14,8 @@ use common_config::{IngestionConfig, RagConfig};
 use common_errors::AppError;
 
 pub use embedding::{
-    embed_in_batches, validate_vectors, EmbedOutput, EmbeddingError, EmbeddingProvider,
+    embed_in_batches, validate_vectors, BatchEmbedError, BatchEmbedOutcome, BatchEmbedOutput,
+    EmbedOutput, EmbeddingError, EmbeddingProvider,
 };
 pub use llm::{
     LlmCompletion, LlmError, LlmProvider, LlmRequest, LlmStreamEvent, LlmTokenStream, LlmUsage,
@@ -24,7 +25,7 @@ pub use llm::{
 pub fn build_embedder(cfg: &IngestionConfig) -> Result<Arc<dyn EmbeddingProvider>, AppError> {
     match cfg.embedding_provider.as_str() {
         "fake" => Ok(Arc::new(fake::FakeEmbedder::new(
-            cfg.embedding_model.clone(),
+            format!("fake:{}", cfg.embedding_model),
             cfg.embedding_dim,
         ))),
         "openai" => {
@@ -82,7 +83,7 @@ mod tests {
     fn builds_fake_by_default() {
         let e = build_embedder(&IngestionConfig::default()).unwrap();
         assert_eq!(e.dim(), 1536);
-        assert_eq!(e.model(), "text-embedding-3-small");
+        assert_eq!(e.model(), "fake:text-embedding-3-small");
     }
 
     #[test]

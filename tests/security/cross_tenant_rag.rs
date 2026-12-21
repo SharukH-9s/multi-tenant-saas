@@ -18,10 +18,7 @@ use tenant_saas::{
         LlmCompletion, LlmError, LlmProvider, LlmRequest, LlmStreamEvent, LlmTokenStream, LlmUsage,
     },
     domain::rag::NO_CONTEXT_ANSWER,
-    services::{
-        ingestion_service::{self, IngestionDeps, ProcessOutcome},
-        provision_service,
-    },
+    services::ingestion_service::{self, IngestionDeps, ProcessOutcome},
 };
 use test_support::{captured_logs, TestApp};
 use tokio::sync::mpsc;
@@ -165,7 +162,7 @@ async fn cross_tenant_rag_shared_schema_never_leaks_context_or_calls_llm() {
     let Some(base) = TestApp::spawn().await else {
         return;
     };
-    let spy = SpyLlm::new("Answer [1].");
+    let spy = SpyLlm::new("Answer [S1].");
     let state = base.state.clone().with_llm(spy.clone());
     let app = base.with_state(state);
 
@@ -245,7 +242,7 @@ async fn cross_tenant_rag_dedicated_schema_never_leaks() {
     let Some(base) = TestApp::spawn().await else {
         return;
     };
-    let spy = SpyLlm::new("Answer [1].");
+    let spy = SpyLlm::new("Answer [S1].");
     let state = base.state.clone().with_llm(spy.clone());
     let app = base.with_state(state);
 
@@ -253,9 +250,14 @@ async fn cross_tenant_rag_dedicated_schema_never_leaks() {
     let sess_a = app.create_session().await;
     let tenant_a = app.seed_membership(sess_a.user_id, "owner", "active").await;
     let schema_a = format!("tenant_{}", tenant_a.simple());
-    provision_service::provision_dedicated_schema(app.owner(), tenant_a, &schema_a)
-        .await
-        .expect("provision A");
+    tenant_saas::services::promotion_service::promote_tenant(
+        app.owner(),
+        tenant_a,
+        &schema_a,
+        &tenant_saas::services::promotion_service::PromotionOptions::default(),
+    )
+    .await
+    .expect("promote A");
 
     let secret = format!("dedsecret{}", Uuid::new_v4().simple());
     let doc_a = ingest_for_tenant(
@@ -273,9 +275,14 @@ async fn cross_tenant_rag_dedicated_schema_never_leaks() {
     let sess_c = app.create_session().await;
     let tenant_c = app.seed_membership(sess_c.user_id, "owner", "active").await;
     let schema_c = format!("tenant_{}", tenant_c.simple());
-    provision_service::provision_dedicated_schema(app.owner(), tenant_c, &schema_c)
-        .await
-        .expect("provision C");
+    tenant_saas::services::promotion_service::promote_tenant(
+        app.owner(),
+        tenant_c,
+        &schema_c,
+        &tenant_saas::services::promotion_service::PromotionOptions::default(),
+    )
+    .await
+    .expect("promote C");
 
     for (tid, tok) in [
         (tenant_b, sess_b.access_token.as_str()),
@@ -332,7 +339,7 @@ async fn cross_tenant_usage_isolated_over_http_and_rls() {
         .await;
     assert_eq!(s, StatusCode::OK);
 
-    // 1. Tenant B HTTP GET /usage sees 0 requests.
+    // 1. Tenant B HTTP GET /usage sees only its own ingestion_embed (1), never Tenant A's rag_ask.
     let (s, body_b) = app
         .request(
             Method::GET,
@@ -342,7 +349,10 @@ async fn cross_tenant_usage_isolated_over_http_and_rls() {
         )
         .await;
     assert_eq!(s, StatusCode::OK, "{body_b}");
-    assert_eq!(body_b["total_requests"], 0);
+    assert_eq!(body_b["total_requests"], 1);
+    let by_model_b = body_b["by_model"].as_array().unwrap();
+    assert_eq!(by_model_b.len(), 1);
+    assert_eq!(by_model_b[0]["provider"], "fake");
 
     // 2. Tenant B calling Tenant A's /usage returns 404.
     let (s, _) = app
@@ -408,7 +418,7 @@ async fn rag_logs_never_leak_question_chunk_content_or_answer() {
     let chunk_marker = format!("CHUNKSECRET_{}", Uuid::new_v4().simple());
     let answer_marker = format!("ANSSECRET_{}", Uuid::new_v4().simple());
 
-    let spy = SpyLlm::new(format!("Confidential {answer_marker} [1]."));
+    let spy = SpyLlm::new(format!("Confidential {answer_marker} [S1]."));
     let state = base.state.clone().with_llm(spy);
     let app = base.with_state(state);
 

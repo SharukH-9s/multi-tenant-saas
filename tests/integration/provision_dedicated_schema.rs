@@ -1,14 +1,17 @@
-//! Integration and security tests for Task 12: `provision_dedicated_schema()`.
+//! Integration and security tests for dedicated-schema provisioning DDL
+//! (migrations `009`, `010`, `013`) via the unified `promotion_service` flow.
 //!
-//! Exercises the real SQL function (migration 009) and Rust `provision_service`
-//! against PostgreSQL with `FORCE ROW LEVEL SECURITY` on `public.tenants`:
-//! 1. Full 3-phase provisioning (Phase A DDL + Phase B HNSW CONCURRENTLY + Phase C fence release),
-//!    including ingestion, hybrid search, RLS isolation, chunk immutability (`UPDATE` denied),
-//!    and `app_runtime` denial on the provisioning function itself.
-//! 2. Max-length 63-byte schema name (`tenant_` + 56 chars) without PostgreSQL identifier truncation,
-//!    plus idempotent retry.
-//! 3. Error paths & rollback: invalid schema name (`Validation`), missing tenant (`NotFound`),
-//!    double-promotion to a different schema (`Conflict`), and `rollback_provision`.
+//! Verifies:
+//! 1. Full empty-tenant promotion lifecycle (DDL, concurrent GIN + HNSW m=24/ef=128,
+//!    ingestion, HTTP hybrid search, RLS isolation, chunk immutability,
+//!    physical `document_chunks_single_tenant` CHECK constraint, and `app_runtime`
+//!    EXECUTE denial on provisioning SQL functions).
+//! 2. Max-length 63-byte schema name (`tenant_` + 56 chars) without PostgreSQL
+//!    identifier truncation, plus idempotent retry.
+//! 3. Error paths & guards: invalid schema name (`Validation`), missing tenant
+//!    (`NotFound`), double-promotion to a different schema (`ALREADY_PROMOTED`),
+//!    SQL `provision_dedicated_schema()` refusal on non-empty tenants (`55000`),
+//!    and zero-data-loss rollback preserving schema DDL.
 
 use axum::http::{Method, StatusCode};
 use common_auth::{TenantContext, TenantRole};
@@ -18,6 +21,7 @@ use common_messaging::IngestionEvent;
 use serde_json::json;
 use tenant_saas::services::{
     ingestion_service::{self, IngestionDeps, ProcessOutcome},
+    promotion_service::{self, PromotionOptions},
     provision_service::{self, DEDICATED_HNSW_INDEX_NAME, DEDICATED_TSV_INDEX_NAME},
 };
 use test_support::TestApp;
@@ -46,11 +50,15 @@ async fn provision_full_lifecycle_security_and_e2e_routing() {
         .seed_membership(session.user_id, "owner", "active")
         .await;
     let schema_name = format!("tenant_{}", tenant_id.simple());
+    let opts = PromotionOptions::default();
 
-    // 1. Run all 3 phases via provision_service (uses db_owner pool)
-    provision_service::provision_dedicated_schema(app.owner(), tenant_id, &schema_name)
+    // 1. Promote an empty tenant via the unified promotion_service flow
+    let report = promotion_service::promote_tenant(app.owner(), tenant_id, &schema_name, &opts)
         .await
-        .expect("provision_dedicated_schema must succeed");
+        .expect("promote_tenant on empty tenant must succeed");
+    assert!(!report.already_promoted);
+    assert_eq!(report.public_chunk_count, 0);
+    assert_eq!(report.dedicated_chunk_count, 0);
 
     // 2. Verify schema, indexes (GIN + HNSW m=24/ef=128), and unfenced tenant row
     assert!(
@@ -60,10 +68,16 @@ async fn provision_full_lifecycle_security_and_e2e_routing() {
         "schema must exist in pg_namespace"
     );
     assert!(
+        provision_service::gin_index_exists(app.owner(), &schema_name)
+            .await
+            .unwrap(),
+        "GIN index must be valid"
+    );
+    assert!(
         provision_service::hnsw_index_exists(app.owner(), &schema_name)
             .await
             .unwrap(),
-        "HNSW index must exist in pg_indexes"
+        "HNSW index must be valid"
     );
 
     let indexes: Vec<(String, String)> = sqlx::query_as(
@@ -98,7 +112,7 @@ async fn provision_full_lifecycle_security_and_e2e_routing() {
     assert_eq!(
         state,
         Some((Some(schema_name.clone()), false)),
-        "tenant must be registered and unfenced after Phase C"
+        "tenant must be registered and unfenced after promotion"
     );
 
     // 3. Verify app_runtime cannot invoke provision_dedicated_schema()
@@ -114,7 +128,45 @@ async fn provision_full_lifecycle_security_and_e2e_routing() {
         "app_runtime must be denied EXECUTE on provision_dedicated_schema: {runtime_call}"
     );
 
-    // 4. Ingest a document and verify chunks land ONLY in the provisioned dedicated schema
+    // 4. Verify physical single-tenant CHECK constraint blocks foreign-tenant inserts even as db_owner
+    let foreign_session = app.create_session().await;
+    let foreign_tenant_id = app
+        .seed_membership(foreign_session.user_id, "owner", "active")
+        .await;
+    let (fs, fb) = app
+        .upload_file(
+            foreign_tenant_id,
+            &foreign_session.access_token,
+            "foreign.txt",
+            b"Foreign tenant document.",
+            Some("Foreign"),
+        )
+        .await;
+    assert_eq!(fs, StatusCode::ACCEPTED, "{fb}");
+    let foreign_doc_id: Uuid = fb["id"].as_str().unwrap().parse().unwrap();
+    let zero_vec = format!("[{}]", vec!["0.01"; 1536].join(","));
+    let foreign_insert = sqlx::query(sqlx::AssertSqlSafe(
+        format!(
+            "INSERT INTO {schema_name}.document_chunks \
+                 (tenant_id, document_id, chunk_index, content, token_count, embedding, embedding_model, embedding_version) \
+             VALUES ($1, $2, 0, 'cross tenant', 2, $3::vector, 'fake', 'v1')"
+        )
+        .as_str(),
+    ))
+    .bind(foreign_tenant_id)
+    .bind(foreign_doc_id)
+    .bind(&zero_vec)
+    .execute(app.owner())
+    .await
+    .unwrap_err();
+    assert!(
+        foreign_insert
+            .to_string()
+            .contains("document_chunks_single_tenant"),
+        "physical CHECK constraint must reject foreign tenant rows even as db_owner: {foreign_insert}"
+    );
+
+    // 5. Ingest a document and verify chunks land ONLY in the provisioned dedicated schema
     let (status, body) = app
         .upload_file(
             tenant_id,
@@ -162,7 +214,7 @@ async fn provision_full_lifecycle_security_and_e2e_routing() {
             .unwrap();
     assert_eq!(public_count, 0);
 
-    // 5. Verify HTTP hybrid search retrieves the chunk from the provisioned schema
+    // 6. Verify HTTP hybrid search retrieves the chunk from the provisioned schema
     let (search_status, search_body) = app
         .request(
             Method::POST,
@@ -176,7 +228,7 @@ async fn provision_full_lifecycle_security_and_e2e_routing() {
     assert_eq!(results.len(), 1);
     assert_eq!(results[0]["document_id"], document_id.to_string());
 
-    // 6. Verify chunk immutability: app_runtime UPDATE must be denied
+    // 7. Verify chunk immutability: app_runtime UPDATE must be denied
     {
         let ctx =
             TenantContext::from_verified_membership(tenant_id, session.user_id, TenantRole::Owner);
@@ -198,12 +250,8 @@ async fn provision_full_lifecycle_security_and_e2e_routing() {
         tx.rollback().await.unwrap();
     }
 
-    // 7. Verify RLS isolation on the provisioned table under app_runtime
+    // 8. Verify RLS isolation on the provisioned table under app_runtime
     {
-        let foreign_session = app.create_session().await;
-        let foreign_tenant_id = app
-            .seed_membership(foreign_session.user_id, "owner", "active")
-            .await;
         let foreign_ctx = TenantContext::from_verified_membership(
             foreign_tenant_id,
             foreign_session.user_id,
@@ -224,10 +272,11 @@ async fn provision_full_lifecycle_security_and_e2e_routing() {
         tx.rollback().await.unwrap();
     }
 
-    // Cleanup
-    provision_service::rollback_provision(app.owner(), tenant_id)
+    // Cleanup (rollback reverse-syncs the post-cutover chunk back to public!)
+    let rb = promotion_service::rollback_promotion(app.owner(), tenant_id, &opts)
         .await
         .unwrap();
+    assert_eq!(rb.restored_rows, 1);
     drop_schema(&app, &schema_name).await;
 }
 
@@ -238,17 +287,23 @@ async fn provision_max_63_byte_schema_is_not_truncated_and_is_idempotent() {
     };
 
     let tenant_id = app.create_tenant().await;
+    let opts = PromotionOptions::default();
     // Exactly 63 bytes: "tenant_" (7) + 32 hex uuid + 24 'x' chars = 63 bytes (NAMEDATALEN - 1)
     let schema_name = format!("tenant_{}{}", tenant_id.simple(), "x".repeat(24));
     assert_eq!(schema_name.len(), 63);
 
-    provision_service::provision_dedicated_schema(app.owner(), tenant_id, &schema_name)
+    promotion_service::promote_tenant(app.owner(), tenant_id, &schema_name, &opts)
         .await
-        .expect("63-byte schema must provision cleanly");
+        .expect("63-byte schema must promote cleanly");
 
     assert!(provision_service::schema_exists(app.owner(), &schema_name)
         .await
         .unwrap());
+    assert!(
+        provision_service::gin_index_exists(app.owner(), &schema_name)
+            .await
+            .unwrap()
+    );
     assert!(
         provision_service::hnsw_index_exists(app.owner(), &schema_name)
             .await
@@ -257,37 +312,42 @@ async fn provision_max_63_byte_schema_is_not_truncated_and_is_idempotent() {
     );
 
     // Re-running with the same schema name must be idempotent
-    provision_service::provision_dedicated_schema(app.owner(), tenant_id, &schema_name)
+    let rerun = promotion_service::promote_tenant(app.owner(), tenant_id, &schema_name, &opts)
         .await
-        .expect("idempotent re-provision must succeed");
+        .expect("idempotent re-promote must succeed");
+    assert!(rerun.already_promoted);
 
     let state = provision_service::get_tenant_provision_state(app.owner(), tenant_id)
         .await
         .unwrap();
     assert_eq!(state, Some((Some(schema_name.clone()), false)));
 
-    // Cleanup
-    provision_service::rollback_provision(app.owner(), tenant_id)
+    promotion_service::rollback_promotion(app.owner(), tenant_id, &opts)
         .await
         .unwrap();
     drop_schema(&app, &schema_name).await;
 }
 
 #[tokio::test]
-async fn provision_error_mapping_and_rollback() {
+async fn provision_error_mapping_and_non_empty_sql_guard() {
     let Some(app) = TestApp::spawn().await else {
         return;
     };
 
+    let opts = PromotionOptions::default();
+    let session = app.create_session().await;
+    let tenant_id = app
+        .seed_membership(session.user_id, "owner", "active")
+        .await;
+
     // 1. Invalid schema name rejected before DB -> AppError::Validation
-    let tenant_id = app.create_tenant().await;
     for bad in [
         "'; DROP SCHEMA public; --",
         "tenant_",
         "public",
         &format!("tenant_{}", "a".repeat(57)),
     ] {
-        let err = provision_service::provision_dedicated_schema(app.owner(), tenant_id, bad)
+        let err = promotion_service::promote_tenant(app.owner(), tenant_id, bad, &opts)
             .await
             .unwrap_err();
         assert!(
@@ -300,7 +360,7 @@ async fn provision_error_mapping_and_rollback() {
     let missing_tenant = Uuid::new_v4();
     let missing_schema = format!("tenant_{}", missing_tenant.simple());
     let err =
-        provision_service::provision_dedicated_schema(app.owner(), missing_tenant, &missing_schema)
+        promotion_service::promote_tenant(app.owner(), missing_tenant, &missing_schema, &opts)
             .await
             .unwrap_err();
     assert!(
@@ -311,18 +371,53 @@ async fn provision_error_mapping_and_rollback() {
         !provision_service::schema_exists(app.owner(), &missing_schema)
             .await
             .unwrap(),
-        "failed Phase A must not create schema"
+        "failed Phase 0 must not create schema"
     );
 
-    // 3. Double-promotion to a different schema -> AppError::Conflict("ALREADY_PROMOTED")
-    let schema_a = format!("tenant_{}", tenant_id.simple());
-    let schema_b = format!("tenant_alt_{}", &tenant_id.simple().to_string()[..16]);
+    // 3. SQL helper `provision_dedicated_schema()` refuses a non-empty tenant (migration 013 guard)
+    let (status, body) = app
+        .upload_file(
+            tenant_id,
+            &session.access_token,
+            "seed.txt",
+            DOC_TEXT,
+            Some("Seed"),
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let doc_id: Uuid = body["id"].as_str().unwrap().parse().unwrap();
+    let (job_id,): (Uuid,) =
+        sqlx::query_as("SELECT id FROM ingestion_jobs WHERE tenant_id = $1 AND document_id = $2")
+            .bind(tenant_id)
+            .bind(doc_id)
+            .fetch_one(app.owner())
+            .await
+            .unwrap();
+    let deps = IngestionDeps::new(app.state.clone(), format!("worker-{}", Uuid::new_v4()));
+    let outcome =
+        ingestion_service::process(&deps, &IngestionEvent::new(job_id, tenant_id, doc_id)).await;
+    assert!(matches!(outcome, ProcessOutcome::Succeeded { chunks: 1 }));
 
-    provision_service::provision_dedicated_schema(app.owner(), tenant_id, &schema_a)
+    let schema_a = format!("tenant_{}", tenant_id.simple());
+    let non_empty_err = sqlx::query("SELECT public.provision_dedicated_schema($1::uuid, $2::text)")
+        .bind(tenant_id)
+        .bind(&schema_a)
+        .execute(app.owner())
+        .await
+        .unwrap_err();
+    assert!(
+        non_empty_err.to_string().contains("55000")
+            || non_empty_err.to_string().contains("use promote-tenant"),
+        "SQL provision_dedicated_schema must refuse non-empty tenants: {non_empty_err}"
+    );
+
+    // 4. Double-promotion to a different schema -> AppError::Conflict("ALREADY_PROMOTED")
+    let schema_b = format!("tenant_alt_{}", &tenant_id.simple().to_string()[..16]);
+    promotion_service::promote_tenant(app.owner(), tenant_id, &schema_a, &opts)
         .await
         .unwrap();
 
-    let err = provision_service::provision_dedicated_schema(app.owner(), tenant_id, &schema_b)
+    let err = promotion_service::promote_tenant(app.owner(), tenant_id, &schema_b, &opts)
         .await
         .unwrap_err();
     assert!(
@@ -336,8 +431,8 @@ async fn provision_error_mapping_and_rollback() {
         "expected Conflict(ALREADY_PROMOTED), got: {err:?}"
     );
 
-    // 4. rollback_provision clears tenants row while preserving schema DDL
-    provision_service::rollback_provision(app.owner(), tenant_id)
+    // 5. Rollback clears tenants row while preserving schema DDL
+    promotion_service::rollback_promotion(app.owner(), tenant_id, &opts)
         .await
         .unwrap();
     let state = provision_service::get_tenant_provision_state(app.owner(), tenant_id)
@@ -351,6 +446,5 @@ async fn provision_error_mapping_and_rollback() {
         "rollback must never drop the schema automatically"
     );
 
-    // Cleanup
     drop_schema(&app, &schema_a).await;
 }

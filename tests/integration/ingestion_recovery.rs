@@ -284,3 +284,31 @@ async fn concurrent_claims_completions_deletes_and_sweeps_do_not_deadlock() {
         "lock order violated (D4)"
     );
 }
+
+#[tokio::test]
+async fn sweeper_rule_b_never_requeues_exhausted_jobs() {
+    let _global = INGEST_GLOBAL.lock().await;
+    let Some(fix) = fixture("simple.txt", SIMPLE_TXT).await else {
+        return;
+    };
+
+    // Seed a job at attempts = max_attempts in retry_scheduled whose due time has passed.
+    sqlx::query(
+        "UPDATE ingestion_jobs \
+            SET status = 'retry_scheduled', \
+                attempts = max_attempts, \
+                available_at = now() - interval '1 minute', \
+                last_error_code = 'EMBEDDING_UNAVAILABLE' \
+          WHERE id = $1",
+    )
+    .bind(fix.job_id)
+    .execute(fix.app.owner())
+    .await
+    .unwrap();
+
+    let actions = fix.sweep().await;
+    assert!(actions.contains(&"failed".to_string()), "{actions:?}");
+    assert!(!actions.contains(&"requeued".to_string()), "{actions:?}");
+    assert_eq!(fix.job_status().await, "failed");
+    assert_eq!(fix.document_state().await.0, "failed");
+}

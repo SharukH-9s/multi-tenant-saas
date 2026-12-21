@@ -346,3 +346,146 @@ async fn admin_permissions_and_escalation_rules() {
         .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{resp}");
 }
+
+#[tokio::test]
+async fn membership_and_tenant_hardening_regressions() {
+    let Some(app) = spawn().await else { return };
+
+    let owner = app.create_session().await;
+    let owner2 = app.create_session().await;
+    let admin = app.create_session().await;
+    let member = app.create_session().await;
+    let viewer = app.create_session().await;
+    let invited = app.create_session().await;
+
+    let slug_a = unique("hardening-a");
+    let (status, t_a) = app
+        .request(
+            Method::POST,
+            "/api/v1/tenants",
+            Some(json!({ "name": "Hardening A", "slug": slug_a })),
+            Some(&owner.access_token),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{t_a}");
+    let tenant_id: Uuid = t_a["id"].as_str().unwrap().parse().unwrap();
+
+    let slug_b = unique("hardening-b");
+    let (status, t_b) = app
+        .request(
+            Method::POST,
+            "/api/v1/tenants",
+            Some(json!({ "name": "Hardening B", "slug": slug_b })),
+            Some(&owner.access_token),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{t_b}");
+
+    app.add_member(tenant_id, owner2.user_id, "owner", "active")
+        .await;
+    app.add_member(tenant_id, admin.user_id, "admin", "active")
+        .await;
+    app.add_member(tenant_id, member.user_id, "member", "active")
+        .await;
+    app.add_member(tenant_id, viewer.user_id, "viewer", "active")
+        .await;
+    app.add_member(tenant_id, invited.user_id, "member", "invited")
+        .await;
+
+    // 1. Owner and Admin GET /members -> 200 OK (regression for email::text / created_at SQL fix).
+    for token in [&owner.access_token, &admin.access_token] {
+        let (s, members) = app
+            .request(
+                Method::GET,
+                &format!("/api/v1/tenants/{tenant_id}/members"),
+                None,
+                Some(token),
+            )
+            .await;
+        assert_eq!(s, StatusCode::OK, "{members}");
+        assert_eq!(members.as_array().unwrap().len(), 6);
+    }
+
+    // 2. PATCH /tenants/{id} rejects plan (`deny_unknown_fields`), invalid status (422), and slug conflict (409).
+    let (s, b) = app
+        .request(
+            Method::PATCH,
+            &format!("/api/v1/tenants/{tenant_id}"),
+            Some(json!({ "plan": "enterprise" })),
+            Some(&owner.access_token),
+        )
+        .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
+
+    let (s, b) = app
+        .request(
+            Method::PATCH,
+            &format!("/api/v1/tenants/{tenant_id}"),
+            Some(json!({ "status": "deleted" })),
+            Some(&owner.access_token),
+        )
+        .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
+
+    let (s, b) = app
+        .request(
+            Method::PATCH,
+            &format!("/api/v1/tenants/{tenant_id}"),
+            Some(json!({ "slug": slug_b })),
+            Some(&owner.access_token),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CONFLICT, "{b}");
+
+    // 3. PATCH /members rejects invited -> active (409 INVITATION_PENDING) and invalid status (422).
+    let (s, b) = app
+        .request(
+            Method::PATCH,
+            &format!("/api/v1/tenants/{tenant_id}/members/{}", invited.user_id),
+            Some(json!({ "status": "active" })),
+            Some(&owner.access_token),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CONFLICT, "{b}");
+    assert_eq!(b["error"]["code"], "INVITATION_PENDING");
+
+    let (s, b) = app
+        .request(
+            Method::PATCH,
+            &format!("/api/v1/tenants/{tenant_id}/members/{}", member.user_id),
+            Some(json!({ "status": "bogus" })),
+            Some(&owner.access_token),
+        )
+        .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
+
+    // 4. Member and Viewer can self-leave via DELETE /members/{self}.
+    for user in [&member, &viewer] {
+        let (s, b) = app
+            .request(
+                Method::DELETE,
+                &format!("/api/v1/tenants/{tenant_id}/members/{}", user.user_id),
+                None,
+                Some(&user.access_token),
+            )
+            .await;
+        assert_eq!(s, StatusCode::NO_CONTENT, "{b}");
+    }
+
+    // 5. Concurrent Owner self-leaves / demotions serialize cleanly via advisory lock:
+    //    1x 204 No Content, 1x 409 LAST_OWNER, zero 40P01 deadlocks and zero HTTP timing races.
+    let path1 = format!("/api/v1/tenants/{tenant_id}/members/{}", owner.user_id);
+    let path2 = format!("/api/v1/tenants/{tenant_id}/members/{}", owner2.user_id);
+    let f1 = app.request(Method::DELETE, &path1, None, Some(&owner.access_token));
+    let f2 = app.request(Method::DELETE, &path2, None, Some(&owner2.access_token));
+    let ((s1, b1), (s2, b2)) = tokio::join!(f1, f2);
+    let mut statuses = [s1, s2];
+    statuses.sort_by_key(|s| s.as_u16());
+    assert_eq!(
+        statuses,
+        [StatusCode::NO_CONTENT, StatusCode::CONFLICT],
+        "r1=({s1}, {b1}), r2=({s2}, {b2})"
+    );
+    let conflict_body = if s1 == StatusCode::CONFLICT { b1 } else { b2 };
+    assert_eq!(conflict_body["error"]["code"], "LAST_OWNER");
+}

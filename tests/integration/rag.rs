@@ -18,7 +18,6 @@ use sqlx::postgres::PgPoolOptions;
 use tenant_saas::{
     ai::LlmUsage,
     domain::rag::{NO_CONTEXT_ANSWER, PROMPT_VERSION},
-    services::provision_service,
 };
 use test_support::TestApp;
 use tokio::sync::Notify;
@@ -66,11 +65,12 @@ async fn ask_end_to_end_shared_schema_returns_verified_citations_and_persists_us
     assert_eq!(body["retrieval_mode"], "hybrid");
     assert_eq!(body["finish_reason"], "stop");
     assert!(body["request_id"].as_str().is_some_and(|s| !s.is_empty()));
-    assert!(body["answer"].as_str().unwrap().contains("[1]"));
+    assert!(body["answer"].as_str().unwrap().contains("[S1]"));
 
     let citations = body["citations"].as_array().unwrap();
     assert_eq!(citations.len(), 1);
     assert_eq!(citations[0]["index"], 1);
+    assert_eq!(citations[0]["source_id"], "S1");
     assert_eq!(citations[0]["document_id"], doc_id.to_string());
     assert_eq!(citations[0]["chunk_index"], 0);
     assert_eq!(citations[0]["title"], "Employee Handbook");
@@ -105,9 +105,14 @@ async fn ask_end_to_end_dedicated_schema_routes_retrieval_and_cites_correctly() 
         .await;
     let schema_name = format!("tenant_{}", tenant_id.simple());
 
-    provision_service::provision_dedicated_schema(app.owner(), tenant_id, &schema_name)
-        .await
-        .expect("provision dedicated schema");
+    tenant_saas::services::promotion_service::promote_tenant(
+        app.owner(),
+        tenant_id,
+        &schema_name,
+        &tenant_saas::services::promotion_service::PromotionOptions::default(),
+    )
+    .await
+    .expect("promote dedicated schema");
 
     let doc_id = ingest_doc(
         &app,
@@ -217,7 +222,7 @@ async fn citations_drop_hallucinated_indices_and_return_empty_when_uncited() {
     };
     let llm = ScriptedLlm::with_complete([
         CompleteStep::Ok {
-            text: "Leave rolls over up to 10 days [1], see phantom [99] and [0].".into(),
+            text: "Leave rolls over up to 10 days [S1], see phantom [S99] and [S0].".into(),
             finish_reason: "stop".into(),
             usage: Some(LlmUsage {
                 input_tokens: 100,
@@ -250,7 +255,7 @@ async fn citations_drop_hallucinated_indices_and_return_empty_when_uncited() {
     )
     .await;
 
-    // 1. Hallucinated [99] and [0] are dropped; valid [1] kept.
+    // 1. Hallucinated [S99] and [S0] are dropped & stripped from answer; valid [S1] kept.
     let (status, body) = app
         .request(
             Method::POST,
@@ -260,9 +265,14 @@ async fn citations_drop_hallucinated_indices_and_return_empty_when_uncited() {
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    let ans = body["answer"].as_str().unwrap();
+    assert!(ans.contains("[S1]"), "{ans}");
+    assert!(!ans.contains("[S99]"), "{ans}");
+    assert!(!ans.contains("[S0]"), "{ans}");
     let cites = body["citations"].as_array().unwrap();
     assert_eq!(cites.len(), 1);
     assert_eq!(cites[0]["index"], 1);
+    assert_eq!(cites[0]["source_id"], "S1");
     assert_eq!(cites[0]["document_id"], doc_id.to_string());
 
     // 2. Uncited answer yields empty citations (never fabricated).
@@ -284,7 +294,7 @@ async fn prompt_injection_tags_are_escaped_inside_sources_block() {
         return;
     };
     let llm = ScriptedLlm::with_complete([CompleteStep::Ok {
-        text: "Safe answer [1].".into(),
+        text: "Safe answer [S1].".into(),
         finish_reason: "stop".into(),
         usage: None,
     }]);
@@ -337,7 +347,7 @@ async fn transient_error_retries_once_and_three_failures_trip_circuit_breaker() 
         // Request 1: fails once transiently, succeeds on retry (2 calls).
         CompleteStep::Transient(fast_retry),
         CompleteStep::Ok {
-            text: "Recovered [1].".into(),
+            text: "Recovered [S1].".into(),
             finish_reason: "stop".into(),
             usage: Some(LlmUsage {
                 input_tokens: 30,
@@ -379,7 +389,7 @@ async fn transient_error_retries_once_and_three_failures_trip_circuit_breaker() 
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["answer"], "Recovered [1].");
+    assert_eq!(body["answer"], "Recovered [S1].");
     assert_eq!(llm.call_count(), 2);
 
     // 2. Three failed requests trip the circuit breaker (each tries twice -> 6 more calls).
@@ -447,7 +457,7 @@ async fn micro_scoped_tx_releases_db_connection_during_llm_io() {
     let llm = ScriptedLlm::with_complete([CompleteStep::GatedOk {
         started: started.clone(),
         release: release.clone(),
-        text: "Finished after concurrent DB check [1].".into(),
+        text: "Finished after concurrent DB check [S1].".into(),
     }]);
 
     let mut state = base.state.clone().with_llm(llm);
@@ -578,4 +588,92 @@ async fn validation_auth_and_viewer_rbac_status_codes() {
         )
         .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn multi_section_markdown_cites_exact_section_heading_and_ignores_section_numbers() {
+    let Some(base) = TestApp::spawn().await else {
+        return;
+    };
+    let llm = ScriptedLlm::with_complete([CompleteStep::Ok {
+        text: "Proprietary source code must never be published in public repositories [S1] (section [9] / [15]) [S99].".into(),
+        finish_reason: "stop".into(),
+        usage: Some(LlmUsage {
+            input_tokens: 180,
+            output_tokens: 24,
+        }),
+    }]);
+    let state = base.state.clone().with_llm(llm.clone());
+    let app = base.with_state(state);
+
+    let session = app.create_session().await;
+    let tenant_id = app
+        .seed_membership(session.user_id, "owner", "active")
+        .await;
+
+    let rule_book = b"# IT COMPANY RULE BOOK\n\n\
+## 3. Working Hours, Attendance and Leave\n\n\
+Notify your manager as early as reasonably possible if you expect to arrive late.\n\n\
+## 7. Passwords and Account Security\n\n\
+Never share passwords, authentication codes, recovery codes, or access tokens.\n\n\
+## 9. Software Development and Code Management\n\n\
+Employees must never publish proprietary source code, internal documentation, or credentials in public repositories.\n\n\
+## 11. Incident Reporting\n\n\
+Report lost devices and accidental disclosures immediately to the designated security contact.\n";
+
+    let doc_id = ingest_doc(
+        &app,
+        tenant_id,
+        &session.access_token,
+        "rulebook.md",
+        "IT Company Rule Book",
+        rule_book,
+    )
+    .await;
+
+    let (status, body) = app
+        .request(
+            Method::POST,
+            &ask_path(tenant_id),
+            Some(json!({
+                "question": "Is it acceptable to upload proprietary source code to a public repository?",
+                "document_ids": [doc_id]
+            })),
+            Some(&session.access_token),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // Out-of-range [S99] stripped; valid [S1] preserved; bare [9]/[15] never treated as citations.
+    let answer = body["answer"].as_str().unwrap();
+    assert!(answer.contains("[S1]"), "{answer}");
+    assert!(!answer.contains("[S99]"), "{answer}");
+
+    let cites = body["citations"].as_array().unwrap();
+    assert_eq!(cites.len(), 1, "{cites:?}");
+    assert_eq!(cites[0]["source_id"], "S1");
+    assert_eq!(cites[0]["index"], 1);
+    assert_eq!(
+        cites[0]["heading"],
+        "9. Software Development and Code Management"
+    );
+    assert_eq!(
+        cites[0]["heading_path"],
+        json!([
+            "IT COMPANY RULE BOOK",
+            "9. Software Development and Code Management"
+        ])
+    );
+    assert_eq!(
+        cites[0]["embedding_version"],
+        tenant_saas::ingestion::chunker::EMBEDDING_VERSION
+    );
+
+    // Verify prompt XML used `<source id="S1"` with hierarchical `section="..."`.
+    let reqs = llm.captured_requests();
+    assert_eq!(reqs.len(), 1);
+    assert!(reqs[0].user_prompt.contains(r#"<source id="S1""#));
+    assert!(reqs[0].user_prompt.contains(
+        r#"section="IT COMPANY RULE BOOK > 9. Software Development and Code Management""#
+    ));
 }

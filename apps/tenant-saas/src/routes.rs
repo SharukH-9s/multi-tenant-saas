@@ -1,8 +1,8 @@
-use std::time::Duration;
+use std::{future::Future, net::SocketAddr, sync::Arc, time::Duration};
 
 use axum::{
-    http::{Request, StatusCode},
-    middleware::from_fn,
+    http::Request,
+    middleware::{from_fn, from_fn_with_state},
     routing::get,
     Router,
 };
@@ -10,14 +10,15 @@ use common_errors::AppError;
 use tower::ServiceBuilder;
 use tower_http::{
     request_id::{MakeRequestUuid, PropagateRequestIdLayer, SetRequestIdLayer},
-    timeout::TimeoutLayer,
     trace::{DefaultOnResponse, TraceLayer},
 };
 use tracing::Level;
 
-use crate::{app_state::AppState, handlers, middleware::inject_request_id};
-
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+use crate::{
+    app_state::AppState,
+    handlers,
+    middleware::{enforce_route_timeout, inject_request_id, record_http_metrics, RouteTimeouts},
+};
 
 /// Versioned API routes. Feature routers are merged here.
 fn api_v1(state: &AppState) -> Router<AppState> {
@@ -28,7 +29,8 @@ fn api_v1(state: &AppState) -> Router<AppState> {
         .merge(handlers::documents::router(state))
         .merge(handlers::search::router())
         .merge(handlers::rag::router())
-        .merge(handlers::usage::router());
+        .merge(handlers::usage::router())
+        .merge(handlers::audit::router());
 
     Router::new()
         .nest("/auth", handlers::auth::router())
@@ -45,6 +47,11 @@ async fn not_found() -> AppError {
 }
 
 pub fn build_router(state: AppState) -> Router {
+    let timeouts = RouteTimeouts::from_llm_timeout_secs(state.config.rag.llm_timeout_secs);
+    build_router_with_timeouts(state, timeouts)
+}
+
+pub fn build_router_with_timeouts(state: AppState, timeouts: RouteTimeouts) -> Router {
     let middleware = ServiceBuilder::new()
         .layer(SetRequestIdLayer::x_request_id(MakeRequestUuid)) // Assigns or preserves a unique UUID (x-request-id)
         .layer(
@@ -67,11 +74,6 @@ pub fn build_router(state: AppState) -> Router {
                 .on_response(DefaultOnResponse::new().level(Level::INFO)),
         )
         .layer(PropagateRequestIdLayer::x_request_id()) // Copies the x-request-id header onto the outgoing response
-        .layer(TimeoutLayer::with_status_code(
-            // Guards the request with a strict 30-second deadline
-            StatusCode::REQUEST_TIMEOUT,
-            REQUEST_TIMEOUT,
-        ))
         // Innermost: sees the request id set above and rewrites AppError bodies.
         .layer(from_fn(inject_request_id));
 
@@ -81,10 +83,107 @@ pub fn build_router(state: AppState) -> Router {
         .route("/health/live", get(handlers::health::liveness))
         .route("/health/ready", get(handlers::health::readiness))
         .route("/health/dependencies", get(handlers::health::dependencies))
+        .route("/metrics", get(handlers::metrics::prometheus))
         .nest("/api/v1", api) //
         .fallback(not_found)
+        .route_layer(from_fn_with_state(timeouts, enforce_route_timeout))
+        .route_layer(from_fn(record_http_metrics))
         .layer(middleware)
         .with_state(state)
+}
+
+/// Runs the Axum HTTP server with coordinated graceful shutdown (design §16.5,
+/// ADR-010 H8):
+///
+/// 1. Waits for `shutdown_trigger` (`Ctrl+C` / `SIGTERM` in production).
+/// 2. Immediately flips `state.shutting_down = true` so `/health/ready` returns
+///    `503 {"status": "draining"}` while `/health/live` stays `200`.
+/// 3. Waits `SHUTDOWN_READINESS_DRAIN_SECS` for load balancers to deregister.
+/// 4. Stops accepting new TCP connections and drains in-flight requests + active
+///    SSE streams up to `SHUTDOWN_GRACE_SECS`, then cancels remaining SSE streams
+///    via `state.shutdown_token`.
+/// 5. Closes PostgreSQL pools cleanly before returning.
+pub async fn serve_with_shutdown<F>(
+    listener: tokio::net::TcpListener,
+    state: AppState,
+    shutdown_trigger: F,
+) -> std::io::Result<()>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let router = build_router(state.clone());
+    let drain_duration = Duration::from_secs(state.config.shutdown.readiness_drain_secs);
+    let grace_duration = Duration::from_secs(state.config.shutdown.grace_secs);
+
+    let stop_accepting = Arc::new(tokio::sync::Notify::new());
+    let stop_accepting_wait = Arc::clone(&stop_accepting);
+
+    let coord_state = state.clone();
+    let coord = tokio::spawn(async move {
+        shutdown_trigger.await;
+        tracing::info!(
+            readiness_drain_secs = drain_duration.as_secs(),
+            grace_secs = grace_duration.as_secs(),
+            "API shutdown signal received; flipping readiness to draining"
+        );
+        coord_state.begin_shutdown();
+        if !drain_duration.is_zero() {
+            tokio::time::sleep(drain_duration).await;
+        }
+        stop_accepting.notify_waiters();
+
+        let deadline = tokio::time::Instant::now() + grace_duration;
+        while coord_state.tenant_stream_slots.total_active() > 0 {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                tracing::warn!(
+                    active_streams = coord_state.tenant_stream_slots.total_active(),
+                    "shutdown grace deadline reached; cancelling remaining SSE streams"
+                );
+                coord_state.cancel_shutdown_work();
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25).min(deadline - now)).await;
+        }
+    });
+
+    let serve_res = axum::serve(
+        listener,
+        router.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(async move {
+        stop_accepting_wait.notified().await;
+    })
+    .await;
+
+    state.cancel_shutdown_work();
+    let _ = coord.await;
+    state.db.close().await;
+    tracing::info!("API graceful shutdown complete");
+    serve_res
+}
+
+/// Resolves on Ctrl+C, or on SIGTERM on Unix platforms.
+pub async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        match signal(SignalKind::terminate()) {
+            Ok(mut term) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = term.recv() => {}
+                }
+            }
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }
 
 #[cfg(test)]
@@ -153,6 +252,10 @@ mod tests {
         let id = uuid::Uuid::new_v4();
         assert_eq!(
             get_status(&format!("/api/v1/tenants/{id}/members")).await,
+            StatusCode::UNAUTHORIZED,
+        );
+        assert_eq!(
+            get_status(&format!("/api/v1/tenants/{id}/audit-logs")).await,
             StatusCode::UNAUTHORIZED,
         );
     }

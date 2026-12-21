@@ -11,7 +11,12 @@ use uuid::Uuid;
 
 use crate::{
     app_state::AppState,
+    domain::{
+        audit::{AuditAction, AuditEntry, AuditMetadata, AuditRequestMeta, AuditResourceType},
+        tenant::ActiveOrSuspended,
+    },
     repositories::membership_repo::{self, InvitationRow, MemberRow, MembershipRow},
+    services::audit_service,
 };
 
 // ── Output types ──────────────────────────────────────────────────────────────
@@ -35,6 +40,7 @@ pub async fn invite_member(
     ctx: &TenantContext,
     email: &str,
     role: TenantRole,
+    meta: &AuditRequestMeta,
 ) -> Result<(), AppError> {
     ctx.require(Permission::MembersManage)?;
 
@@ -53,29 +59,33 @@ pub async fn invite_member(
         .await?;
 
     if let Some(target_user_id) = target_id {
-        let result =
+        let inserted =
             membership_repo::upsert_invited(&mut tx, target_user_id, role.as_str(), ctx.user_id())
-                .await;
+                .await?;
 
-        // ALREADY_MEMBER is silently swallowed — the endpoint always returns 202.
-        match result {
-            Ok(()) => {
-                tracing::info!(
-                    target: "audit",
-                    event = "member.invited",
-                    actor_user_id = %ctx.user_id(),
-                    tenant_id     = %ctx.tenant_id(),
-                    target_user_id = %target_user_id,
-                    role = role.as_str(),
-                );
-            }
-            Err(AppError::Conflict {
-                code: "ALREADY_MEMBER",
-                ..
-            }) => {
-                // No-op: idempotent invite.
-            }
-            Err(other) => return Err(other),
+        if inserted {
+            audit_service::record_in_tx(
+                &mut tx,
+                &AuditEntry {
+                    tenant_id: ctx.tenant_id(),
+                    actor_user_id: Some(ctx.user_id()),
+                    action: AuditAction::MemberInvited,
+                    resource_type: AuditResourceType::Membership,
+                    resource_id: Some(target_user_id.to_string()),
+                    request_id: meta.request_id.clone(),
+                    source_ip: meta.source_ip.clone(),
+                    metadata: AuditMetadata::member_invited(role.as_str()),
+                },
+            )
+            .await?;
+            tracing::info!(
+                target: "audit",
+                event = "member.invited",
+                actor_user_id = %ctx.user_id(),
+                tenant_id     = %ctx.tenant_id(),
+                target_user_id = %target_user_id,
+                role = role.as_str(),
+            );
         }
     }
     // Unknown email: commit an empty tx, return Ok (no enumeration).
@@ -112,7 +122,8 @@ pub async fn update_member(
     ctx: &TenantContext,
     target_user_id: Uuid,
     new_role: Option<TenantRole>,
-    new_status: Option<&str>,
+    new_status: Option<ActiveOrSuspended>,
+    meta: &AuditRequestMeta,
 ) -> Result<MembershipRow, AppError> {
     ctx.require(Permission::MembersManage)?;
 
@@ -123,10 +134,19 @@ pub async fn update_member(
 
     let mut tx = begin_tenant_tx(&state.db, ctx).await?;
 
-    // Load target to check their current role before writing.
-    let current = membership_repo::find_member(&mut tx, target_user_id)
+    // Lock target row FOR UPDATE to prevent concurrent role-escalation races.
+    let current = membership_repo::find_member_for_update(&mut tx, target_user_id)
         .await?
         .ok_or(AppError::NotFound)?;
+
+    // Never allow admins/owners to force-activate a pending invitation without
+    // the invited user explicitly accepting via POST /invitations/{id}/accept.
+    if current.status == "invited" && new_status == Some(ActiveOrSuspended::Active) {
+        return Err(AppError::Conflict {
+            code: "INVITATION_PENDING",
+            message: "Invited members must accept their invitation before becoming active.".into(),
+        });
+    }
 
     let current_role: TenantRole = current
         .role
@@ -145,11 +165,33 @@ pub async fn update_member(
         }
     }
 
+    let forbid_owner_target = ctx.role() != TenantRole::Owner;
     let updated = membership_repo::update_member(
         &mut tx,
         target_user_id,
         new_role.map(|r| r.as_str()),
-        new_status,
+        new_status.map(ActiveOrSuspended::as_str),
+        forbid_owner_target,
+    )
+    .await?;
+
+    audit_service::record_in_tx(
+        &mut tx,
+        &AuditEntry {
+            tenant_id: ctx.tenant_id(),
+            actor_user_id: Some(ctx.user_id()),
+            action: AuditAction::MemberRoleChanged,
+            resource_type: AuditResourceType::Membership,
+            resource_id: Some(target_user_id.to_string()),
+            request_id: meta.request_id.clone(),
+            source_ip: meta.source_ip.clone(),
+            metadata: AuditMetadata::member_role_changed(
+                &current.role,
+                &updated.role,
+                &current.status,
+                &updated.status,
+            ),
+        },
     )
     .await?;
 
@@ -176,16 +218,18 @@ pub async fn remove_member(
     state: &AppState,
     ctx: &TenantContext,
     target_user_id: Uuid,
+    meta: &AuditRequestMeta,
 ) -> Result<(), AppError> {
-    ctx.require(Permission::MembersManage)?;
-
     let is_self = target_user_id == ctx.user_id();
+    if !is_self {
+        ctx.require(Permission::MembersManage)?;
+    }
 
     let mut tx = begin_tenant_tx(&state.db, ctx).await?;
 
     if !is_self {
-        // Load to enforce escalation rules against the target's role.
-        let current = membership_repo::find_member(&mut tx, target_user_id)
+        // Lock target row FOR UPDATE to enforce escalation rules safely.
+        let current = membership_repo::find_member_for_update(&mut tx, target_user_id)
             .await?
             .ok_or(AppError::NotFound)?;
 
@@ -199,8 +243,23 @@ pub async fn remove_member(
         }
     }
 
+    let forbid_owner_target = !is_self && ctx.role() != TenantRole::Owner;
     // The last-owner DB trigger fires here if needed.
-    membership_repo::delete_member(&mut tx, target_user_id).await?;
+    membership_repo::delete_member(&mut tx, target_user_id, forbid_owner_target).await?;
+    audit_service::record_in_tx(
+        &mut tx,
+        &AuditEntry {
+            tenant_id: ctx.tenant_id(),
+            actor_user_id: Some(ctx.user_id()),
+            action: AuditAction::MemberRemoved,
+            resource_type: AuditResourceType::Membership,
+            resource_id: Some(target_user_id.to_string()),
+            request_id: meta.request_id.clone(),
+            source_ip: meta.source_ip.clone(),
+            metadata: AuditMetadata::member_removed(is_self),
+        },
+    )
+    .await?;
     tx.commit().await?;
 
     tracing::info!(
@@ -235,6 +294,7 @@ pub async fn accept_invitation(
     state: &AppState,
     user_id: Uuid,
     tenant_id: Uuid,
+    meta: &AuditRequestMeta,
 ) -> Result<(), AppError> {
     // Open user-scoped tx, then set tenant GUC so RLS allows updating this tenant's membership.
     // Atomically verified in membership_repo (WHERE status = 'invited').
@@ -245,6 +305,20 @@ pub async fn accept_invitation(
         .await?;
 
     membership_repo::accept_invitation(&mut tx, user_id, tenant_id).await?;
+    audit_service::record_in_tx(
+        &mut tx,
+        &AuditEntry {
+            tenant_id,
+            actor_user_id: Some(user_id),
+            action: AuditAction::MemberJoined,
+            resource_type: AuditResourceType::Membership,
+            resource_id: Some(user_id.to_string()),
+            request_id: meta.request_id.clone(),
+            source_ip: meta.source_ip.clone(),
+            metadata: AuditMetadata::member_joined(),
+        },
+    )
+    .await?;
     tx.commit().await?;
 
     tracing::info!(

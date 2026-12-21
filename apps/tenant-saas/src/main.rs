@@ -1,44 +1,57 @@
-use std::net::SocketAddr;
 use std::sync::Arc;
 
 use anyhow::Context;
 use common_config::AppConfig;
-use sqlx::PgPool;
+use sqlx::{postgres::PgPoolOptions, PgPool};
 use tenant_saas::{app_state::AppState, routes};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let config = AppConfig::load()?;
-    common_telemetry::init_tracing(&config.app.rust_log);
+    let mut telemetry_cfg = config.telemetry.clone();
+    if telemetry_cfg.service_name == "tenant-saas" {
+        telemetry_cfg.service_name = "tenant-saas-api".into();
+    }
+    let mut telemetry_guard =
+        common_telemetry::init_telemetry(&config.app.rust_log, &telemetry_cfg);
+
+    let is_reconcile = std::env::args().nth(1).as_deref() == Some("reconcile-orphans");
+    let is_deep = is_reconcile && std::env::args().skip(2).any(|arg| arg == "--deep");
 
     // Migrations run in-process only in development. In production a separate
     // job runs them first, so replicas never race on the schema.
-    if config.app.env == "development" {
+    if !is_reconcile && config.app.env == "development" {
         run_migrations(&config).await?;
-    } else {
+    } else if !is_reconcile {
         tracing::info!("Skipping in-process migrations; run the migration job separately");
     }
 
     let db = common_database::create_pool(&config.database).await?;
+    let state = AppState::new(db, Arc::new(config.clone()))?;
 
-    let mut state = AppState::new(db, Arc::new(config.clone()))?;
-    if let Some(migration_url) = config.database.migration_url.as_deref() {
-        if let Ok(owner_pool) = PgPool::connect(migration_url).await {
-            state = state.with_owner_pool(owner_pool);
+    if is_reconcile {
+        tracing::info!(deep = is_deep, "Running storage orphan reconciliation");
+        if is_deep {
+            let url = config
+                .database
+                .migration_url
+                .as_deref()
+                .context("DATABASE_MIGRATION_URL is required for `reconcile-orphans --deep`")?;
+            let owner_pool = PgPoolOptions::new()
+                .max_connections(2)
+                .connect(url)
+                .await
+                .context("connect owner pool for deep orphan sweep")?;
+            let res =
+                tenant_saas::services::storage_reconciler::reconcile_with_deep(&state, &owner_pool)
+                    .await;
+            owner_pool.close().await;
+            res?;
+        } else {
+            tenant_saas::services::storage_reconciler::reconcile_runtime(&state).await?;
         }
-    }
-
-    if std::env::args().nth(1).as_deref() == Some("reconcile-orphans") {
-        tracing::info!("Running storage orphan reconciliation");
-        let report = tenant_saas::services::storage_reconciler::reconcile(&state, false).await?;
-        tracing::info!(
-            retried = report.retried,
-            deleted = report.deleted,
-            still_failing = report.still_failing,
-            swept = report.swept,
-            finalized = report.finalized,
-            "Reconcile report"
-        );
+        state.db.close().await;
+        telemetry_guard.shutdown();
         return Ok(());
     }
 
@@ -47,13 +60,11 @@ async fn main() -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     tracing::info!(address = %addr, "API listening");
 
-    // ConnectInfo<SocketAddr> makes the TCP peer address available to `ClientIp`.
-    axum::serve(
-        listener,
-        routes::build_router(state).into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .await?;
+    // Coordinated graceful shutdown: readiness drain -> stop accepting ->
+    // drain in-flight HTTP & SSE -> close DB pools -> flush OTel spans.
+    routes::serve_with_shutdown(listener, state, routes::shutdown_signal()).await?;
 
+    telemetry_guard.shutdown();
     Ok(())
 }
 

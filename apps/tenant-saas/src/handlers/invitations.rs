@@ -5,27 +5,38 @@
 //! `POST /api/v1/invitations/:tenant_id/accept`  — accept a pending invite.
 
 use axum::{
-    extract::{Path, State},
+    extract::{DefaultBodyLimit, Path, State},
     http::StatusCode,
-    response::IntoResponse,
+    response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
 };
 use chrono::{DateTime, Utc};
-use common_auth::TenantRole;
+use common_auth::{Permission, TenantRole};
 use common_errors::{ApiJson, AppError};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
     app_state::AppState,
-    auth::extractors::{AuthUser, TenantCtx},
-    services::membership_service,
+    auth::{
+        client_ip::RequestAuditMeta,
+        extractors::{AuthUser, TenantCtx},
+    },
+    domain::user::Email,
+    services::{
+        membership_service,
+        rate_limiter::{with_rate_limit_headers, RateLimitClass},
+    },
 };
+
+const MAX_BODY_BYTES: usize = 32 * 1024;
 
 /// Router mounted at `/tenants/:tenant_id` for the invite sub-resource.
 pub fn tenant_invitations_router() -> Router<AppState> {
-    Router::new().route("/invitations", post(invite_member))
+    Router::new()
+        .route("/invitations", post(invite_member))
+        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
 }
 
 /// Router mounted at `/invitations` for user-scoped invitation actions.
@@ -33,6 +44,7 @@ pub fn invitations_router() -> Router<AppState> {
     Router::new()
         .route("/", get(list_invitations))
         .route("/{tenant_id}/accept", post(accept_invitation))
+        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
 }
 
 // ── Request / response types ──────────────────────────────────────────────────
@@ -58,16 +70,35 @@ struct InvitationResponse {
 async fn invite_member(
     State(state): State<AppState>,
     TenantCtx(ctx): TenantCtx,
+    RequestAuditMeta(meta): RequestAuditMeta,
     ApiJson(body): ApiJson<InviteRequest>,
-) -> Result<impl IntoResponse, AppError> {
-    let role = body
-        .role
-        .parse::<TenantRole>()
-        .map_err(|_| AppError::Validation(format!("unknown role '{}'", body.role)))?;
+) -> Response {
+    if let Err(err) = ctx.require(Permission::MembersManage) {
+        return err.into_response();
+    }
 
-    membership_service::invite_member(&state, &ctx, &body.email, role).await?;
+    let rl = match state
+        .rate_limiter
+        .check_tenant(RateLimitClass::Invite, ctx.tenant_id(), ctx.plan)
+        .await
+    {
+        Ok(info) => info,
+        Err(rej) => return rej.into_response(),
+    };
 
-    Ok(StatusCode::ACCEPTED)
+    let res: Result<StatusCode, AppError> = async {
+        let email = Email::parse(&body.email)?;
+        let role = body
+            .role
+            .parse::<TenantRole>()
+            .map_err(|_| AppError::Validation(format!("unknown role '{}'", body.role)))?;
+
+        membership_service::invite_member(&state, &ctx, email.as_str(), role, &meta).await?;
+        Ok(StatusCode::ACCEPTED)
+    }
+    .await;
+
+    with_rate_limit_headers(rl, res)
 }
 
 async fn list_invitations(
@@ -93,8 +124,9 @@ async fn list_invitations(
 async fn accept_invitation(
     State(state): State<AppState>,
     AuthUser(principal): AuthUser,
+    RequestAuditMeta(meta): RequestAuditMeta,
     Path(tenant_id): Path<Uuid>,
 ) -> Result<impl IntoResponse, AppError> {
-    membership_service::accept_invitation(&state, principal.user_id, tenant_id).await?;
+    membership_service::accept_invitation(&state, principal.user_id, tenant_id, &meta).await?;
     Ok(StatusCode::NO_CONTENT)
 }
