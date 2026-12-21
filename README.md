@@ -24,14 +24,16 @@ portfolio-engine/
 │   ├── common-storage/     # Object storage abstraction (S3/MinIO, local FS, in-memory)
 │   └── common-messaging/   # Ingestion event schema and Redis Streams client
 ├── apps/
-│   └── tenant-saas/        # Axum API + ingestion worker binaries (migrations live in `migrations/`)
-├── tests/                  # Integration and security test suites
-├── infra/                  # Docker Compose and Postgres init scripts
+│   └── tenant-saas/        # Axum API, ingestion worker, and `promote-tenant` operator CLI (`migrations/001..016`)
+├── tests/                  # Integration, security, relevance eval, and k6/Rust performance suites
+├── scripts/                # Automated PostgreSQL backup & restore drill (`backup-restore-drill.{ps1,sh}`)
+├── infra/                  # Docker Compose (Postgres+pgvector, Redis, MinIO, optional OTel/Prometheus/Grafana)
 └── docs/
-    ├── adr/                # Architecture Decision Records (ADR-001 – ADR-007)
-    ├── api/                # HTTP API reference (documents.md)
-    ├── architecture/       # Design notes (ingestion.md)
-    └── runbooks/           # Operational runbooks (orphan-cleanup, ingestion-recovery)
+    ├── adr/                # Architecture Decision Records (ADR-001 – ADR-010)
+    ├── api/                # HTTP API references (documents, search, rag, audit)
+    ├── architecture/       # Design notes (ingestion, search)
+    ├── benchmarks/         # Measured Phase 5 search/promotion & Phase 7 hardening reports
+    └── runbooks/           # Operational runbooks (orphan-cleanup, ingestion-recovery, search-indexes, tenant-promotion, backup-and-restore)
 ```
 
 ## Quick Start
@@ -220,17 +222,20 @@ curl http://localhost:8080/api/v1/tenants/$TENANT_ID \
 
 ### Reconcile Orphaned Objects
 
-The reconciler sweeps for objects in S3 that have no corresponding database row (e.g., after a failed upload) and cleans up documents stuck in a `deleting` state.
+The reconciler sweeps for objects in S3 that have no corresponding database row (e.g., after a failed upload) and cleans up documents stuck in a `deleting` state. Long-running API and worker servers never hold `db_owner` credentials; `tenant-saas-worker` periodically runs shallow Pass 1 + Pass 2 via `app_runtime`, while Pass 3 (`--deep`) runs as a one-shot CLI CronJob with `DATABASE_MIGRATION_URL`.
 
 ```sh
-# Run one reconciliation pass (dry-run: false — will delete confirmed orphans)
+# Run shallow reconciliation (Pass 1 retry + Pass 2 stuck-deleting via app_runtime)
 ./tenant-saas-api reconcile-orphans
 
+# Run full reconciliation including Pass 3 deep bucket sweep (requires DATABASE_MIGRATION_URL)
+./tenant-saas-api reconcile-orphans --deep
+
 # Schedule nightly via cron (append output to a log file)
-0 2 * * * /path/to/tenant-saas-api reconcile-orphans >> /var/log/tenant-saas/reconcile.log 2>&1
+0 2 * * * /path/to/tenant-saas-api reconcile-orphans --deep >> /var/log/tenant-saas/reconcile.log 2>&1
 ```
 
-The command exits `0` on success and prints a JSON `ReconcileReport`. See [`docs/runbooks/orphan-cleanup.md`](docs/runbooks/orphan-cleanup.md) for diagnostics and escalation guidance.
+The command exits `0` on success and logs structured `ReconcileReport` counters. See [`docs/runbooks/orphan-cleanup.md`](docs/runbooks/orphan-cleanup.md) for diagnostics and escalation guidance.
 
 ## Environment Variables
 
@@ -239,7 +244,7 @@ The command exits `0` on success and prints a JSON `ReconcileReport`. See [`docs
 | `DATABASE_URL` | URL | — | PostgreSQL connection string for `app_runtime` |
 | `DATABASE_MIGRATION_URL` | URL | — | PostgreSQL connection string for `db_owner` (migrations & fixtures) |
 | `REDIS_URL` | URL | — | Redis connection string |
-| `OBJECT_STORAGE_BACKEND` | string | `memory` | Storage backend: `s3`, `local`, or `memory` |
+| `OBJECT_STORAGE_BACKEND` | string | `s3` | Storage backend: `s3`, `local`, or `memory` |
 | `OBJECT_STORAGE_ENDPOINT` | URL | — | S3/MinIO endpoint (required when backend is `s3`) |
 | `OBJECT_STORAGE_BUCKET` | string | — | Bucket name (required when backend is `s3` or `local`) |
 | `OBJECT_STORAGE_ACCESS_KEY` | string | — | S3 access key |
