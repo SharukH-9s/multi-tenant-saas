@@ -1,0 +1,71 @@
+{
+  "uid": "tenant-saas-rag",
+  "title": "6. RAG Latency, Tokens & Cost",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "15s",
+  "tags": ["tenant-saas", "rag", "ai"],
+  "time": { "from": "now-1h", "to": "now" },
+  "panels": [
+    {
+      "id": 1,
+      "type": "timeseries",
+      "title": "RAG LLM Requests by Operation & Outcome (/s)",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        {
+          "expr": "sum by (operation, outcome) (rate(ai_llm_requests_total[5m]))",
+          "legendFormat": "{{operation}} ({{outcome}})"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "RAG TTFT & Total Duration P95 (s)",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(ai_llm_ttft_seconds_bucket[5m])))",
+          "legendFormat": "TTFT P95"
+        },
+        {
+          "expr": "histogram_quantile(0.95, sum by (le, operation) (rate(ai_llm_duration_seconds_bucket[5m])))",
+          "legendFormat": "Duration P95 ({{operation}})"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "timeseries",
+      "title": "AI Token Throughput by Direction (/s)",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 8 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        {
+          "expr": "sum by (direction) (rate(ai_tokens_total[5m]))",
+          "legendFormat": "{{direction}}"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "timeseries",
+      "title": "Active SSE Streams & Cumulative Estimated USD",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 8 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        {
+          "expr": "rag_active_streams",
+          "legendFormat": "active SSE streams"
+        },
+        {
+          "expr": "sum by (model) (ai_estimated_cost_usd_total)",
+          "legendFormat": "est USD ({{model}})"
+        }
+      ]
+    }
+  ]
+}

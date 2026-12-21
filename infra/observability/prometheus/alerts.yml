@@ -1,0 +1,153 @@
+# Baseline Prometheus alert rules (Phase 7, design §18.4, ADR-010 H7).
+#
+# IMPORTANT: Numeric thresholds below are initial PLACEHOLDER SLOs. Per design
+# §18.4, calibrate each threshold after observing real production traffic
+# baselines rather than keeping arbitrary defaults.
+
+groups:
+  - name: tenant-saas-api
+    rules:
+      - alert: ApiHigh5xxRate
+        expr: >
+          (
+            sum(rate(http_requests_total{status_class="5xx"}[5m]))
+            /
+            clamp_min(sum(rate(http_requests_total[5m])), 1e-9)
+          ) > 0.02
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "API 5xx error rate exceeds 2% placeholder SLO"
+          description: "More than 2% of HTTP requests returned 5xx over the last 5 minutes."
+
+      - alert: ApiHighP95Latency
+        expr: >
+          histogram_quantile(
+            0.95,
+            sum by (le, route) (rate(http_request_duration_seconds_bucket{route!="/api/v1/tenants/{tenant_id}/rag/ask/stream"}[5m]))
+          ) > 1.0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "API P95 latency exceeds 1.0s placeholder SLO on {{ $labels.route }}"
+          description: "Route {{ $labels.route }} P95 latency stayed above 1.0s for 5 minutes."
+
+      - alert: HighRateLimitRejections
+        expr: sum(rate(rate_limit_rejections_total[5m])) > 5
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Elevated per-tenant or auth rate-limit rejections"
+          description: "Rate-limit rejections exceeded 5 req/s over 5 minutes (possible noisy neighbor or abuse)."
+
+  - name: tenant-saas-database
+    rules:
+      - alert: PostgresPoolSaturation
+        expr: >
+          (
+            (db_pool_connections_size - db_pool_connections_idle)
+            /
+            clamp_min(db_pool_connections_size, 1)
+          ) > 0.85
+          and db_pool_connections_size > 0
+        for: 3m
+        labels:
+          severity: warning
+        annotations:
+          summary: "PostgreSQL connection pool utilization above 85% placeholder threshold"
+          description: "Service {{ $labels.job }} has more than 85% of pool connections in use for 3 minutes."
+
+      - alert: MissingDatabaseBackup
+        expr: >
+          (time() - pg_backup_last_success_timestamp_seconds) > 93600
+        for: 15m
+        labels:
+          severity: critical
+        annotations:
+          summary: "No successful PostgreSQL backup recorded in the last 26 hours"
+          description: "Verify scheduled backup job and run docs/runbooks/backup-and-restore.md checks (placeholder 26h window; push timestamp from backup cron/exporter)."
+
+  - name: tenant-saas-ingestion
+    rules:
+      - alert: OutboxOldestEventLagHigh
+        expr: outbox_oldest_event_age_seconds > 60
+        for: 3m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Outbox oldest unpublished event age exceeds 60s placeholder SLO"
+          description: "Oldest outbox row has been unpublished for > 60s. Check Redis connectivity and outbox_publisher task."
+
+      - alert: OutboxBacklogGrowing
+        expr: outbox_pending_events > 100
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Outbox pending backlog exceeds 100 events placeholder threshold"
+          description: "More than 100 unpublished outbox events queued for over 5 minutes."
+
+      - alert: IngestionFailureRateElevated
+        expr: >
+          (
+            sum(rate(ingestion_jobs_processed_total{outcome="failed"}[15m]))
+            /
+            clamp_min(sum(rate(ingestion_jobs_processed_total[15m])), 1e-9)
+          ) > 0.10
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Ingestion permanent failure rate exceeds 10% placeholder threshold"
+          description: "Over 10% of processed ingestion jobs failed permanently in the last 15 minutes."
+
+  - name: tenant-saas-ai-and-resilience
+    rules:
+      - alert: EmbeddingProviderErrorRateElevated
+        expr: >
+          (
+            sum(rate(ai_embed_requests_total{outcome!="succeeded"}[5m]))
+            /
+            clamp_min(sum(rate(ai_embed_requests_total[5m])), 1e-9)
+          ) > 0.05
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Embedding provider error rate exceeds 5% placeholder threshold"
+          description: "Embedding provider errors/timeouts exceeded 5% over 5 minutes; searches may degrade to lexical-only."
+
+      - alert: LlmProviderErrorRateElevated
+        expr: >
+          (
+            sum(rate(ai_llm_requests_total{outcome="failed"}[5m]))
+            /
+            clamp_min(sum(rate(ai_llm_requests_total[5m])), 1e-9)
+          ) > 0.05
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "LLM provider error rate exceeds 5% placeholder threshold"
+          description: "Over 5% of RAG LLM calls failed over the last 5 minutes."
+
+      - alert: DependencyCircuitBreakerOpen
+        expr: max by (dependency) (circuit_breaker_open) == 1
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Circuit breaker open for dependency {{ $labels.dependency }}"
+          description: "Circuit breaker for {{ $labels.dependency }} has been open for over 1 minute."
+
+      - alert: TenantQuotaRejectionsElevated
+        expr: sum by (class) (rate(quota_rejections_total[15m])) > 1
+        for: 10m
+        labels:
+          severity: info
+        annotations:
+          summary: "Sustained tenant quota rejections for {{ $labels.class }}"
+          description: "Tenants are repeatedly hitting {{ $labels.class }} quotas (storage or monthly AI budget)."

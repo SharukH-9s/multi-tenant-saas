@@ -1,0 +1,58 @@
+{
+  "uid": "tenant-saas-postgres-pool",
+  "title": "2. PostgreSQL & Pool Health",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "15s",
+  "tags": ["tenant-saas", "postgres"],
+  "time": { "from": "now-1h", "to": "now" },
+  "panels": [
+    {
+      "id": 1,
+      "type": "timeseries",
+      "title": "Connection Pool Size vs Idle",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        {
+          "expr": "db_pool_connections_size",
+          "legendFormat": "total ({{service}})"
+        },
+        {
+          "expr": "db_pool_connections_idle",
+          "legendFormat": "idle ({{service}})"
+        },
+        {
+          "expr": "db_pool_connections_size - db_pool_connections_idle",
+          "legendFormat": "active ({{service}})"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "Pool Acquire Wait P95 by Operation (s)",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.95, sum by (le, operation) (rate(db_pool_acquire_duration_seconds_bucket[5m])))",
+          "legendFormat": "P95 {{operation}}"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "gauge",
+      "title": "Pool Utilization (%)",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 8 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        {
+          "expr": "100 * (db_pool_connections_size - db_pool_connections_idle) / clamp_min(db_pool_connections_size, 1)",
+          "legendFormat": "{{service}}"
+        }
+      ]
+    }
+  ]
+}

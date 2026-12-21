@@ -1,0 +1,50 @@
+{
+  "uid": "tenant-saas-quotas",
+  "title": "7. Tenant Usage, Quotas & Circuit Breakers",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "15s",
+  "tags": ["tenant-saas", "quotas", "hardening"],
+  "time": { "from": "now-1h", "to": "now" },
+  "panels": [
+    {
+      "id": 1,
+      "type": "timeseries",
+      "title": "Quota Rejections by Resource Class (/s)",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        {
+          "expr": "sum by (class) (rate(quota_rejections_total[5m]))",
+          "legendFormat": "{{class}}"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "Per-Tenant Rate-Limit & SSE Cap Rejections (/s)",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        {
+          "expr": "sum by (class, outcome) (rate(rate_limit_rejections_total[5m]))",
+          "legendFormat": "{{class}} ({{outcome}})"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "All Dependency Circuit Breakers (0 = Closed, 1 = Open)",
+      "gridPos": { "h": 8, "w": 24, "x": 0, "y": 8 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        {
+          "expr": "circuit_breaker_open",
+          "legendFormat": "{{dependency}}"
+        }
+      ]
+    }
+  ]
+}
