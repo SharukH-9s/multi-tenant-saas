@@ -66,7 +66,7 @@ export const options = {
   },
 };
 
-// A small set of representative keyword queries
+// Mix of identifier, keyword, and natural-language multi-word queries (stresses ranked-OR + HNSW)
 const QUERIES = [
   { query: 'SKU-1000', limit: 10 },
   { query: 'policy compliance retention', limit: 10 },
@@ -74,8 +74,8 @@ const QUERIES = [
   { query: 'backup recovery incident schedule', limit: 10 },
   { query: 'deployment configuration environment', limit: 5 },
   { query: 'encryption certificate security access', limit: 10 },
-  { query: 'approval workflow request response', limit: 10 },
-  { query: 'threshold metric alert notification', limit: 10 },
+  { query: 'how does the backup recovery schedule work during an incident', limit: 10 },
+  { query: 'what are the compliance retention policy requirements for security audit logs', limit: 10 },
 ];
 
 const headers = {

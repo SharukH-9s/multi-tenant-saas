@@ -1,9 +1,11 @@
 mod cross_tenant_api;
+mod cross_tenant_audit;
 mod cross_tenant_documents;
 mod cross_tenant_rag;
 mod cross_tenant_search;
 mod escalation;
 mod ingestion_rls;
 mod pool_reuse;
+mod promotion_adversarial;
 mod rls_policies;
 mod runtime_role;

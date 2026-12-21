@@ -60,6 +60,24 @@ jobs:
             exit 1
           fi
           echo "pure-module sqlx guard: PASS"
+      - name: Verify hnsw.iterative_scan never uses invalid 'relaxed' value (Phase 5 F1)
+        run: |
+          hits=$(grep -rn "iterative_scan.*'relaxed'" apps/ || true)
+          if [ -n "$hits" ]; then
+            echo "FORBIDDEN: invalid hnsw.iterative_scan value 'relaxed' (must be 'relaxed_order'):"
+            echo "$hits"
+            exit 1
+          fi
+          echo "hnsw.iterative_scan grep guard: PASS"
+      - name: Verify runtime AppState/worker never hold db_owner pool
+        run: |
+          hits=$(grep -rn "owner_pool" apps/tenant-saas/src/app_state.rs apps/tenant-saas/src/routes.rs apps/tenant-saas/src/bin/worker.rs || true)
+          if [ -n "$hits" ]; then
+            echo "FORBIDDEN: owner_pool referenced in long-running server/worker state:"
+            echo "$hits"
+            exit 1
+          fi
+          echo "no runtime owner_pool guard: PASS"
 
   test:
     name: Tests
@@ -136,7 +154,7 @@ jobs:
           psql "$MIGRATION_URL" -c "
             SELECT relname, relrowsecurity, relforcerowsecurity
             FROM pg_class
-            WHERE relname IN ('tenants', 'memberships', 'users', 'documents', 'ingestion_jobs', 'document_chunks', 'usage_records');
+            WHERE relname IN ('tenants', 'memberships', 'users', 'documents', 'ingestion_jobs', 'document_chunks', 'usage_records', 'audit_logs');
           "
           # Verify app_runtime cannot select password_hash directly
           output=$(psql "$RUNTIME_URL" -c "SELECT password_hash FROM users;" 2>&1 || true)
@@ -167,11 +185,62 @@ jobs:
           echo "$output"
           echo "$output" | grep -q "permission denied"
           echo "app_runtime DELETE usage_records denial: PASS"
-      - name: Verify search indexes exist (Phase 5 T1)
+          # Audit logs are append-only: SELECT + INSERT only
+          output=$(psql "$RUNTIME_URL" -c "UPDATE audit_logs SET action = 'tampered';" 2>&1 || true)
+          echo "$output"
+          echo "$output" | grep -q "permission denied"
+          echo "app_runtime UPDATE audit_logs denial: PASS"
+          output=$(psql "$RUNTIME_URL" -c "DELETE FROM audit_logs;" 2>&1 || true)
+          echo "$output"
+          echo "$output" | grep -q "permission denied"
+          echo "app_runtime DELETE audit_logs denial: PASS"
+          # Option B.1 hardening (migration 013) & Phase 1-4 hardening (migration 016):
+          # app_runtime must never mutate routing columns, tenant plan, or immutable doc fields.
+          output=$(psql "$RUNTIME_URL" -c "UPDATE tenants SET dedicated_schema = 'tenant_evil';" 2>&1 || true)
+          echo "$output"
+          echo "$output" | grep -q "permission denied"
+          echo "app_runtime UPDATE tenants.dedicated_schema denial: PASS"
+          output=$(psql "$RUNTIME_URL" -c "UPDATE tenants SET promotion_fenced = true;" 2>&1 || true)
+          echo "$output"
+          echo "$output" | grep -q "permission denied"
+          echo "app_runtime UPDATE tenants.promotion_fenced denial: PASS"
+          output=$(psql "$RUNTIME_URL" -c "UPDATE tenants SET plan = 'enterprise';" 2>&1 || true)
+          echo "$output"
+          echo "$output" | grep -q "permission denied"
+          echo "app_runtime UPDATE tenants.plan denial: PASS"
+          output=$(psql "$RUNTIME_URL" -c "UPDATE users SET email = 'pwn@example.com';" 2>&1 || true)
+          echo "$output"
+          echo "$output" | grep -q "permission denied"
+          echo "app_runtime UPDATE users denial: PASS"
+          output=$(psql "$RUNTIME_URL" -c "UPDATE documents SET object_key = 'tampered';" 2>&1 || true)
+          echo "$output"
+          echo "$output" | grep -q "permission denied"
+          echo "app_runtime UPDATE documents.object_key denial: PASS"
+          # Verify Phase 2 RLS is enabled on tenants, memberships, and users
+          rls_p2=$(psql "$MIGRATION_URL" -tAc "
+            SELECT count(*)
+            FROM pg_class
+            WHERE relname IN ('tenants', 'memberships', 'users')
+              AND relrowsecurity;
+          ")
+          [ "$rls_p2" = "3" ] || { echo "Phase 2 RLS must be enabled on tenants, memberships, and users, got count=$rls_p2"; exit 1; }
+          echo "Phase 2 RLS enabled: PASS"
+          # Option B.1 hardening: app_runtime must never execute provisioning DDL functions
+          for fn in \
+            "public.provision_dedicated_schema(uuid, text)" \
+            "public.provision_dedicated_schema_ddl(uuid, text)" \
+            "public.validate_dedicated_schema_name(text)"; do
+            has_priv=$(psql "$MIGRATION_URL" -tAc "SELECT has_function_privilege('app_runtime', '$fn', 'EXECUTE');")
+            [ "$has_priv" = "f" ] || { echo "FORBIDDEN: app_runtime has EXECUTE on $fn"; exit 1; }
+          done
+          echo "app_runtime provisioning function EXECUTE denial: PASS"
+      - name: Verify search and dedicated-schema indexes exist (Phase 5 T1 / 013)
         run: |
-          count=$(psql "$MIGRATION_URL" -Atc "SELECT count(*) FROM pg_indexes WHERE tablename = 'document_chunks' AND indexname IN ('document_chunks_tsv_idx', 'document_chunks_embedding_hnsw_idx');")
+          count=$(psql "$MIGRATION_URL" -Atc "SELECT count(*) FROM pg_indexes WHERE schemaname = 'public' AND tablename = 'document_chunks' AND indexname IN ('document_chunks_tsv_idx', 'document_chunks_embedding_hnsw_idx');")
           test "$count" = "2"
-          echo "search indexes: PASS"
+          uniq=$(psql "$MIGRATION_URL" -Atc "SELECT count(*) FROM pg_indexes WHERE schemaname = 'public' AND tablename = 'tenants' AND indexname = 'tenants_dedicated_schema_unique';")
+          test "$uniq" = "1"
+          echo "search & dedicated-schema indexes: PASS"
       - name: Verify ingestion tables keep RLS without FORCE (plan D2)
         run: |
           # The sweeper is a SECURITY DEFINER function owned by db_owner. It only
@@ -181,7 +250,7 @@ jobs:
           bad=$(psql "$MIGRATION_URL" -tAc "
             SELECT string_agg(relname, ',')
             FROM pg_class
-            WHERE relname IN ('ingestion_jobs', 'document_chunks')
+            WHERE relname IN ('ingestion_jobs', 'document_chunks', 'usage_records', 'audit_logs')
               AND (NOT relrowsecurity OR relforcerowsecurity);
           ")
           if [ -n "$bad" ]; then
@@ -189,21 +258,42 @@ jobs:
             exit 1
           fi
           echo "ingestion RLS ENABLE/no-FORCE: PASS"
-      - name: Verify sweep_ingestion_jobs is a locked-down definer function
+      - name: Verify cross-tenant SECURITY DEFINER functions are locked down
         run: |
-          result=$(psql "$MIGRATION_URL" -tAc "
-            SELECT p.prosecdef,
-                   coalesce(array_to_string(p.proconfig, ','), '') LIKE '%search_path=%',
-                   p.proacl IS NOT NULL
-                     AND NOT EXISTS (SELECT 1 FROM aclexplode(p.proacl) a
-                                      WHERE a.grantee = 0 AND a.privilege_type = 'EXECUTE'),
-                   has_function_privilege('app_runtime', p.oid, 'EXECUTE')
+          for fn in \
+            auth_get_credentials \
+            tenant_member_directory \
+            find_user_id_by_email \
+            sweep_ingestion_jobs \
+            lexical_search_chunks \
+            claim_stuck_deleting_documents \
+            finalize_deleted_document \
+            is_object_key_live; do
+            result=$(psql "$MIGRATION_URL" -tAc "
+              SELECT p.prosecdef,
+                     coalesce(array_to_string(p.proconfig, ','), '') LIKE '%search_path=%',
+                     p.proacl IS NOT NULL
+                       AND NOT EXISTS (SELECT 1 FROM aclexplode(p.proacl) a
+                                        WHERE a.grantee = 0 AND a.privilege_type = 'EXECUTE'),
+                     has_function_privilege('app_runtime', p.oid, 'EXECUTE')
+              FROM pg_proc p
+              JOIN pg_namespace n ON n.oid = p.pronamespace
+              WHERE n.nspname = 'public' AND p.proname = '$fn';
+            ")
+            echo "$fn: prosecdef|fixed_search_path|no_public_execute|app_runtime_execute = $result"
+            [ "$result" = "t|t|t|t" ] || { echo "$fn is not locked down"; exit 1; }
+          done
+          # Migration 014: RLS GUC helpers must stay PARALLEL SAFE
+          par=$(psql "$MIGRATION_URL" -tAc "
+            SELECT count(*)
             FROM pg_proc p
-            WHERE p.proname = 'sweep_ingestion_jobs';
+            JOIN pg_namespace n ON n.oid = p.pronamespace
+            WHERE n.nspname = 'public'
+              AND p.proname IN ('app_tenant_id', 'app_user_id')
+              AND p.proparallel = 's';
           ")
-          echo "prosecdef|fixed_search_path|no_public_execute|app_runtime_execute = $result"
-          [ "$result" = "t|t|t|t" ] || { echo "sweep_ingestion_jobs is not locked down"; exit 1; }
-          echo "sweep_ingestion_jobs definer checks: PASS"
+          [ "$par" = "2" ] || { echo "app_tenant_id/app_user_id must be PARALLEL SAFE, got count=$par"; exit 1; }
+          echo "definer & parallel-safe RLS helper checks: PASS"
       - name: Verify pgvector 0.8.0 or newer is installed
         run: |
           ok=$(psql "$MIGRATION_URL" -tAc "
@@ -235,6 +325,8 @@ jobs:
           echo "$output"
           echo "$output" | grep -q "permission denied"
           echo "Runtime role DDL restriction: PASS"
+      - name: Build worker binary for isolated PDF parsing tests
+        run: cargo build --bin tenant-saas-worker
       - name: Run tests
         run: cargo test --workspace
         env:
@@ -248,6 +340,21 @@ jobs:
           OBJECT_STORAGE_SECRET_KEY: minioadmin
           OBJECT_STORAGE_BACKEND: s3
           OBJECT_STORAGE_REGION: us-east-1
+          EMBEDDING_PROVIDER: fake
+      - name: Run search relevance smoke eval (Phase 5 T10)
+        run: cargo test --test integration search_eval -- --ignored --nocapture
+        env:
+          DATABASE_URL: ${{ env.RUNTIME_URL }}
+          DATABASE_MIGRATION_URL: ${{ env.MIGRATION_URL }}
+          REDIS_URL: redis://localhost:6379
+          OBJECT_STORAGE_ENDPOINT: http://localhost:9000
+          OBJECT_STORAGE_BUCKET: tenant-documents
+          OBJECT_STORAGE_ACCESS_KEY: minioadmin
+          OBJECT_STORAGE_SECRET_KEY: minioadmin
+          OBJECT_STORAGE_BACKEND: s3
+          OBJECT_STORAGE_REGION: us-east-1
+          EMBEDDING_PROVIDER: fake
+          EVAL_MODE: smoke
 
   build:
     name: Build Release Binary
