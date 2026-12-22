@@ -24,6 +24,7 @@ export function formatFailureCode(code: string | null | undefined): string {
     STORAGE_UNAVAILABLE: 'Temporary storage unavailable',
     EMBEDDING_UNAVAILABLE: 'Temporary embedding service unavailable',
     DATABASE_UNAVAILABLE: 'Temporary database unavailable',
+    PARSER_UNAVAILABLE: 'Temporary document parser unavailable',
     PARSE_TIMEOUT: 'Document parsing timed out',
     INTERNAL_ERROR: 'Temporary processing error',
   }

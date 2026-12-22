@@ -7,14 +7,14 @@ use std::sync::Arc;
 
 use tiktoken_rs::CoreBPE;
 
-use super::parser::{atx_heading, ParsedDocument};
+use super::parser::{atx_heading, BoundingBox, ElementType, ParsedDocument, Section, SourceType};
 
 /// Version of parser + normalizer + chunker, stored per chunk.
 ///
-/// Bumped from `p4-v1` to `p4-v2` for section-preserving chunk boundaries,
-/// intra-section-only overlap, hierarchical `heading_path` metadata, and
-/// continuation subchunk heading prefixes.
-pub const EMBEDDING_VERSION: &str = "p4-v2";
+/// Bumped from `p4-v2` to `p4-v3` for layout-aware Docling parsing,
+/// table-header-preserving chunk splits, figure isolation, and richer
+/// provenance metadata (`element_type`, `source_type`, `figure_id`, `caption`, `bbox`).
+pub const EMBEDDING_VERSION: &str = "p4-v3";
 
 #[derive(Debug, Clone)]
 pub struct ChunkerConfig {
@@ -23,7 +23,7 @@ pub struct ChunkerConfig {
     pub max_chunks: usize,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Chunk {
     pub index: u32,
     pub content: String,
@@ -35,6 +35,11 @@ pub struct Chunk {
     pub heading_path: Vec<String>,
     /// 0-based position of this chunk within its logical section.
     pub section_chunk_index: u32,
+    pub element_type: ElementType,
+    pub source_type: SourceType,
+    pub figure_id: Option<String>,
+    pub caption: Option<String>,
+    pub bbox: Option<BoundingBox>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -57,6 +62,12 @@ struct Piece {
     sep: &'static str,
     tokens: usize,
     page: Option<u32>,
+    element_type: ElementType,
+    source_type: SourceType,
+    figure_id: Option<String>,
+    caption: Option<String>,
+    bbox: Option<BoundingBox>,
+    allow_overlap: bool,
 }
 
 const PARA_SEP: &str = "\n\n";
@@ -85,11 +96,14 @@ impl Chunker {
         while start < doc.sections.len() {
             let head = &doc.sections[start];
             let mut end = start + 1;
-            while end < doc.sections.len()
-                && doc.sections[end].heading == head.heading
-                && doc.sections[end].heading_path == head.heading_path
-            {
-                end += 1;
+            if head.element_type != ElementType::Figure {
+                while end < doc.sections.len()
+                    && doc.sections[end].element_type != ElementType::Figure
+                    && doc.sections[end].heading == head.heading
+                    && doc.sections[end].heading_path == head.heading_path
+                {
+                    end += 1;
+                }
             }
             self.chunk_section_run(
                 &doc.sections[start..end],
@@ -113,12 +127,15 @@ impl Chunker {
         heading_path: &[String],
         chunks: &mut Vec<Chunk>,
     ) -> Result<(), ChunkError> {
-        let pieces = self.pieces_for_sections(sections);
+        let continuation_prefix = self.continuation_prefix(heading, heading_path);
+        let continuation_prefix_tokens = continuation_prefix
+            .as_deref()
+            .map(|p| self.count(p))
+            .unwrap_or(0);
+        let pieces = self.pieces_for_sections(sections, continuation_prefix_tokens);
         if pieces.is_empty() {
             return Ok(());
         }
-
-        let continuation_prefix = self.continuation_prefix(heading, heading_path);
         let mut section_chunk_index = 0u32;
 
         // Indices into `pieces` currently in the open chunk, and how many of them are new
@@ -269,6 +286,53 @@ impl Chunker {
         } else {
             heading.map(|h| vec![h.to_owned()]).unwrap_or_default()
         };
+
+        let mut has_text = false;
+        let mut has_table = false;
+        let mut has_figure = false;
+        let mut source_type = SourceType::Extracted;
+        let mut figure_id: Option<String> = None;
+        let mut caption: Option<String> = None;
+        let mut bbox: Option<BoundingBox> = None;
+
+        for &i in cur {
+            let p = &pieces[i];
+            match p.element_type {
+                ElementType::Text => has_text = true,
+                ElementType::Table => has_table = true,
+                ElementType::Figure => has_figure = true,
+                ElementType::Mixed => {
+                    has_text = true;
+                    has_table = true;
+                }
+            }
+            if p.source_type == SourceType::VisionGenerated {
+                source_type = SourceType::VisionGenerated;
+            }
+            if figure_id.is_none() {
+                figure_id = p.figure_id.clone();
+            }
+            if caption.is_none() {
+                caption = p.caption.clone();
+            }
+            if bbox.is_none() {
+                bbox = p.bbox.clone();
+            }
+        }
+
+        let element_type = if has_figure && !has_text && !has_table {
+            ElementType::Figure
+        } else if has_table && !has_text && !has_figure {
+            ElementType::Table
+        } else if has_text && !has_table && !has_figure {
+            ElementType::Text
+        } else {
+            ElementType::Mixed
+        };
+        if element_type == ElementType::Mixed {
+            bbox = None;
+        }
+
         out.push(Chunk {
             index: out.len() as u32,
             token_count: self.count(&content) as u32,
@@ -278,6 +342,11 @@ impl Chunker {
             heading: heading.map(str::to_owned),
             heading_path: resolved_path,
             section_chunk_index,
+            element_type,
+            source_type,
+            figure_id,
+            caption,
+            bbox,
         });
         Ok(())
     }
@@ -289,7 +358,7 @@ impl Chunker {
             return taken;
         }
         for &i in closed.iter().rev() {
-            if pieces[i].tokens > self.cfg.overlap_tokens {
+            if !pieces[i].allow_overlap || pieces[i].tokens > self.cfg.overlap_tokens {
                 break;
             }
             let mut trial = vec![i];
@@ -302,42 +371,171 @@ impl Chunker {
         taken
     }
 
-    fn pieces_for_sections(&self, sections: &[super::parser::Section]) -> Vec<Piece> {
+    fn pieces_for_sections(
+        &self,
+        sections: &[super::parser::Section],
+        continuation_prefix_tokens: usize,
+    ) -> Vec<Piece> {
         let target = self.cfg.target_tokens;
         let mut out = Vec::new();
         for section in sections {
             for para in section_paragraphs(&section.text) {
-                let mk = |text: String, sep: &'static str, tokens: usize| Piece {
-                    text,
-                    sep,
-                    tokens,
-                    page: section.page,
-                };
+                let mk =
+                    |text: String, sep: &'static str, tokens: usize, allow_overlap: bool| Piece {
+                        text,
+                        sep,
+                        tokens,
+                        page: section.page,
+                        element_type: section.element_type,
+                        source_type: section.source_type,
+                        figure_id: section.figure_id.clone(),
+                        caption: section.caption.clone(),
+                        bbox: section.bbox.clone(),
+                        allow_overlap,
+                    };
                 let tokens = self.count(&para);
                 if tokens <= target {
-                    out.push(mk(para, PARA_SEP, tokens));
+                    let allow_overlap = section.element_type == ElementType::Text;
+                    out.push(mk(para, PARA_SEP, tokens, allow_overlap));
                     continue;
                 }
-                let mut first = true;
-                for (sentence, sep) in split_sentences(&para) {
-                    let sep = if first { PARA_SEP } else { sep };
-                    first = false;
-                    let tokens = self.count(&sentence);
-                    if tokens <= target {
-                        out.push(mk(sentence, sep, tokens));
-                        continue;
+
+                if let Some(table_parts) =
+                    self.split_markdown_table_para(&para, target, continuation_prefix_tokens)
+                {
+                    for part in table_parts {
+                        let part_tokens = self.count(&part);
+                        if part_tokens <= target {
+                            out.push(mk(part, PARA_SEP, part_tokens, false));
+                        } else {
+                            self.push_oversized_text_pieces(
+                                &part, section, target, false, &mut out,
+                            );
+                        }
                     }
-                    let mut first_window = true;
-                    for window in self.hard_split(&sentence) {
-                        let tokens = self.count(&window);
-                        let sep = if first_window { sep } else { "" };
-                        first_window = false;
-                        out.push(mk(window, sep, tokens));
-                    }
+                    continue;
                 }
+
+                let allow_overlap = section.element_type == ElementType::Text;
+                self.push_oversized_text_pieces(&para, section, target, allow_overlap, &mut out);
             }
         }
         out
+    }
+
+    fn push_oversized_text_pieces(
+        &self,
+        para: &str,
+        section: &Section,
+        target: usize,
+        allow_overlap: bool,
+        out: &mut Vec<Piece>,
+    ) {
+        let mk = |text: String, sep: &'static str, tokens: usize| Piece {
+            text,
+            sep,
+            tokens,
+            page: section.page,
+            element_type: section.element_type,
+            source_type: section.source_type,
+            figure_id: section.figure_id.clone(),
+            caption: section.caption.clone(),
+            bbox: section.bbox.clone(),
+            allow_overlap,
+        };
+        let mut first = true;
+        for (sentence, sep) in split_sentences(para) {
+            let sep = if first { PARA_SEP } else { sep };
+            first = false;
+            let tokens = self.count(&sentence);
+            if tokens <= target {
+                out.push(mk(sentence, sep, tokens));
+                continue;
+            }
+            let mut first_window = true;
+            for window in self.hard_split(&sentence) {
+                let tokens = self.count(&window);
+                let sep = if first_window { sep } else { "" };
+                first_window = false;
+                out.push(mk(window, sep, tokens));
+            }
+        }
+    }
+
+    /// Splits an oversized Markdown pipe-table paragraph on row boundaries while
+    /// prepending the 2-line header (`header\nseparator`) to every continuation
+    /// sub-table. Returns `None` when `para` does not contain a pipe table.
+    fn split_markdown_table_para(
+        &self,
+        para: &str,
+        target: usize,
+        continuation_prefix_tokens: usize,
+    ) -> Option<Vec<String>> {
+        let lines: Vec<&str> = para.split('\n').collect();
+        let header_idx = (0..lines.len().saturating_sub(1))
+            .find(|&i| is_pipe_row(lines[i]) && is_pipe_separator_row(lines[i + 1]))?;
+
+        let table_end = lines[header_idx + 2..]
+            .iter()
+            .position(|l| !l.trim().is_empty() && !is_pipe_row(l))
+            .map(|rel| header_idx + 2 + rel)
+            .unwrap_or(lines.len());
+
+        let prefix = lines[..header_idx].join("\n").trim().to_owned();
+        let header_block = format!("{}\n{}", lines[header_idx], lines[header_idx + 1]);
+        let data_rows: Vec<&str> = lines[header_idx + 2..table_end]
+            .iter()
+            .copied()
+            .filter(|l| is_pipe_row(l))
+            .collect();
+        let suffix = lines[table_end..].join("\n").trim().to_owned();
+
+        if data_rows.is_empty() {
+            return None;
+        }
+
+        let mut parts: Vec<String> = Vec::new();
+        let mut current = if prefix.is_empty() {
+            header_block.clone()
+        } else {
+            let with_prefix = format!("{prefix}\n\n{header_block}");
+            if self.count(&with_prefix) < target {
+                with_prefix
+            } else {
+                parts.push(prefix);
+                header_block.clone()
+            }
+        };
+
+        let mut has_rows = false;
+        for row in data_rows {
+            let budget = if parts.is_empty() {
+                target
+            } else {
+                target.saturating_sub(continuation_prefix_tokens).max(1)
+            };
+            let candidate = format!("{current}\n{row}");
+            if self.count(&candidate) <= budget {
+                current = candidate;
+                has_rows = true;
+            } else if has_rows {
+                parts.push(current);
+                current = format!("{header_block}\n{row}");
+                has_rows = true;
+            } else {
+                // Even a single row + header exceeds budget; include the row and let
+                // caller fall back to sentence/hard split if needed.
+                current = candidate;
+                has_rows = true;
+            }
+        }
+        if has_rows {
+            parts.push(current);
+        }
+        if !suffix.is_empty() {
+            parts.push(suffix);
+        }
+        Some(parts)
     }
 
     /// Splits by token windows of at most `target` tokens, never cutting a character.
@@ -376,6 +574,25 @@ impl Chunker {
         }
         out
     }
+}
+
+fn is_pipe_row(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed.starts_with('|') && trimmed.ends_with('|') && trimmed.matches('|').count() >= 2
+}
+
+fn is_pipe_separator_row(line: &str) -> bool {
+    if !is_pipe_row(line) {
+        return false;
+    }
+    let trimmed = line.trim();
+    let inner = trimmed.trim_start_matches('|').trim_end_matches('|');
+    let cells: Vec<&str> = inner.split('|').collect();
+    !cells.is_empty()
+        && cells.iter().all(|cell| {
+            let c = cell.trim();
+            c.len() >= 3 && c.contains('-') && c.chars().all(|ch| ch == '-' || ch == ':')
+        })
 }
 
 fn join(pieces: &[Piece], idxs: &[usize]) -> String {
@@ -504,16 +721,14 @@ mod tests {
         ParsedDocument {
             sections,
             char_count,
+            ..ParsedDocument::default()
         }
     }
 
     fn text_doc(text: &str) -> ParsedDocument {
         doc(vec![Section {
             text: text.to_string(),
-            page: None,
-            heading: None,
-            heading_path: Vec::new(),
-            heading_level: None,
+            ..Section::default()
         }])
     }
 
@@ -627,10 +842,7 @@ mod tests {
             let d = doc(vec![
                 Section {
                     text: first,
-                    page: None,
-                    heading: None,
-                    heading_path: Vec::new(),
-                    heading_level: None,
+                    ..Section::default()
                 },
                 Section {
                     text: format!("# Head\n\n{body}"),
@@ -638,6 +850,7 @@ mod tests {
                     heading: Some("Head".into()),
                     heading_path: vec!["Head".into()],
                     heading_level: Some(1),
+                    ..Section::default()
                 },
             ]);
             let chunks = c.chunk(&d).unwrap();
@@ -740,6 +953,7 @@ Never publish proprietary source code in public repositories.\n";
                 "9. Software Development and Code Management".into(),
             ],
             heading_level: Some(2),
+            ..Section::default()
         }]);
 
         let c = chunker(90, 20, 100);
@@ -810,5 +1024,173 @@ Never publish proprietary source code in public repositories.\n";
             reference.encode_ordinary("hello world")
         );
         assert!(tokenizer_for_model("some-unknown-model").is_ok());
+    }
+
+    #[test]
+    fn embedding_version_is_p4_v3() {
+        assert_eq!(EMBEDDING_VERSION, "p4-v3");
+    }
+
+    #[test]
+    fn atomic_markdown_table_stays_intact_with_table_element_type() {
+        let table = "| Metric | Q1 | Q2 |\n| --- | --- | --- |\n| Revenue | $10M | $12M |\n| Margin | 72% | 75% |";
+        let d = doc(vec![Section {
+            text: table.into(),
+            page: Some(3),
+            heading: Some("Financials".into()),
+            heading_path: vec!["Report".into(), "Financials".into()],
+            heading_level: Some(2),
+            element_type: ElementType::Table,
+            caption: Some("Table 1: Key Metrics".into()),
+            ..Section::default()
+        }]);
+        let chunks = chunker(500, 75, 100).chunk(&d).unwrap();
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].element_type, ElementType::Table);
+        assert_eq!(chunks[0].page_start, Some(3));
+        assert_eq!(chunks[0].caption.as_deref(), Some("Table 1: Key Metrics"));
+        assert_eq!(chunks[0].content, table);
+    }
+
+    #[test]
+    fn oversized_markdown_table_splits_on_rows_and_repeats_two_line_header() {
+        let mut table =
+            String::from("| Service | Latency ms | Availability |\n| --- | --- | --- |\n");
+        for i in 1..=20 {
+            table.push_str(&format!(
+                "| microservice-node-{i:02} | {ms} | 99.9{i}% |\n",
+                ms = 10 + i
+            ));
+        }
+        let d = doc(vec![Section {
+            text: table,
+            page: Some(5),
+            heading: Some("SLO Benchmarks".into()),
+            heading_path: vec!["Platform".into(), "SLO Benchmarks".into()],
+            heading_level: Some(2),
+            element_type: ElementType::Table,
+            ..Section::default()
+        }]);
+
+        let c = chunker(95, 25, 100);
+        let chunks = c.chunk(&d).unwrap();
+        assert!(
+            chunks.len() >= 3,
+            "expected split table chunks, got {}",
+            chunks.len()
+        );
+        for (i, ch) in chunks.iter().enumerate() {
+            assert!(
+                ch.token_count <= 95,
+                "chunk {i} exceeded target: {}",
+                ch.token_count
+            );
+            assert_eq!(ch.element_type, ElementType::Table);
+            assert!(
+                ch.content
+                    .contains("| Service | Latency ms | Availability |\n| --- | --- | --- |"),
+                "chunk {i} missing repeated 2-line header: {}",
+                ch.content
+            );
+            // Every data line must be intact (never split mid-row).
+            for line in ch.content.lines() {
+                if line.starts_with('|') {
+                    assert!(line.ends_with('|'), "split mid-row in chunk {i}: {line}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn figure_sections_never_merge_with_prose_and_preserve_heading_and_provenance() {
+        let d = doc(vec![
+            Section {
+                text: "All traffic routes through the regional API gateway.".into(),
+                page: Some(10),
+                heading: Some("2. Network Security".into()),
+                heading_path: vec!["Architecture Guide".into(), "2. Network Security".into()],
+                heading_level: Some(2),
+                element_type: ElementType::Text,
+                ..Section::default()
+            },
+            Section {
+                text: "[Figure fig-001 (Architecture Diagram, p. 11)]\nGateway -> WAF -> Ingress"
+                    .into(),
+                page: Some(11),
+                heading: Some("2. Network Security".into()),
+                heading_path: vec!["Architecture Guide".into(), "2. Network Security".into()],
+                heading_level: Some(2),
+                element_type: ElementType::Figure,
+                source_type: SourceType::VisionGenerated,
+                figure_id: Some("fig-001".into()),
+                caption: Some("Figure 1: Gateway topology".into()),
+                bbox: Some(crate::ingestion::parser::BoundingBox {
+                    l: 50.0,
+                    t: 500.0,
+                    r: 550.0,
+                    b: 200.0,
+                    coord_origin: "BOTTOMLEFT".into(),
+                }),
+            },
+            Section {
+                text: "Mutual TLS terminates at the ingress mesh.".into(),
+                page: Some(11),
+                heading: Some("2. Network Security".into()),
+                heading_path: vec!["Architecture Guide".into(), "2. Network Security".into()],
+                heading_level: Some(2),
+                element_type: ElementType::Text,
+                ..Section::default()
+            },
+        ]);
+
+        let chunks = chunker(500, 75, 100).chunk(&d).unwrap();
+        assert_eq!(
+            chunks.len(),
+            3,
+            "figure must stay isolated between prose chunks"
+        );
+        assert_eq!(chunks[0].element_type, ElementType::Text);
+        assert_eq!(chunks[1].element_type, ElementType::Figure);
+        assert_eq!(chunks[1].source_type, SourceType::VisionGenerated);
+        assert_eq!(chunks[1].figure_id.as_deref(), Some("fig-001"));
+        assert_eq!(
+            chunks[1].caption.as_deref(),
+            Some("Figure 1: Gateway topology")
+        );
+        assert_eq!(
+            chunks[1].heading_path,
+            vec!["Architecture Guide", "2. Network Security"]
+        );
+        assert!(chunks[1].bbox.is_some());
+        assert_eq!(chunks[2].element_type, ElementType::Text);
+        assert!(!chunks[0].content.contains("fig-001"));
+        assert!(!chunks[2].content.contains("fig-001"));
+    }
+
+    #[test]
+    fn mixed_text_and_table_in_same_chunk_marks_mixed() {
+        let d = doc(vec![
+            Section {
+                text: "Summary of quarterly metrics:".into(),
+                page: Some(1),
+                heading: Some("Summary".into()),
+                heading_path: vec!["Summary".into()],
+                heading_level: Some(2),
+                element_type: ElementType::Text,
+                ..Section::default()
+            },
+            Section {
+                text: "| Metric | Value |\n| --- | --- |\n| ARR | $5M |".into(),
+                page: Some(1),
+                heading: Some("Summary".into()),
+                heading_path: vec!["Summary".into()],
+                heading_level: Some(2),
+                element_type: ElementType::Table,
+                ..Section::default()
+            },
+        ]);
+        let chunks = chunker(500, 0, 10).chunk(&d).unwrap();
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].element_type, ElementType::Mixed);
     }
 }

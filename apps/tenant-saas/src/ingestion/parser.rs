@@ -22,7 +22,34 @@ use super::normalize::{
     decompose_pdf_ligatures, normalize, normalize_newlines, strip_control_chars,
 };
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ElementType {
+    #[default]
+    Text,
+    Table,
+    Figure,
+    Mixed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceType {
+    #[default]
+    Extracted,
+    VisionGenerated,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BoundingBox {
+    pub l: f64,
+    pub t: f64,
+    pub r: f64,
+    pub b: f64,
+    pub coord_origin: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct Section {
     pub text: String,
     pub page: Option<u32>,
@@ -31,12 +58,49 @@ pub struct Section {
     pub heading_path: Vec<String>,
     /// Heading depth (`1..=6` for Markdown ATX, `2..=4` for detected numbered headings).
     pub heading_level: Option<u8>,
+    #[serde(default)]
+    pub element_type: ElementType,
+    #[serde(default)]
+    pub source_type: SourceType,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub figure_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caption: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bbox: Option<BoundingBox>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct ParsedDocument {
     pub sections: Vec<Section>,
     pub char_count: usize,
+    #[serde(default)]
+    pub parser_name: String,
+    #[serde(default)]
+    pub parser_version: String,
+    #[serde(default)]
+    pub figures: Vec<ExtractedFigure>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExtractedFigure {
+    pub figure_id: String,
+    pub figure_index: usize,
+    pub page: u32,
+    /// Reading-order insertion index into `ParsedDocument::sections`.
+    pub insert_after_section: usize,
+    /// Inherited from Docling's structural reading order.
+    pub heading: Option<String>,
+    pub heading_path: Vec<String>,
+    pub surrounding_text: String,
+    pub caption: Option<String>,
+    pub classification: Option<String>,
+    pub width_px: u32,
+    pub height_px: u32,
+    pub page_area_bps: u32,
+    pub bbox: Option<BoundingBox>,
+    pub mime_type: String,
+    pub image_bytes: Vec<u8>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -113,9 +177,18 @@ pub fn parse(
     if sections.is_empty() {
         return Err(ParseError::Empty);
     }
+    let parser_name = match mime_type {
+        "text/plain" => "plain_text",
+        "text/markdown" => "markdown",
+        "application/pdf" => "builtin",
+        _ => unreachable!(),
+    };
     Ok(ParsedDocument {
         sections,
         char_count,
+        parser_name: parser_name.to_owned(),
+        parser_version: "builtin".to_owned(),
+        figures: Vec::new(),
     })
 }
 
@@ -154,6 +227,7 @@ fn parse_markdown(bytes: &[u8]) -> Result<Vec<Section>, ParseError> {
                 heading: heading.clone(),
                 heading_path: heading_path.to_vec(),
                 heading_level,
+                ..Section::default()
             });
         }
         buf.clear();
@@ -431,7 +505,18 @@ fn max_pdf_decompressed_budget(limits: &ParseLimits) -> usize {
         .clamp(MAX_PDF_DECOMPRESSED_FLOOR, MAX_PDF_DECOMPRESSED_CEIL)
 }
 
-fn parse_pdf(bytes: &[u8], limits: &ParseLimits) -> Result<Vec<Section>, ParseError> {
+/// Runs fast in-process PDF security and structural pre-flight validation
+/// (encryption, stream decompression bombs, page-tree cycles, missing MediaBox,
+/// `max_pdf_pages`, and XObject `/Do` graph cycles) and returns the page count.
+pub fn preflight_pdf(bytes: &[u8], limits: &ParseLimits) -> Result<u32, ParseError> {
+    let (_doc, pages) = load_and_preflight_pdf(bytes, limits)?;
+    Ok(pages.len() as u32)
+}
+
+fn load_and_preflight_pdf(
+    bytes: &[u8],
+    limits: &ParseLimits,
+) -> Result<(Document, BTreeMap<u32, ObjectId>), ParseError> {
     let mut doc =
         Document::load_mem(bytes).map_err(|_| ParseError::Corrupt(CorruptReason::PdfParseError))?;
     if doc.is_encrypted() {
@@ -442,6 +527,11 @@ fn parse_pdf(bytes: &[u8], limits: &ParseLimits) -> Result<Vec<Section>, ParseEr
     let decompressed_budget = max_pdf_decompressed_budget(limits);
     preflight_pdf_streams(&doc, decompressed_budget)?;
     let pages = preflight_pdf_structure(&doc, limits, decompressed_budget)?;
+    Ok((doc, pages))
+}
+
+fn parse_pdf(bytes: &[u8], limits: &ParseLimits) -> Result<Vec<Section>, ParseError> {
+    let (doc, pages) = load_and_preflight_pdf(bytes, limits)?;
 
     let mut stack: Vec<(u8, String)> = Vec::new();
     let mut out = Vec::new();
@@ -824,6 +914,7 @@ fn split_plain_sections(
                 heading,
                 heading_path,
                 heading_level,
+                ..Section::default()
             });
         }
         buf.clear();

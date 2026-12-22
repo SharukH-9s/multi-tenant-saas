@@ -35,10 +35,8 @@ use crate::{
     },
     ingestion::{
         chunker::{Chunk, ChunkError, Chunker, ChunkerConfig, EMBEDDING_VERSION},
-        parser::{
-            parse, parse_pdf_isolated, resolve_pdf_worker_exe, IsolatedParseError, ParseError,
-            ParseLimits, ParsedDocument,
-        },
+        parser::{parse, ParseError, ParseLimits, ParsedDocument},
+        pdf_parser::{BuiltinPdfParser, PdfParseBackendError, PdfParser},
     },
     repositories::{
         chunk_repo::NewChunk,
@@ -58,7 +56,11 @@ pub struct IngestionDeps {
 
 impl IngestionDeps {
     pub fn new(state: AppState, worker_id: String) -> Self {
-        let parse_concurrency = (state.config.ingestion.worker_concurrency / 2).max(1);
+        let parse_concurrency = if state.pdf_parser.parser_name() == "docling" {
+            state.config.ingestion.docling_max_concurrency.max(1)
+        } else {
+            (state.config.ingestion.worker_concurrency / 2).max(1)
+        };
         let parse_slots = Arc::new(Semaphore::new(parse_concurrency));
 
         let bpe = Arc::new(
@@ -202,9 +204,19 @@ async fn run(deps: &IngestionDeps, event: &IngestionEvent) -> ProcessOutcome {
 async fn run_pipeline(deps: &IngestionDeps, claimed: &ClaimedJob) -> Result<usize, Stop> {
     let bytes = download(deps, claimed).await?;
     let document = parse_document(deps, claimed, bytes).await?;
+    let parser_name = document.parser_name.clone();
+    let parser_version = document.parser_version.clone();
     let chunks = chunk_document(deps, document).await?;
     let embedded = embed(deps, claimed, &chunks).await?;
-    persist(deps, claimed, &chunks, &embedded).await?;
+    persist(
+        deps,
+        claimed,
+        &chunks,
+        &embedded,
+        &parser_name,
+        &parser_version,
+    )
+    .await?;
     Ok(chunks.len())
 }
 
@@ -320,7 +332,13 @@ async fn parse_document(
 ) -> Result<ParsedDocument, Stop> {
     let started = Instant::now();
     let cfg = &deps.state.config.ingestion;
-    let parse_timeout = Duration::from_secs(cfg.parse_timeout_secs);
+    let is_docling =
+        claimed.mime_type == "application/pdf" && deps.state.pdf_parser.parser_name() == "docling";
+    let parse_timeout = if is_docling {
+        Duration::from_secs(cfg.docling_timeout_secs.max(cfg.parse_timeout_secs))
+    } else {
+        Duration::from_secs(cfg.parse_timeout_secs)
+    };
 
     let permit = tokio::time::timeout(parse_timeout, deps.parse_slots.clone().acquire_owned())
         .await
@@ -338,25 +356,126 @@ async fn parse_document(
     };
 
     if claimed.mime_type == "application/pdf" {
-        if let Some(worker_exe) = resolve_pdf_worker_exe() {
-            let _permit = permit;
-            let doc = parse_pdf_isolated(&worker_exe, &bytes, &limits, parse_timeout)
-                .await
-                .map_err(|err| match err {
-                    IsolatedParseError::Timeout => {
-                        failed(FailureCode::ParseTimeout, "parse timed out")
-                    }
-                    IsolatedParseError::Parse(pe) => parse_failure(pe),
-                    IsolatedParseError::Subprocess(why) => {
-                        warn!(error = %why, "isolated pdf parser error");
-                        failed(
-                            FailureCode::ParseFailed,
-                            "corrupt document: pdf parse error",
-                        )
-                    }
-                })?;
-            log_step("parse", started);
-            return Ok(doc);
+        let _permit = permit;
+        let backend = deps.state.pdf_parser.parser_name();
+        if is_docling && deps.state.docling_breaker.is_open() {
+            metrics::counter!(
+                "ingestion_parse_requests_total",
+                "backend" => backend,
+                "outcome" => "circuit_open",
+            )
+            .increment(1);
+            if cfg.docling_fallback_to_builtin {
+                warn!("docling circuit breaker open; falling back to builtin pdf parser");
+                return run_builtin_pdf_fallback(
+                    &bytes,
+                    &limits,
+                    Duration::from_secs(cfg.parse_timeout_secs),
+                    started,
+                )
+                .await;
+            }
+            return Err(Stop::Failed {
+                code: FailureCode::ParserUnavailable,
+                detail: "docling circuit breaker open".into(),
+                retry_after: Some(Duration::from_secs(15)),
+            });
+        }
+
+        let parse_res = parse_pdf_with_lease_heartbeat(
+            deps,
+            claimed,
+            deps.state.pdf_parser.as_ref(),
+            &bytes,
+            &limits,
+            parse_timeout,
+        )
+        .await?;
+
+        let elapsed = started.elapsed();
+        metrics::histogram!(
+            "ingestion_parse_duration_seconds",
+            "backend" => backend,
+        )
+        .record(elapsed.as_secs_f64());
+
+        match parse_res {
+            Ok(doc) => {
+                if is_docling {
+                    deps.state.docling_breaker.record_success();
+                }
+                metrics::counter!(
+                    "ingestion_parse_requests_total",
+                    "backend" => backend,
+                    "outcome" => "succeeded",
+                )
+                .increment(1);
+                log_step("parse", started);
+                return Ok(doc);
+            }
+            Err(PdfParseBackendError::Unavailable(why)) => {
+                if is_docling {
+                    deps.state.docling_breaker.record_failure();
+                }
+                metrics::counter!(
+                    "ingestion_parse_requests_total",
+                    "backend" => backend,
+                    "outcome" => "unavailable",
+                )
+                .increment(1);
+                warn!(error = %why, backend, "pdf parser unavailable");
+                if is_docling && cfg.docling_fallback_to_builtin {
+                    warn!("falling back to builtin pdf parser after docling unavailability");
+                    return run_builtin_pdf_fallback(
+                        &bytes,
+                        &limits,
+                        Duration::from_secs(cfg.parse_timeout_secs),
+                        started,
+                    )
+                    .await;
+                }
+                return Err(failed(
+                    FailureCode::ParserUnavailable,
+                    "document parser unavailable",
+                ));
+            }
+            Err(PdfParseBackendError::Timeout) => {
+                if is_docling {
+                    deps.state.docling_breaker.record_failure();
+                }
+                metrics::counter!(
+                    "ingestion_parse_requests_total",
+                    "backend" => backend,
+                    "outcome" => "timeout",
+                )
+                .increment(1);
+                return Err(failed(FailureCode::ParseTimeout, "parse timed out"));
+            }
+            Err(PdfParseBackendError::Parse(pe)) => {
+                if is_docling {
+                    deps.state.docling_breaker.record_success();
+                }
+                metrics::counter!(
+                    "ingestion_parse_requests_total",
+                    "backend" => backend,
+                    "outcome" => "parse_error",
+                )
+                .increment(1);
+                return Err(parse_failure(pe));
+            }
+            Err(PdfParseBackendError::Subprocess(why)) => {
+                metrics::counter!(
+                    "ingestion_parse_requests_total",
+                    "backend" => backend,
+                    "outcome" => "subprocess_error",
+                )
+                .increment(1);
+                warn!(error = %why, "isolated pdf parser error");
+                return Err(failed(
+                    FailureCode::ParseFailed,
+                    "corrupt document: pdf parse error",
+                ));
+            }
         }
     }
 
@@ -366,16 +485,116 @@ async fn parse_document(
         parse(&bytes, &mime, &limits)
     });
     let document = match tokio::time::timeout(parse_timeout, handle).await {
-        Err(_) => return Err(failed(FailureCode::ParseTimeout, "parse timed out")),
+        Err(_) => {
+            metrics::counter!(
+                "ingestion_parse_requests_total",
+                "backend" => "builtin",
+                "outcome" => "timeout",
+            )
+            .increment(1);
+            return Err(failed(FailureCode::ParseTimeout, "parse timed out"));
+        }
         Ok(Err(join)) if join.is_panic() => {
-            return Err(failed(FailureCode::ParseFailed, "parser panic"))
+            return Err(failed(FailureCode::ParseFailed, "parser panic"));
         }
         Ok(Err(_)) => return Err(failed(FailureCode::Internal, "parser task cancelled")),
         Ok(Ok(result)) => result.map_err(parse_failure)?,
     };
 
+    metrics::histogram!(
+        "ingestion_parse_duration_seconds",
+        "backend" => "builtin",
+    )
+    .record(started.elapsed().as_secs_f64());
+    metrics::counter!(
+        "ingestion_parse_requests_total",
+        "backend" => "builtin",
+        "outcome" => "succeeded",
+    )
+    .increment(1);
     log_step("parse", started);
     Ok(document)
+}
+
+async fn run_builtin_pdf_fallback(
+    bytes: &[u8],
+    limits: &ParseLimits,
+    timeout: Duration,
+    started: Instant,
+) -> Result<ParsedDocument, Stop> {
+    let fallback_started = Instant::now();
+    let res = BuiltinPdfParser.parse_pdf(bytes, limits, timeout).await;
+    metrics::histogram!(
+        "ingestion_parse_duration_seconds",
+        "backend" => "builtin_fallback",
+    )
+    .record(fallback_started.elapsed().as_secs_f64());
+    match res {
+        Ok(doc) => {
+            metrics::counter!(
+                "ingestion_parse_requests_total",
+                "backend" => "builtin_fallback",
+                "outcome" => "succeeded",
+            )
+            .increment(1);
+            log_step("parse", started);
+            Ok(doc)
+        }
+        Err(PdfParseBackendError::Timeout) => {
+            Err(failed(FailureCode::ParseTimeout, "parse timed out"))
+        }
+        Err(PdfParseBackendError::Parse(pe)) => Err(parse_failure(pe)),
+        Err(PdfParseBackendError::Unavailable(_)) => Err(failed(
+            FailureCode::ParserUnavailable,
+            "document parser unavailable",
+        )),
+        Err(PdfParseBackendError::Subprocess(why)) => {
+            warn!(error = %why, "isolated fallback pdf parser error");
+            Err(failed(
+                FailureCode::ParseFailed,
+                "corrupt document: pdf parse error",
+            ))
+        }
+    }
+}
+
+/// Runs `parser.parse_pdf(...)` while periodically extending the job lease
+/// every `job_lease_secs / 3`. If `extend_lease` returns `Ok(false)` (e.g.
+/// document deleted or lease taken over), aborts parsing and returns `Superseded`.
+async fn parse_pdf_with_lease_heartbeat(
+    deps: &IngestionDeps,
+    claimed: &ClaimedJob,
+    parser: &dyn PdfParser,
+    bytes: &[u8],
+    limits: &ParseLimits,
+    timeout: Duration,
+) -> Result<Result<ParsedDocument, PdfParseBackendError>, Stop> {
+    let lease_secs = deps.state.config.ingestion.job_lease_secs;
+    let interval_secs = (lease_secs / 3).max(5);
+    let db = deps.state.db.clone();
+    let tenant_id = claimed.tenant_id;
+    let job_id = claimed.job_id;
+    let lease_token = claimed.lease_token;
+
+    let heartbeat_fut = async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(interval_secs));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        ticker.tick().await; // skip immediate t=0 tick
+        loop {
+            ticker.tick().await;
+            if matches!(
+                ingestion_repo::extend_lease(&db, tenant_id, job_id, lease_token, lease_secs).await,
+                Ok(false)
+            ) {
+                return;
+            }
+        }
+    };
+
+    tokio::select! {
+        res = parser.parse_pdf(bytes, limits, timeout) => Ok(res),
+        _ = heartbeat_fut => Err(Stop::Superseded),
+    }
 }
 
 fn parse_failure(e: ParseError) -> Stop {
@@ -643,24 +862,48 @@ async fn persist(
     claimed: &ClaimedJob,
     chunks: &[Chunk],
     embedded: &EmbedStageResult,
+    parser_name: &str,
+    parser_version: &str,
 ) -> Result<(), Stop> {
     let started = Instant::now();
 
     let new_chunks: Vec<NewChunk<'_>> = chunks
         .iter()
         .zip(&embedded.vectors)
-        .map(|(chunk, embedding)| NewChunk {
-            index: chunk.index as i32,
-            content: &chunk.content,
-            token_count: chunk.token_count as i32,
-            embedding,
-            metadata: serde_json::json!({
-                "page_start": chunk.page_start,
-                "page_end": chunk.page_end,
-                "heading": chunk.heading,
-                "heading_path": chunk.heading_path,
-                "section_chunk_index": chunk.section_chunk_index,
-            }),
+        .map(|(chunk, embedding)| {
+            let mut meta = serde_json::Map::new();
+            meta.insert("page_start".into(), serde_json::json!(chunk.page_start));
+            meta.insert("page_end".into(), serde_json::json!(chunk.page_end));
+            meta.insert("heading".into(), serde_json::json!(chunk.heading));
+            meta.insert("heading_path".into(), serde_json::json!(chunk.heading_path));
+            meta.insert(
+                "section_chunk_index".into(),
+                serde_json::json!(chunk.section_chunk_index),
+            );
+            meta.insert("element_type".into(), serde_json::json!(chunk.element_type));
+            meta.insert("source_type".into(), serde_json::json!(chunk.source_type));
+            if !parser_name.is_empty() {
+                meta.insert("parser".into(), serde_json::json!(parser_name));
+            }
+            if !parser_version.is_empty() {
+                meta.insert("parser_version".into(), serde_json::json!(parser_version));
+            }
+            if let Some(figure_id) = &chunk.figure_id {
+                meta.insert("figure_id".into(), serde_json::json!(figure_id));
+            }
+            if let Some(caption) = &chunk.caption {
+                meta.insert("caption".into(), serde_json::json!(caption));
+            }
+            if let Some(bbox) = &chunk.bbox {
+                meta.insert("bbox".into(), serde_json::json!(bbox));
+            }
+            NewChunk {
+                index: chunk.index as i32,
+                content: &chunk.content,
+                token_count: chunk.token_count as i32,
+                embedding,
+                metadata: serde_json::Value::Object(meta),
+            }
         })
         .collect();
 

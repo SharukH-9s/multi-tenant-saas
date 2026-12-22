@@ -13,6 +13,7 @@ use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
 use crate::ai::{build_embedder, build_llm, EmbeddingProvider, LlmProvider};
+use crate::ingestion::pdf_parser::{build_pdf_parser, PdfParser};
 use crate::services::{
     circuit_breaker::CircuitBreaker, embedding_cache::EmbeddingCache, rate_limiter::RateLimiter,
     stream_slots::TenantStreamSlots,
@@ -39,6 +40,10 @@ pub struct AppState {
     pub llm: Arc<dyn LlmProvider>,
     /// Atomic circuit breaker guarding outbound LLM calls.
     pub llm_breaker: CircuitBreaker,
+    /// PDF parser backend (`builtin` by default, `docling` when configured).
+    pub pdf_parser: Arc<dyn PdfParser>,
+    /// Atomic circuit breaker guarding outbound Docling calls during ingestion.
+    pub docling_breaker: CircuitBreaker,
     /// Caps simultaneous active SSE RAG streams globally to prevent socket/memory exhaustion.
     pub rag_stream_slots: Arc<Semaphore>,
     /// Caps simultaneous active SSE RAG streams per tenant (acquired before global semaphore).
@@ -87,6 +92,8 @@ impl AppState {
         let embedding_cache = Arc::new(EmbeddingCache::new(&config.redis.url, &config.cache));
         let llm = build_llm(&config.rag)?;
         let llm_breaker = CircuitBreaker::new();
+        let pdf_parser = build_pdf_parser(&config.ingestion)?;
+        let docling_breaker = CircuitBreaker::new();
         let rag_stream_slots = Arc::new(Semaphore::new(config.rag.max_concurrent_streams));
         let tenant_stream_slots = TenantStreamSlots::new(
             config.rate_limit.rag_max_streams_per_tenant,
@@ -110,6 +117,8 @@ impl AppState {
             embedding_cache,
             llm,
             llm_breaker,
+            pdf_parser,
+            docling_breaker,
             rag_stream_slots,
             tenant_stream_slots,
             upload_slots,
@@ -164,6 +173,12 @@ impl AppState {
     /// Replaces the LLM provider (e.g. for tests with a scripted LLM).
     pub fn with_llm(mut self, llm: Arc<dyn LlmProvider>) -> Self {
         self.llm = llm;
+        self
+    }
+
+    /// Replaces the PDF parser backend (e.g. for tests with a mock Docling parser).
+    pub fn with_pdf_parser(mut self, pdf_parser: Arc<dyn PdfParser>) -> Self {
+        self.pdf_parser = pdf_parser;
         self
     }
 

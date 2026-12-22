@@ -1,6 +1,7 @@
-//! Document ingestion stages. Everything here is pure and synchronous; the
-//! ingestion service runs it inside `spawn_blocking`.
+//! Document ingestion stages.
 
 pub mod chunker;
+pub mod docling_mapper;
 pub mod normalize;
 pub mod parser;
+pub mod pdf_parser;
