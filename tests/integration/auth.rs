@@ -27,6 +27,25 @@ async fn refresh(app: &TestApp, token: &str) -> (StatusCode, Value) {
     post(app, REFRESH, json!({ "refresh_token": token }), None).await
 }
 
+fn refresh_cookie(headers: &axum::http::HeaderMap) -> String {
+    let cookie = headers
+        .get("set-cookie")
+        .expect("auth response sets a refresh cookie")
+        .to_str()
+        .expect("cookie header is valid")
+        .split(';')
+        .next()
+        .expect("cookie contains a name/value pair");
+    assert!(cookie.starts_with("refresh_token="));
+    cookie.to_owned()
+}
+
+fn refresh_token(cookie: &str) -> &str {
+    cookie
+        .strip_prefix("refresh_token=")
+        .expect("cookie contains refresh_token")
+}
+
 /// The parts of an error that must not differ between failure causes.
 fn error_shape(status: StatusCode, body: &Value) -> (StatusCode, Value, Value) {
     (
@@ -144,6 +163,147 @@ async fn login_returns_tokens() {
 }
 
 #[tokio::test]
+async fn cookie_mode_login_refresh_and_logout_rotates_and_revokes_without_bearer() {
+    let Some(app) = spawn().await else { return };
+    let session = app.create_session().await;
+    let credentials = json!({ "email": session.email, "password": PASSWORD });
+
+    let (status, body, login_headers) = app
+        .request_with_headers_full(
+            Method::POST,
+            LOGIN,
+            Some(credentials),
+            None,
+            Some(&app.client_ip),
+            &[("x-auth-mode", "cookie")],
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.get("refresh_token").is_none());
+    let initial_cookie = refresh_cookie(&login_headers);
+    assert!(login_headers["set-cookie"]
+        .to_str()
+        .unwrap()
+        .contains("HttpOnly"));
+
+    let (status, body, refresh_headers) = app
+        .request_with_headers_full(
+            Method::POST,
+            REFRESH,
+            None,
+            None,
+            Some(&app.client_ip),
+            &[
+                ("x-auth-mode", "cookie"),
+                ("sec-fetch-site", "same-origin"),
+                ("cookie", &initial_cookie),
+            ],
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.get("refresh_token").is_none());
+    let rotated_cookie = refresh_cookie(&refresh_headers);
+    assert_ne!(
+        refresh_token(&rotated_cookie),
+        refresh_token(&initial_cookie)
+    );
+
+    let (status, _, logout_headers) = app
+        .request_with_headers_full(
+            Method::POST,
+            LOGOUT,
+            None,
+            Some("expired.or.invalid.bearer"),
+            Some(&app.client_ip),
+            &[
+                ("x-auth-mode", "cookie"),
+                ("sec-fetch-site", "same-origin"),
+                ("cookie", &rotated_cookie),
+            ],
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert!(logout_headers["set-cookie"]
+        .to_str()
+        .unwrap()
+        .contains("Max-Age=0"));
+
+    let (status, _) = refresh(&app, refresh_token(&rotated_cookie)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn cookie_mode_logout_is_rate_limited_by_ip() {
+    let Some(app) = TestApp::spawn_with_limits(2, 10).await else {
+        return;
+    };
+
+    for _ in 0..2 {
+        let (status, _, _) = app
+            .request_with_headers_full(
+                Method::POST,
+                LOGOUT,
+                None,
+                None,
+                Some(&app.client_ip),
+                &[("x-auth-mode", "cookie"), ("sec-fetch-site", "same-origin")],
+            )
+            .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+    }
+
+    let (status, body, _) = app
+        .request_with_headers_full(
+            Method::POST,
+            LOGOUT,
+            None,
+            None,
+            Some(&app.client_ip),
+            &[("x-auth-mode", "cookie"), ("sec-fetch-site", "same-origin")],
+        )
+        .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+}
+
+#[tokio::test]
+async fn cookie_mode_refresh_and_logout_reject_csrf_requests() {
+    let Some(app) = spawn().await else { return };
+
+    let (status, body, _) = app
+        .request_with_headers_full(
+            Method::POST,
+            REFRESH,
+            None,
+            None,
+            Some(&app.client_ip),
+            &[
+                ("x-auth-mode", "cookie"),
+                ("sec-fetch-site", "cross-site"),
+                ("origin", "https://app.example"),
+                ("host", "app.example"),
+            ],
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+
+    let (status, body, _) = app
+        .request_with_headers_full(
+            Method::POST,
+            LOGOUT,
+            None,
+            None,
+            Some(&app.client_ip),
+            &[
+                ("x-auth-mode", "cookie"),
+                ("origin", "https://evil.example"),
+                ("host", "app.example"),
+            ],
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+}
+
+#[tokio::test]
 async fn every_login_failure_looks_the_same() {
     let Some(app) = spawn().await else { return };
     let session = app.create_session().await;
@@ -255,6 +415,24 @@ async fn me_rejects_a_disabled_user_even_with_a_valid_token() {
 
     let (status, _) = get_me(&app, Some(&session.access_token)).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn me_response_is_not_cached() {
+    let Some(app) = spawn().await else { return };
+    let session = app.create_session().await;
+
+    let (status, _, headers) = app
+        .request_full(
+            Method::GET,
+            ME,
+            None,
+            Some(&session.access_token),
+            Some(&app.client_ip),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["cache-control"], "no-store");
 }
 
 // ----------------------------------------------------------------- refresh

@@ -116,6 +116,7 @@ struct DocumentResponse {
     mime_type: String,
     size_bytes: i64,
     status: String,
+    failure_code: Option<String>,
     chunk_count: i32,
     uploaded_by: Option<Uuid>,
     created_at: DateTime<Utc>,
@@ -170,6 +171,7 @@ fn doc_response(row: DocumentRow) -> DocumentResponse {
         mime_type: row.mime_type,
         size_bytes: row.size_bytes,
         status: row.status,
+        failure_code: row.failure_code,
         chunk_count: row.chunk_count,
         uploaded_by: row.uploaded_by,
         created_at: row.created_at,
@@ -447,4 +449,41 @@ async fn delete_document(
 ) -> Result<impl IntoResponse, AppError> {
     document_service::delete(&state, &ctx, document_id, &meta).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(status: &str, failure_code: Option<&str>) -> DocumentRow {
+        let now = Utc::now();
+        DocumentRow {
+            id: Uuid::new_v4(),
+            tenant_id: Uuid::new_v4(),
+            uploaded_by: None,
+            title: "document".into(),
+            original_filename: "document.txt".into(),
+            content_hash: "hash".into(),
+            object_key: "object".into(),
+            mime_type: "text/plain".into(),
+            size_bytes: 1,
+            status: status.into(),
+            failure_code: failure_code.map(str::to_owned),
+            failure_detail: None,
+            chunk_count: 0,
+            created_at: now,
+            updated_at: now,
+            deleted_at: None,
+        }
+    }
+
+    #[test]
+    fn document_list_response_exposes_safe_failure_code() {
+        let healthy = serde_json::to_value(doc_response(row("ready", None))).unwrap();
+        assert!(healthy["failure_code"].is_null());
+
+        let failed =
+            serde_json::to_value(doc_response(row("failed", Some("PARSE_FAILED")))).unwrap();
+        assert_eq!(failed["failure_code"], "PARSE_FAILED");
+    }
 }

@@ -328,12 +328,29 @@ impl TestApp {
         bearer: Option<&str>,
         ip: Option<&str>,
     ) -> (StatusCode, Value, HeaderMap) {
+        self.request_with_headers_full(method, path, body, bearer, ip, &[])
+            .await
+    }
+
+    /// Sends a request with additional headers and returns status, JSON body, and headers.
+    pub async fn request_with_headers_full(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+        bearer: Option<&str>,
+        ip: Option<&str>,
+        headers: &[(&str, &str)],
+    ) -> (StatusCode, Value, HeaderMap) {
         let mut builder = Request::builder().method(method).uri(path);
         if let Some(token) = bearer {
             builder = builder.header("authorization", format!("Bearer {token}"));
         }
         if let Some(ip) = ip {
             builder = builder.header("x-forwarded-for", ip);
+        }
+        for (name, value) in headers {
+            builder = builder.header(*name, *value);
         }
         let request = match body {
             Some(json) => builder

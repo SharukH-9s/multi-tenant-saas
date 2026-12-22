@@ -152,6 +152,20 @@ pub async fn logout(
     Ok(())
 }
 
+/// Revokes the session behind a cookie refresh token, even when access auth expired.
+pub async fn logout_by_refresh_token(
+    state: &AppState,
+    presented_token: &str,
+) -> Result<(), AppError> {
+    let token_hash = hash_refresh_token(presented_token);
+    if let Some(user_id) =
+        refresh_token_repo::revoke_family_by_token_hash(&state.db, &token_hash).await?
+    {
+        tracing::info!(target: "audit", event = "auth.logout", user_id = %user_id);
+    }
+    Ok(())
+}
+
 pub async fn me(state: &AppState, principal: AuthenticatedPrincipal) -> Result<Me, AppError> {
     let mut tx = begin_user_tx(&state.db, principal.user_id).await?;
 

@@ -190,7 +190,10 @@ pub async fn shutdown_signal() {
 mod tests {
     use std::sync::Arc;
 
-    use axum::{body::Body, http::StatusCode};
+    use axum::{
+        body::Body,
+        http::{header::SET_COOKIE, HeaderValue, StatusCode},
+    };
     use common_config::AppConfig;
     use sqlx::postgres::PgPoolOptions;
     use tower::ServiceExt;
@@ -201,6 +204,7 @@ mod tests {
     fn state_without_database() -> AppState {
         let env = |key: &str| match key {
             "DATABASE_URL" => Some("postgres://u:p@127.0.0.1:1/db".to_string()),
+            "REDIS_URL" => Some("redis://127.0.0.1:1".to_string()),
             "OBJECT_STORAGE_BACKEND" => Some("memory".to_string()),
             "JWT_SECRET" => Some("x".repeat(32)),
             _ => None,
@@ -267,6 +271,47 @@ mod tests {
             get_status("/api/v1/invitations").await,
             StatusCode::UNAUTHORIZED,
         );
+    }
+
+    #[tokio::test]
+    async fn cookie_logout_does_not_require_a_bearer_token() {
+        let request = Request::builder()
+            .method("POST")
+            .uri("/api/v1/auth/logout")
+            .header("x-auth-mode", "cookie")
+            .header("sec-fetch-site", "same-origin")
+            .body(Body::empty())
+            .unwrap();
+        let response = build_router(state_without_database())
+            .oneshot(request)
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        let cookie = response.headers().get(SET_COOKIE).unwrap();
+        assert_eq!(
+            cookie,
+            &HeaderValue::from_static(
+                "refresh_token=; HttpOnly; Path=/api/v1/auth; SameSite=Lax; Max-Age=0"
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn cookie_refresh_rejects_cross_site_requests_before_database_access() {
+        let request = Request::builder()
+            .method("POST")
+            .uri("/api/v1/auth/refresh")
+            .header("x-auth-mode", "cookie")
+            .header("sec-fetch-site", "cross-site")
+            .body(Body::empty())
+            .unwrap();
+        let response = build_router(state_without_database())
+            .oneshot(request)
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]
