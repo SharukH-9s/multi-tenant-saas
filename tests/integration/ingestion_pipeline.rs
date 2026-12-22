@@ -17,11 +17,21 @@ use axum::http::StatusCode;
 use bytes::Bytes;
 use common_database::begin_system_tenant_tx;
 use common_messaging::{IngestionEvent, StreamClient, StreamConfig};
+use sha2::{Digest, Sha256};
 use sqlx::Row;
 use tenant_saas::{
-    ai::{EmbeddingError, EmbeddingProvider},
+    ai::{
+        fake_vision::FakeVision, EmbeddingError, EmbeddingProvider, LlmError, LlmUsage,
+        VisionCaptionRequest, VisionCaptionResult, VisionProvider,
+    },
     domain::ingestion::FailureCode,
-    ingestion::pdf_parser::{DoclingConfig, DoclingPdfParser},
+    ingestion::{
+        parser::{
+            BoundingBox, ElementType, ExtractedFigure, ParseLimits, ParsedDocument, Section,
+            SourceType,
+        },
+        pdf_parser::{DoclingConfig, DoclingPdfParser, PdfParseBackendError, PdfParser},
+    },
     repositories::ingestion_repo,
     services::ingestion_service::{self, IngestionDeps, ProcessOutcome},
 };
@@ -1450,4 +1460,526 @@ async fn docling_parser_persists_table_provenance_trips_breaker_and_supports_fal
             .await
             .unwrap();
     assert_eq!(fb_meta["parser"], "builtin");
+}
+
+// ---------------------------------------------------------------------------
+// Step 2: Selective Vision Captioning Integration Tests
+// ---------------------------------------------------------------------------
+
+struct ScriptedPdfParser {
+    doc: ParsedDocument,
+}
+
+#[async_trait]
+impl PdfParser for ScriptedPdfParser {
+    fn parser_name(&self) -> &'static str {
+        "docling"
+    }
+
+    async fn parse_pdf(
+        &self,
+        _bytes: &[u8],
+        _limits: &ParseLimits,
+        _timeout: Duration,
+    ) -> Result<ParsedDocument, PdfParseBackendError> {
+        Ok(self.doc.clone())
+    }
+}
+
+fn sample_figure(
+    index: usize,
+    page: u32,
+    insert_after_section: usize,
+    w: u32,
+    h: u32,
+    caption: Option<&str>,
+    seed: u8,
+) -> ExtractedFigure {
+    ExtractedFigure {
+        figure_id: format!("fig-{:03}", index + 1),
+        figure_index: index,
+        page,
+        insert_after_section,
+        heading: Some("2. Network Topology".into()),
+        heading_path: vec!["Architecture Guide".into(), "2. Network Topology".into()],
+        surrounding_text: "Network architecture and gateway routing.".into(),
+        caption: caption.map(str::to_owned),
+        classification: None,
+        width_px: w,
+        height_px: h,
+        page_area_bps: 800,
+        bbox: Some(BoundingBox {
+            l: 72.0,
+            t: 610.0,
+            r: 520.0,
+            b: 280.0,
+            coord_origin: "BOTTOMLEFT".into(),
+        }),
+        mime_type: "image/png".into(),
+        image_bytes: vec![seed; 256],
+    }
+}
+
+/// Seeds a pending PDF document and ingestion job directly without creating an
+/// `outbox_events` row, so local background workers never race to claim it.
+async fn seed_pending_pdf_without_outbox(
+    app: &TestApp,
+    tenant_id: Uuid,
+    uploaded_by: Uuid,
+    filename: &str,
+    pdf_bytes: &[u8],
+    title: &str,
+) -> (Uuid, Uuid) {
+    let doc_id = Uuid::new_v4();
+    let job_id = Uuid::new_v4();
+    let object_key = format!("tenants/{tenant_id}/documents/{doc_id}/{filename}");
+    let content_hash: String = Sha256::digest(pdf_bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    app.state
+        .storage
+        .put(&object_key, Bytes::copy_from_slice(pdf_bytes))
+        .await
+        .expect("put pdf in storage");
+
+    let mut tx = app.owner_scoped_tx(tenant_id, uploaded_by).await;
+    sqlx::query(
+        "INSERT INTO documents \
+             (id, tenant_id, uploaded_by, title, original_filename, content_hash, \
+              object_key, mime_type, size_bytes, status) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, 'application/pdf', $8, 'pending')",
+    )
+    .bind(doc_id)
+    .bind(tenant_id)
+    .bind(uploaded_by)
+    .bind(title)
+    .bind(filename)
+    .bind(&content_hash)
+    .bind(&object_key)
+    .bind(pdf_bytes.len() as i64)
+    .execute(&mut *tx)
+    .await
+    .expect("insert document");
+
+    sqlx::query(
+        "INSERT INTO ingestion_jobs (id, tenant_id, document_id, status, max_attempts) \
+         VALUES ($1, $2, $3, 'pending', 5)",
+    )
+    .bind(job_id)
+    .bind(tenant_id)
+    .bind(doc_id)
+    .execute(&mut *tx)
+    .await
+    .expect("insert ingestion job");
+    tx.commit().await.expect("commit seeded pdf");
+
+    (doc_id, job_id)
+}
+
+#[tokio::test]
+async fn vision_captioning_persists_figure_chunks_usage_and_is_searchable() {
+    let Some(app) = TestApp::spawn().await else {
+        return;
+    };
+    let owner = app.create_session().await;
+    let tenant_id = app.seed_membership(owner.user_id, "owner", "active").await;
+
+    // 3 extracted figures:
+    // - fig-001: unlabeled compact 80x80 icon (dropped by figure_filter)
+    // - fig-002: 400x300 crop whose caption triggers DECORATIVE in FakeVision (skipped, usage recorded)
+    // - fig-003: 500x350 architecture diagram captioned and emitted as dedicated Figure chunk
+    let mut compact_icon = sample_figure(0, 1, 1, 80, 80, None, 1);
+    compact_icon.surrounding_text = "Unrelated footnote.".into();
+    compact_icon.page_area_bps = 100;
+
+    let decorative_banner = sample_figure(1, 1, 1, 400, 300, Some("DECORATIVE"), 2);
+    let arch_diagram = sample_figure(
+        2,
+        2,
+        1,
+        500,
+        350,
+        Some("Figure 1: Zero-Trust Gateway Mesh"),
+        3,
+    );
+
+    let parsed = ParsedDocument {
+        sections: vec![Section {
+            text: "## 2. Network Topology\n\nAll ingress traffic passes through the regional edge."
+                .into(),
+            page: Some(1),
+            heading: Some("2. Network Topology".into()),
+            heading_path: vec!["Architecture Guide".into(), "2. Network Topology".into()],
+            heading_level: Some(2),
+            element_type: ElementType::Text,
+            source_type: SourceType::Extracted,
+            figure_id: None,
+            caption: None,
+            bbox: None,
+        }],
+        char_count: 78,
+        parser_name: "docling".into(),
+        parser_version: "docling-1.43.0".into(),
+        figures: vec![compact_icon, decorative_banner, arch_diagram],
+    };
+
+    let pdf_parser = Arc::new(ScriptedPdfParser { doc: parsed });
+    let vision: Arc<dyn VisionProvider> = Arc::new(FakeVision::new("gpt-4.1-mini"));
+    let state = app
+        .state
+        .clone()
+        .with_pdf_parser(pdf_parser)
+        .with_vision(Some(vision));
+    let deps = IngestionDeps::new(state, "vision-worker-1".into());
+
+    let mut pdf_bytes = FIXTURE_TWO_PAGES_PDF.to_vec();
+    pdf_bytes.extend_from_slice(b"\n% vision-happy-path\n");
+    let (doc_id, job_id) = seed_pending_pdf_without_outbox(
+        &app,
+        tenant_id,
+        owner.user_id,
+        "arch.pdf",
+        &pdf_bytes,
+        "Architecture Guide",
+    )
+    .await;
+
+    let outcome =
+        ingestion_service::process(&deps, &IngestionEvent::new(job_id, tenant_id, doc_id)).await;
+    assert!(
+        matches!(outcome, ProcessOutcome::Succeeded { chunks: 2 }),
+        "expected 2 chunks (prose + 1 figure), got {outcome:?}"
+    );
+
+    let rows = sqlx::query(
+        "SELECT chunk_index, content, metadata \
+           FROM document_chunks WHERE document_id = $1 ORDER BY chunk_index ASC",
+    )
+    .bind(doc_id)
+    .fetch_all(app.owner())
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 2);
+
+    let prose_meta: serde_json::Value = rows[0].get("metadata");
+    assert_eq!(prose_meta["element_type"], "text");
+    assert_eq!(prose_meta["source_type"], "extracted");
+    assert!(prose_meta.get("vision_model").is_none());
+
+    let fig_content: String = rows[1].get("content");
+    let fig_meta: serde_json::Value = rows[1].get("metadata");
+    assert!(fig_content.contains("fig-003"), "{fig_content}");
+    assert!(
+        fig_content.contains("Zero-Trust Gateway Mesh"),
+        "{fig_content}"
+    );
+    assert_eq!(fig_meta["element_type"], "figure");
+    assert_eq!(fig_meta["source_type"], "vision_generated");
+    assert_eq!(fig_meta["figure_id"], "fig-003");
+    assert_eq!(fig_meta["parser"], "docling");
+    assert_eq!(fig_meta["parser_version"], "docling-1.43.0");
+    assert_eq!(fig_meta["vision_model"], "gpt-4.1-mini");
+    assert_eq!(fig_meta["page_start"], 2);
+    assert_eq!(fig_meta["caption"], "Figure 1: Zero-Trust Gateway Mesh");
+    assert!(fig_meta["bbox"].is_object());
+
+    // Hybrid search finds the vision-generated figure chunk.
+    let (s_search, b_search) = app
+        .request(
+            axum::http::Method::POST,
+            &format!("/api/v1/tenants/{tenant_id}/search"),
+            Some(serde_json::json!({ "query": "Zero-Trust Gateway Mesh" })),
+            Some(&owner.access_token),
+        )
+        .await;
+    assert_eq!(s_search, StatusCode::OK, "{b_search}");
+    let results = b_search["results"].as_array().unwrap();
+    assert!(!results.is_empty());
+
+    // usage_records contains an ingestion_vision row with nonzero tokens.
+    let (op, provider, model, prompt_ver, outcome_str, in_tok, out_tok): (
+        String,
+        String,
+        String,
+        String,
+        String,
+        i32,
+        i32,
+    ) = sqlx::query_as(
+        "SELECT operation, provider, model, prompt_version, outcome, input_tokens, output_tokens \
+           FROM usage_records \
+          WHERE tenant_id = $1 AND operation = 'ingestion_vision'",
+    )
+    .bind(tenant_id)
+    .fetch_one(app.owner())
+    .await
+    .unwrap();
+    assert_eq!(op, "ingestion_vision");
+    assert_eq!(provider, "fake");
+    assert_eq!(model, "gpt-4.1-mini");
+    assert_eq!(prompt_ver, "vision-v1");
+    assert_eq!(outcome_str, "succeeded");
+    assert!(in_tok > 0);
+    assert!(out_tok > 0);
+}
+
+#[tokio::test]
+async fn vision_captioning_retries_transient_errors_and_fails_open_on_outage() {
+    let Some(app) = TestApp::spawn().await else {
+        return;
+    };
+    let owner = app.create_session().await;
+    let tenant_id = app.seed_membership(owner.user_id, "owner", "active").await;
+
+    struct FlakyVision {
+        fail_first_n: usize,
+        calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl VisionProvider for FlakyVision {
+        fn provider_name(&self) -> &'static str {
+            "fake"
+        }
+        fn model(&self) -> &str {
+            "gpt-4.1-mini"
+        }
+        async fn caption(
+            &self,
+            req: &VisionCaptionRequest,
+        ) -> Result<VisionCaptionResult, LlmError> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            if n < self.fail_first_n {
+                return Err(LlmError::Transient {
+                    reason: "rate limited".into(),
+                    retry_after: Some(Duration::ZERO),
+                });
+            }
+            Ok(VisionCaptionResult {
+                description: format!("Recovered chart description for {}", req.figure_id),
+                is_decorative: false,
+                usage: Some(LlmUsage {
+                    input_tokens: 100,
+                    output_tokens: 12,
+                }),
+            })
+        }
+    }
+
+    let make_doc = |tag: &str, figures: Vec<ExtractedFigure>| ParsedDocument {
+        sections: vec![Section {
+            text: format!("Core prose content {tag} remains searchable even on outage."),
+            page: Some(1),
+            heading: Some("1. Results".into()),
+            heading_path: vec!["1. Results".into()],
+            heading_level: Some(1),
+            element_type: ElementType::Text,
+            source_type: SourceType::Extracted,
+            figure_id: None,
+            caption: None,
+            bbox: None,
+        }],
+        char_count: 64,
+        parser_name: "docling".into(),
+        parser_version: "docling-1.43.0".into(),
+        figures,
+    };
+
+    // Sub-case A: fails 2 times, succeeds on 3rd attempt (bounded retry = 2).
+    let flaky_ok = Arc::new(FlakyVision {
+        fail_first_n: 2,
+        calls: AtomicUsize::new(0),
+    });
+    let parser_a = Arc::new(ScriptedPdfParser {
+        doc: make_doc(
+            "retry",
+            vec![sample_figure(0, 1, 1, 400, 300, Some("Chart A"), 10)],
+        ),
+    });
+    let state_a = app
+        .state
+        .clone()
+        .with_pdf_parser(parser_a)
+        .with_vision(Some(flaky_ok.clone()));
+    let deps_a = IngestionDeps::new(state_a, "vision-retry-worker".into());
+
+    let mut pdf_a = FIXTURE_TWO_PAGES_PDF.to_vec();
+    pdf_a.extend_from_slice(b"\n% vision-retry\n");
+    let (doc_a, job_a) = seed_pending_pdf_without_outbox(
+        &app,
+        tenant_id,
+        owner.user_id,
+        "retry.pdf",
+        &pdf_a,
+        "Retry Doc",
+    )
+    .await;
+
+    let out_a =
+        ingestion_service::process(&deps_a, &IngestionEvent::new(job_a, tenant_id, doc_a)).await;
+    assert!(
+        matches!(out_a, ProcessOutcome::Succeeded { chunks: 2 }),
+        "{out_a:?}"
+    );
+    assert_eq!(flaky_ok.calls.load(Ordering::SeqCst), 3);
+
+    // Sub-case B: full vision outage across 5 figures (concurrency = 1) -> breaker trips after 3
+    // figure failures (3 * 3 attempts = 9 calls), figures 4-5 skip on open breaker, and text still indexes.
+    let always_fail = Arc::new(FlakyVision {
+        fail_first_n: 999,
+        calls: AtomicUsize::new(0),
+    });
+    let figs_b: Vec<ExtractedFigure> = (0..5)
+        .map(|i| sample_figure(i, 1, 1, 400, 300, Some("Chart"), 20 + i as u8))
+        .collect();
+    let parser_b = Arc::new(ScriptedPdfParser {
+        doc: make_doc("outage", figs_b),
+    });
+    let mut cfg_b = (*app.state.config).clone();
+    cfg_b.ingestion.vision_concurrency = 1;
+    cfg_b.ingestion.vision_fail_open = true;
+    let mut state_b = app
+        .state
+        .clone()
+        .with_pdf_parser(parser_b)
+        .with_vision(Some(always_fail.clone()));
+    state_b.config = Arc::new(cfg_b);
+    let deps_b = IngestionDeps::new(state_b.clone(), "vision-outage-worker".into());
+
+    let mut pdf_b = FIXTURE_TWO_PAGES_PDF.to_vec();
+    pdf_b.extend_from_slice(b"\n% vision-outage\n");
+    let (doc_b, job_b) = seed_pending_pdf_without_outbox(
+        &app,
+        tenant_id,
+        owner.user_id,
+        "outage.pdf",
+        &pdf_b,
+        "Outage Doc",
+    )
+    .await;
+
+    let out_b =
+        ingestion_service::process(&deps_b, &IngestionEvent::new(job_b, tenant_id, doc_b)).await;
+    assert!(
+        matches!(out_b, ProcessOutcome::Succeeded { chunks: 1 }),
+        "expected fail-open prose chunk only, got {out_b:?}"
+    );
+    assert_eq!(always_fail.calls.load(Ordering::SeqCst), 9);
+    assert!(state_b.vision_breaker.is_open_snapshot());
+}
+
+#[tokio::test]
+async fn vision_captioning_aborts_with_partial_usage_when_lease_lost_between_waves() {
+    let Some(app) = TestApp::spawn().await else {
+        return;
+    };
+    let owner = app.create_session().await;
+    let tenant_id = app.seed_membership(owner.user_id, "owner", "active").await;
+
+    let mut pdf_bytes = FIXTURE_TWO_PAGES_PDF.to_vec();
+    pdf_bytes.extend_from_slice(b"\n% vision-lease-abort\n");
+    let (doc_id, job_id) = seed_pending_pdf_without_outbox(
+        &app,
+        tenant_id,
+        owner.user_id,
+        "lease.pdf",
+        &pdf_bytes,
+        "Lease Abort Doc",
+    )
+    .await;
+
+    struct LeaseStealingVision {
+        owner_pool: sqlx::PgPool,
+        job_id: Uuid,
+        calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl VisionProvider for LeaseStealingVision {
+        fn provider_name(&self) -> &'static str {
+            "fake"
+        }
+        fn model(&self) -> &str {
+            "gpt-4.1-mini"
+        }
+        async fn caption(
+            &self,
+            req: &VisionCaptionRequest,
+        ) -> Result<VisionCaptionResult, LlmError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            // Simulate lease takeover before wave 2's extend_lease check.
+            sqlx::query("UPDATE ingestion_jobs SET lease_token = gen_random_uuid() WHERE id = $1")
+                .bind(self.job_id)
+                .execute(&self.owner_pool)
+                .await
+                .unwrap();
+            Ok(VisionCaptionResult {
+                description: format!("Description for {}", req.figure_id),
+                is_decorative: false,
+                usage: Some(LlmUsage {
+                    input_tokens: 75,
+                    output_tokens: 10,
+                }),
+            })
+        }
+    }
+
+    let parser = Arc::new(ScriptedPdfParser {
+        doc: ParsedDocument {
+            sections: vec![Section {
+                text: "Section body".into(),
+                page: Some(1),
+                heading: None,
+                heading_path: vec![],
+                heading_level: None,
+                element_type: ElementType::Text,
+                source_type: SourceType::Extracted,
+                figure_id: None,
+                caption: None,
+                bbox: None,
+            }],
+            char_count: 12,
+            parser_name: "docling".into(),
+            parser_version: "docling-1.43.0".into(),
+            figures: vec![
+                sample_figure(0, 1, 1, 400, 300, Some("Fig 1"), 31),
+                sample_figure(1, 2, 1, 400, 300, Some("Fig 2"), 32),
+            ],
+        },
+    });
+
+    let vision = Arc::new(LeaseStealingVision {
+        owner_pool: app.owner().clone(),
+        job_id,
+        calls: AtomicUsize::new(0),
+    });
+
+    let mut cfg = (*app.state.config).clone();
+    cfg.ingestion.vision_concurrency = 1;
+    let mut state = app
+        .state
+        .clone()
+        .with_pdf_parser(parser)
+        .with_vision(Some(vision.clone()));
+    state.config = Arc::new(cfg);
+    let deps = IngestionDeps::new(state, "vision-lease-worker".into());
+
+    let out =
+        ingestion_service::process(&deps, &IngestionEvent::new(job_id, tenant_id, doc_id)).await;
+    assert_eq!(out, ProcessOutcome::Superseded);
+    assert_eq!(vision.calls.load(Ordering::SeqCst), 1);
+
+    let (outcome_str, in_tok, out_tok): (String, i32, i32) = sqlx::query_as(
+        "SELECT outcome, input_tokens, output_tokens \
+           FROM usage_records \
+          WHERE tenant_id = $1 AND operation = 'ingestion_vision'",
+    )
+    .bind(tenant_id)
+    .fetch_one(app.owner())
+    .await
+    .unwrap();
+    assert_eq!(outcome_str, "cancelled");
+    assert_eq!(in_tok, 75);
+    assert_eq!(out_tok, 10);
 }

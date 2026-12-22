@@ -12,7 +12,9 @@ use tiktoken_rs::CoreBPE;
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
-use crate::ai::{build_embedder, build_llm, EmbeddingProvider, LlmProvider};
+use crate::ai::{
+    build_embedder, build_llm, build_vision, EmbeddingProvider, LlmProvider, VisionProvider,
+};
 use crate::ingestion::pdf_parser::{build_pdf_parser, PdfParser};
 use crate::services::{
     circuit_breaker::CircuitBreaker, embedding_cache::EmbeddingCache, rate_limiter::RateLimiter,
@@ -44,6 +46,10 @@ pub struct AppState {
     pub pdf_parser: Arc<dyn PdfParser>,
     /// Atomic circuit breaker guarding outbound Docling calls during ingestion.
     pub docling_breaker: CircuitBreaker,
+    /// Optional selective vision captioning provider (`disabled` by default).
+    pub vision: Option<Arc<dyn VisionProvider>>,
+    /// Atomic circuit breaker guarding outbound vision captioning calls.
+    pub vision_breaker: CircuitBreaker,
     /// Caps simultaneous active SSE RAG streams globally to prevent socket/memory exhaustion.
     pub rag_stream_slots: Arc<Semaphore>,
     /// Caps simultaneous active SSE RAG streams per tenant (acquired before global semaphore).
@@ -94,6 +100,8 @@ impl AppState {
         let llm_breaker = CircuitBreaker::new();
         let pdf_parser = build_pdf_parser(&config.ingestion)?;
         let docling_breaker = CircuitBreaker::new();
+        let vision = build_vision(&config.ingestion, &config.rag)?;
+        let vision_breaker = CircuitBreaker::new();
         let rag_stream_slots = Arc::new(Semaphore::new(config.rag.max_concurrent_streams));
         let tenant_stream_slots = TenantStreamSlots::new(
             config.rate_limit.rag_max_streams_per_tenant,
@@ -119,6 +127,8 @@ impl AppState {
             llm_breaker,
             pdf_parser,
             docling_breaker,
+            vision,
+            vision_breaker,
             rag_stream_slots,
             tenant_stream_slots,
             upload_slots,
@@ -179,6 +189,12 @@ impl AppState {
     /// Replaces the PDF parser backend (e.g. for tests with a mock Docling parser).
     pub fn with_pdf_parser(mut self, pdf_parser: Arc<dyn PdfParser>) -> Self {
         self.pdf_parser = pdf_parser;
+        self
+    }
+
+    /// Replaces the optional vision captioning provider (e.g. for tests).
+    pub fn with_vision(mut self, vision: Option<Arc<dyn VisionProvider>>) -> Self {
+        self.vision = vision;
         self
     }
 

@@ -1,0 +1,921 @@
+{
+  "timestamp_utc": "2026-12-22T20:26:45Z",
+  "branch": "feat/vision-captioning",
+  "commit": "c2df562",
+  "api_base": "http://127.0.0.1:8080",
+  "docling_base": "http://127.0.0.1:5001",
+  "overall_passed": true,
+  "docling_inspection": {
+    "04_embedded_charts_operations_report.pdf": {
+      "version": "1.13.0",
+      "picture_count": 3,
+      "pictures": [
+        {
+          "index": 0,
+          "page_no": 1,
+          "captions": [
+            "Figure 1. Monthly service availability across a synthetic twelve-month period."
+          ],
+          "spilled_captions": [
+            "Figure 2. Reported events by category in the synthetic dataset."
+          ],
+          "size": {
+            "width": 910.0,
+            "height": 397.0
+          },
+          "crop_bytes": 16624,
+          "top_class": "line_chart",
+          "top_confidence": 0.9998472929000854
+        },
+        {
+          "index": 1,
+          "page_no": 1,
+          "captions": [],
+          "spilled_captions": [
+            "Figure 2. Reported events by category in the synthetic dataset."
+          ],
+          "size": {
+            "width": 909.0,
+            "height": 398.0
+          },
+          "crop_bytes": 11796,
+          "top_class": "bar_chart",
+          "top_confidence": 0.998257577419281
+        },
+        {
+          "index": 2,
+          "page_no": 3,
+          "captions": [
+            "Figure 3. Monthly storage capacity utilization; synthetic values only."
+          ],
+          "spilled_captions": [],
+          "size": {
+            "width": 910.0,
+            "height": 395.0
+          },
+          "crop_bytes": 18516,
+          "top_class": "line_chart",
+          "top_confidence": 0.9986171722412109
+        }
+      ]
+    },
+    "05_embedded_architecture_diagrams.pdf": {
+      "version": "1.13.0",
+      "picture_count": 2,
+      "pictures": [
+        {
+          "index": 0,
+          "page_no": 1,
+          "captions": [
+            "Figure 1. Synthetic RAG query architecture: client, gateway, orchestrator, retrieval stores and answer service."
+          ],
+          "spilled_captions": [
+            "Figure 2. Synthetic PDF ingestion architecture with a separate figure-processing branch."
+          ],
+          "size": {
+            "width": 994.0,
+            "height": 529.0
+          },
+          "crop_bytes": 50302,
+          "top_class": "flow_chart",
+          "top_confidence": 0.9937981963157654
+        },
+        {
+          "index": 1,
+          "page_no": 1,
+          "captions": [],
+          "spilled_captions": [
+            "Figure 2. Synthetic PDF ingestion architecture with a separate figure-processing branch."
+          ],
+          "size": {
+            "width": 993.0,
+            "height": 532.0
+          },
+          "crop_bytes": 52462,
+          "top_class": "flow_chart",
+          "top_confidence": 0.9631977677345276
+        }
+      ]
+    },
+    "06_embedded_scientific_figures.pdf": {
+      "version": "1.13.0",
+      "picture_count": 3,
+      "pictures": [
+        {
+          "index": 0,
+          "page_no": 1,
+          "captions": [
+            "Figure 1. Synthetic particle-like microstructure illustration. Scale marker is decorative and not calibrated."
+          ],
+          "spilled_captions": [
+            "Figure 2. Illustrative experimental workflow; labels are generic and fictional."
+          ],
+          "size": {
+            "width": 968.0,
+            "height": 534.0
+          },
+          "crop_bytes": 106474,
+          "top_class": "scatter_plot",
+          "top_confidence": 0.3385677635669708
+        },
+        {
+          "index": 1,
+          "page_no": 2,
+          "captions": [
+            "Figure 2. Illustrative experimental workflow; labels are generic and fictional."
+          ],
+          "spilled_captions": [
+            "Figure 3. Synthetic response curve; values are not empirical."
+          ],
+          "size": {
+            "width": 965.0,
+            "height": 531.0
+          },
+          "crop_bytes": 34844,
+          "top_class": "flow_chart",
+          "top_confidence": 0.9836419820785522
+        },
+        {
+          "index": 2,
+          "page_no": 3,
+          "captions": [
+            "Figure 3. Synthetic response curve; values are not empirical."
+          ],
+          "spilled_captions": [],
+          "size": {
+            "width": 911.0,
+            "height": 408.0
+          },
+          "crop_bytes": 14905,
+          "top_class": "line_chart",
+          "top_confidence": 0.9996103644371033
+        }
+      ]
+    }
+  },
+  "ingestion_summary": [
+    {
+      "pdf": "04_embedded_charts_operations_report.pdf",
+      "status": "ready",
+      "chunks": 11,
+      "figure_chunks": 3,
+      "elapsed_secs": 11.218000000000757,
+      "parser": "docling",
+      "parser_version": "docling-1.13.0",
+      "vision_model": "gpt-4.1-mini"
+    },
+    {
+      "pdf": "05_embedded_architecture_diagrams.pdf",
+      "status": "ready",
+      "chunks": 6,
+      "figure_chunks": 2,
+      "elapsed_secs": 12.343999999997322,
+      "parser": "docling",
+      "parser_version": "docling-1.13.0",
+      "vision_model": "gpt-4.1-mini"
+    },
+    {
+      "pdf": "06_embedded_scientific_figures.pdf",
+      "status": "ready",
+      "chunks": 8,
+      "figure_chunks": 3,
+      "elapsed_secs": 11.328000000001339,
+      "parser": "docling",
+      "parser_version": "docling-1.13.0",
+      "vision_model": "gpt-4.1-mini"
+    }
+  ],
+  "usage_records": [
+    {
+      "request_id": "job:d71b951d-21fd-41cb-bdec-21138a2addea:vision",
+      "operation": "ingestion_vision",
+      "provider": "openai",
+      "model": "gpt-4.1-mini",
+      "prompt_version": "vision-v1",
+      "outcome": "succeeded",
+      "input_tokens": 2569,
+      "output_tokens": 547,
+      "embedding_tokens": 0,
+      "estimated_cost_usd": 0.0019028,
+      "duration_ms": 3478,
+      "created_at": "2026-12-22T20:26:07.423848+00:00"
+    },
+    {
+      "request_id": "job:d71b951d-21fd-41cb-bdec-21138a2addea",
+      "operation": "ingestion_embed",
+      "provider": "openai",
+      "model": "text-embedding-3-small",
+      "prompt_version": "p4-v3",
+      "outcome": "succeeded",
+      "input_tokens": 0,
+      "output_tokens": 0,
+      "embedding_tokens": 811,
+      "estimated_cost_usd": 1.622e-05,
+      "duration_ms": 1086,
+      "created_at": "2026-12-22T20:26:07.423848+00:00"
+    },
+    {
+      "request_id": "job:06739c30-9b08-477f-9682-28b545b7d5f3:vision",
+      "operation": "ingestion_vision",
+      "provider": "openai",
+      "model": "gpt-4.1-mini",
+      "prompt_version": "vision-v1",
+      "outcome": "succeeded",
+      "input_tokens": 2270,
+      "output_tokens": 476,
+      "embedding_tokens": 0,
+      "estimated_cost_usd": 0.0016696,
+      "duration_ms": 4553,
+      "created_at": "2026-12-22T20:26:19.612272+00:00"
+    },
+    {
+      "request_id": "job:06739c30-9b08-477f-9682-28b545b7d5f3",
+      "operation": "ingestion_embed",
+      "provider": "openai",
+      "model": "text-embedding-3-small",
+      "prompt_version": "p4-v3",
+      "outcome": "succeeded",
+      "input_tokens": 0,
+      "output_tokens": 0,
+      "embedding_tokens": 693,
+      "estimated_cost_usd": 1.386e-05,
+      "duration_ms": 745,
+      "created_at": "2026-12-22T20:26:19.612272+00:00"
+    },
+    {
+      "request_id": "job:243e21c8-c8a3-4022-b332-304ae7eb750b:vision",
+      "operation": "ingestion_vision",
+      "provider": "openai",
+      "model": "gpt-4.1-mini",
+      "prompt_version": "vision-v1",
+      "outcome": "succeeded",
+      "input_tokens": 3066,
+      "output_tokens": 561,
+      "embedding_tokens": 0,
+      "estimated_cost_usd": 0.002124,
+      "duration_ms": 3484,
+      "created_at": "2026-12-22T20:26:31.058963+00:00"
+    },
+    {
+      "request_id": "job:243e21c8-c8a3-4022-b332-304ae7eb750b",
+      "operation": "ingestion_embed",
+      "provider": "openai",
+      "model": "text-embedding-3-small",
+      "prompt_version": "p4-v3",
+      "outcome": "succeeded",
+      "input_tokens": 0,
+      "output_tokens": 0,
+      "embedding_tokens": 814,
+      "estimated_cost_usd": 1.628e-05,
+      "duration_ms": 803,
+      "created_at": "2026-12-22T20:26:31.058963+00:00"
+    }
+  ],
+  "figure_outputs": {
+    "04_embedded_charts_operations_report.pdf": [
+      {
+        "figure_id": "fig-001",
+        "page_start": 1,
+        "heading_path": [
+          "Monthly Service Availability"
+        ],
+        "caption": "Figure 1. Monthly service availability across a synthetic twelve-month period.",
+        "content": "[Figure fig-001 | Page 1 | Caption: Figure 1. Monthly service availability across a synthetic twelve-month period.]\n- Visual Type: Line Chart\n- Title: Not explicitly stated in the image; inferred from caption as \"Monthly Service Availability\"\n- Axes/Units:\n  - X-axis: Months labeled from Jan to Dec\n  - Y-axis: Availability percentage ranging from 0.0 to 120.0 (with ticks at 0.0, 30.0, 60.0, 90.0, and 120.0)\n- Legend/Key Components: A single line with data points for each month representing service availability percentages\n- Concrete values/labels:\n  - The line hovers slightly above 90% for all months, with minor fluctuations visible but no exact values labeled on data points\n- Takeaway: The figure shows consistent monthly service availability around 90% across a synthetic twelve-month period, with only slight variation from month to month."
+      },
+      {
+        "figure_id": "fig-002",
+        "page_start": 1,
+        "heading_path": [
+          "Incident Volume by Category"
+        ],
+        "caption": "Figure 2. Reported events by category in the synthetic dataset.",
+        "content": "[Figure fig-002 | Page 1 | Caption: Figure 2. Reported events by category in the synthetic dataset.]\n- Visual Type: Bar Chart\n- Title: None explicitly visible; implied as \"Reported events by category\"\n- Axes/Units: \n  - Y-axis labeled with numerical values representing incident volume, ranging approximately from 0.0 to 50.4, with tick marks at about 0.0, 12.6, 25.2, 37.8, and 50.4. \n  - X-axis labeled with categories: Access, Endpoint, Network, Data, Other\n- Bar values (approximate heights relative to Y-axis):\n  - Access: ~40\n  - Endpoint: ~27\n  - Network: ~17\n  - Data: ~13\n  - Other: ~9\n- Legend or Key Components: None visible\n\nTakeaway: The figure displays the volume of reported events by category in a synthetic dataset, with \"Access\" incidents being the most frequent, followed by \"Endpoint,\" \"Network,\" \"Data,\" and \"Other\" categories in descending order."
+      },
+      {
+        "figure_id": "fig-003",
+        "page_start": 3,
+        "heading_path": [
+          "Storage Utilization Trend"
+        ],
+        "caption": "Figure 3. Monthly storage capacity utilization; synthetic values only.",
+        "content": "[Figure fig-003 | Page 3 | Caption: Figure 3. Monthly storage capacity utilization; synthetic values only.]\n- Visual Type: Line Chart\n- Title: Not explicitly stated in image; implied as \"Monthly Storage Capacity Utilization\"\n- Axes/Units:\n  - Horizontal axis: Months labeled M1 through M12\n  - Vertical axis: Numeric scale from 0.0 to 110.4 (units not explicitly stated, presumed storage utilization percentage or capacity units)\n- Legend/Key Components: Single data series indicated by a line connecting circular markers at each month\n- Concrete values/labels: Data points show a consistent upward trend starting slightly above 27.6 at M1 and ending just below 110.4 at M12\n- Takeaway: The figure shows a steady increase in monthly storage capacity utilization over a 12-month period, depicting growth in usage from early to late months."
+      }
+    ],
+    "05_embedded_architecture_diagrams.pdf": [
+      {
+        "figure_id": "fig-001",
+        "page_start": 1,
+        "heading_path": [
+          "1. Query-time architecture"
+        ],
+        "caption": "Figure 1. Synthetic RAG query architecture: client, gateway, orchestrator, retrieval stores and answer service.",
+        "content": "[Figure fig-001 | Page 1 | Caption: Figure 1. Synthetic RAG query architecture: client, gateway, orchestrator, retrieval stores and answer service.]\n- Visual Type: Architecture Diagram\n- Title: SYNTHETIC RAG QUERY ARCHITECTURE\n- Key Components and Flow:\n  - Client: inputs \"Question + context\"\n  - API Gateway: performs \"Auth + rate limit\"\n  - RAG Orchestrator: responsible for \"Query planning\"\n  - Answer Service: produces \"Citations + response\"\n  - Vector Index: contains \"Embeddings\" (receives input from RAG Orchestrator)\n  - Document Store: contains \"Text + provenance\" (receives input from RAG Orchestrator)\n- Directional Flow:\n  - Client \u2192 API Gateway \u2192 RAG Orchestrator \u2192 Answer Service\n  - RAG Orchestrator \u2192 Vector Index\n  - RAG Orchestrator \u2192 Document Store\n- An explanatory note at bottom summarizes the process as: Authenticate \u2192 plan \u2192 retrieve \u2192 assemble evidence \u2192 generate grounded response.\n\nTakeaway: The figure outlines a synthetic Retrieval-Augmented Generation (RAG) query architecture, showing the flow from client query through authentication, query planning, accessing retrieval stores (vector index and document store), to generating a grounded answer with citations."
+      },
+      {
+        "figure_id": "fig-002",
+        "page_start": 1,
+        "heading_path": [
+          "2. Document ingestion architecture"
+        ],
+        "caption": "Figure 2. Synthetic PDF ingestion architecture with a separate figure-processing branch.",
+        "content": "[Figure fig-002 | Page 1 | Caption: Figure 2. Synthetic PDF ingestion architecture with a separate figure-processing branch.]\n- Visual Type: Flowchart  \n- Title and Key Components: \"SYNTHETIC PDF INGESTION ARCHITECTURE\"  \n- Nodes and Labels with directional relationships:  \n  1. \"PDF Upload\" (Validate + hash) \u2192 leads to  \n  2. \"Docling\" (Layout + OCR + JSON) \u2192 leads to  \n  3. \"Normalizer\" (Sections + tables) \u2192 leads to  \n  4. \"Chunker\" (Context-aware chunks) \u2192 leads to  \n  5. \"Vector Store\" (Chunks + metadata)  \n\n  Additionally:  \n  - From \"Docling\" there is a downward arrow to \"Figure Extractor\" (Crop + provenance) \u2192 leads to \"Vision Captioner\" (Selected figures) \u2192 which then connects back to \"Vector Store\"  \n\n- A concise takeaway:  \nThis figure shows a step-by-step synthetic PDF ingestion pipeline starting from upload and validation, followed by layout analysis and OCR processing, normalization of sections/tables, and chunking into context-aware pieces. There is a separate branch for processing figures via extraction and captioning before final storage in a vector database including chunks and metadata."
+      }
+    ],
+    "06_embedded_scientific_figures.pdf": [
+      {
+        "figure_id": "fig-001",
+        "page_start": 1,
+        "heading_path": [
+          "1. Microstructure-style image"
+        ],
+        "caption": "Figure 1. Synthetic particle-like microstructure illustration. Scale marker is decorative and not calibrated.",
+        "content": "[Figure fig-001 | Page 1 | Caption: Figure 1. Synthetic particle-like microstructure illustration. Scale marker is decorative and not calibrated.]\n- Visual Type: Synthetic Microstructure Illustration (Particle-like distribution image)\n- Title: SYNTHETIC MICROSTRUCTURE ILLUSTRATION\n- Axes/Units: None (no axis or units present)\n- Legend/Key Components: Various circular particles of differing sizes and shades of blue scattered over a dark background.\n- Additional Labels: \"Decorative scale marker; not calibrated\" below a white horizontal bar at the bottom left.\n\nTakeaway: This figure shows a synthetic representation of microstructure consisting of particle-like blue circles of variable size and shade randomly distributed on a dark background, illustrating a generic particle microstructure pattern without quantitative scale or measurement."
+      },
+      {
+        "figure_id": "fig-002",
+        "page_start": 2,
+        "heading_path": [
+          "2. Experimental workflow"
+        ],
+        "caption": "Figure 2. Illustrative experimental workflow; labels are generic and fictional.",
+        "content": "[Figure fig-002 | Page 2 | Caption: Figure 2. Illustrative experimental workflow; labels are generic and fictional.]\n- Visual Type: Flowchart\n- Title: Illustrative Experimental Workflow\n- Key Components and Labels:\n  1. Sample prep: \"Prepare specimen\"\n  2. Exposure: \"Controlled condition\"\n  3. Measurement: \"Record response\"\n  4. Analysis: \"Compare replicates\"\n- Directional Relationships: The flow is linear, from left to right, with arrows connecting each step in sequence: Sample prep \u2192 Exposure \u2192 Measurement \u2192 Analysis.\n- Additional Notes: A footer states, \"Generic workflow only \u2014 not a validated scientific protocol.\"\n\nTakeaway: This figure presents a simplified and generic experimental workflow illustrating four sequential stages\u2014sample preparation, exposure under controlled conditions, measurement of response, and analysis by comparing replicates\u2014intended as an illustrative guide rather than a validated protocol."
+      },
+      {
+        "figure_id": "fig-003",
+        "page_start": 3,
+        "heading_path": [
+          "Illustrative Response Curve"
+        ],
+        "caption": "Figure 3. Synthetic response curve; values are not empirical.",
+        "content": "[Figure fig-003 | Page 3 | Caption: Figure 3. Synthetic response curve; values are not empirical.]\n- Visual Type: Line Chart\n- Title: None explicitly given in the image (caption suggests \"Synthetic response curve; values are not empirical\")\n- Axes/Units:\n  - X-axis: Numeric scale from 0 to 8 (units not specified)\n  - Y-axis: Numeric scale from 0.0 to 4.4 (units not specified)\n- Legend/Key Components: One line plotted with circular markers at each integer x-value from 0 to 8\n- Concrete values/labels:\n  - X-axis labeled with integers 0 through 8\n  - Y-axis labeled approximately at 0.0, 1.1, 2.2, 3.3, and 4.4 intervals\n  - Data points show a generally increasing trend starting just below 1.1 at x=0, rising above 3.3 and approaching 4.0 near x=8\n- Directional relationships: The curve trends upwards from left to right and appears to gradually plateau around higher x-values.\n\nConcise takeaway: The figure shows a synthetic, monotonically increasing response curve over the range of 0 to 8 on the x-axis, with values rising steeply initially then leveling off near the upper y-axis bounds; values are illustrative and not based on empirical data."
+      }
+    ]
+  },
+  "rag_samples": [
+    {
+      "query_id": "Q1",
+      "pdf": "04_embedded_charts_operations_report.pdf",
+      "expected_page": 1,
+      "question": "In the Incident Volume by Category bar chart, which category has the highest volume and which has the lowest?",
+      "passed": true,
+      "answer": "In the Incident Volume by Category bar chart, the category with the highest volume is \"Access\" with approximately 40 incidents, and the category with the lowest volume is \"Other\" with approximately 9 incidents [S1].",
+      "citations": [
+        {
+          "index": 1,
+          "source_id": "S1",
+          "document_id": "cdce72a5-efb8-49a7-b82f-16e55d88a7db",
+          "chunk_index": 6,
+          "chunk_id": "10b325bb-a96b-417d-9df4-ea65a4bfa6f5",
+          "title": "04_embedded_charts_operations_report.pdf",
+          "page_start": 1,
+          "page_end": 1,
+          "heading": "Incident Volume by Category",
+          "heading_path": [
+            "Incident Volume by Category"
+          ],
+          "embedding_version": "p4-v3"
+        }
+      ]
+    },
+    {
+      "query_id": "Q2",
+      "pdf": "04_embedded_charts_operations_report.pdf",
+      "expected_page": 1,
+      "question": "In the Monthly Service Availability line chart, which month appears to have the lowest point, or how stable is the line from Jan to Dec?",
+      "passed": true,
+      "answer": "The Monthly Service Availability line chart shows a line that hovers slightly above 90% for all months from January to December, with only minor fluctuations visible. There is no exact month identified as having the lowest point, indicating the line is quite stable throughout the year with consistent service availability around 90% and only slight variation month to month [S1, S4].",
+      "citations": [
+        {
+          "index": 1,
+          "source_id": "S1",
+          "document_id": "cdce72a5-efb8-49a7-b82f-16e55d88a7db",
+          "chunk_index": 3,
+          "chunk_id": "23057470-1d6d-4ec5-bf94-0b6dd4f2fba0",
+          "title": "04_embedded_charts_operations_report.pdf",
+          "page_start": 1,
+          "page_end": 1,
+          "heading": "Monthly Service Availability",
+          "heading_path": [
+            "Monthly Service Availability"
+          ],
+          "embedding_version": "p4-v3"
+        },
+        {
+          "index": 4,
+          "source_id": "S4",
+          "document_id": "cdce72a5-efb8-49a7-b82f-16e55d88a7db",
+          "chunk_index": 1,
+          "chunk_id": "9be27eb8-df6f-47f2-bbe0-054e78bea5ec",
+          "title": "04_embedded_charts_operations_report.pdf",
+          "page_start": 1,
+          "page_end": 1,
+          "heading": "1. Service reliability overview",
+          "heading_path": [
+            "1. Service reliability overview"
+          ],
+          "embedding_version": "p4-v3"
+        }
+      ]
+    },
+    {
+      "query_id": "Q3",
+      "pdf": "04_embedded_charts_operations_report.pdf",
+      "expected_page": 3,
+      "question": "What trend does the Storage Utilization Trend chart show from M1 to M12?",
+      "passed": true,
+      "answer": "The Storage Utilization Trend chart shows a steady increase in monthly storage capacity utilization from M1 to M12. The values start slightly above 27.6 at M1 and rise consistently to just below 110.4 at M12, indicating growth in usage over the 12-month period [S2].",
+      "citations": [
+        {
+          "index": 2,
+          "source_id": "S2",
+          "document_id": "cdce72a5-efb8-49a7-b82f-16e55d88a7db",
+          "chunk_index": 9,
+          "chunk_id": "daee81f9-804f-46d0-95f0-7f41cfacedcf",
+          "title": "04_embedded_charts_operations_report.pdf",
+          "page_start": 3,
+          "page_end": 3,
+          "heading": "Storage Utilization Trend",
+          "heading_path": [
+            "Storage Utilization Trend"
+          ],
+          "embedding_version": "p4-v3"
+        }
+      ]
+    },
+    {
+      "query_id": "Q4",
+      "pdf": "05_embedded_architecture_diagrams.pdf",
+      "expected_page": 1,
+      "question": "In the Synthetic RAG Query Architecture diagram, which three downstream components receive arrows from the RAG Orchestrator?",
+      "passed": true,
+      "answer": "In the Synthetic RAG Query Architecture diagram, the three downstream components that receive arrows from the RAG Orchestrator are:\n\n1. Answer Service  \n2. Vector Index  \n3. Document Store  \n\nThis is shown by the directional flow from the RAG Orchestrator to these three components in the diagram [S1].",
+      "citations": [
+        {
+          "index": 1,
+          "source_id": "S1",
+          "document_id": "98dc17d2-9f1f-4e8a-ad8d-b1a1bfe87181",
+          "chunk_index": 2,
+          "chunk_id": "0fde38ec-a11a-4363-92b7-47e7b3aae0ff",
+          "title": "05_embedded_architecture_diagrams.pdf",
+          "page_start": 1,
+          "page_end": 1,
+          "heading": "1. Query-time architecture",
+          "heading_path": [
+            "1. Query-time architecture"
+          ],
+          "embedding_version": "p4-v3"
+        }
+      ]
+    },
+    {
+      "query_id": "Q5",
+      "pdf": "05_embedded_architecture_diagrams.pdf",
+      "expected_page": 1,
+      "question": "In the Synthetic PDF Ingestion Architecture diagram, what is the sequence of components in the separate figure-processing branch from Docling to Vector Store?",
+      "passed": true,
+      "answer": "In the Synthetic PDF Ingestion Architecture diagram, the sequence of components in the separate figure-processing branch starting from Docling to Vector Store is as follows:\n\n1. Docling (Layout + OCR + JSON)  \n2. Figure Extractor (Crop + provenance)  \n3. Vision Captioner (Selected figures)  \n4. Vector Store (Chunks + metadata)  \n\nThis branch processes figures by extracting and captioning them before storing in the vector database [S1].",
+      "citations": [
+        {
+          "index": 1,
+          "source_id": "S1",
+          "document_id": "98dc17d2-9f1f-4e8a-ad8d-b1a1bfe87181",
+          "chunk_index": 4,
+          "chunk_id": "e0a8c965-5465-4a67-a271-4546d618fafe",
+          "title": "05_embedded_architecture_diagrams.pdf",
+          "page_start": 1,
+          "page_end": 1,
+          "heading": "2. Document ingestion architecture",
+          "heading_path": [
+            "2. Document ingestion architecture"
+          ],
+          "embedding_version": "p4-v3"
+        }
+      ]
+    },
+    {
+      "query_id": "Q6",
+      "pdf": "06_embedded_scientific_figures.pdf",
+      "expected_page": 1,
+      "question": "In Figure 1 (the synthetic microstructure illustration), what physical scale unit or calibrated particle size measurement is reported?",
+      "passed": true,
+      "answer": "Figure 1, the synthetic microstructure illustration, does not report any physical scale unit or calibrated particle size measurement. The scale marker shown is decorative and explicitly noted as not calibrated, and no axes or units are present in the image [S1].",
+      "citations": [
+        {
+          "index": 1,
+          "source_id": "S1",
+          "document_id": "8486e644-fbad-4720-8738-c2c2b784771b",
+          "chunk_index": 2,
+          "chunk_id": "717288b5-a50e-4dd9-9db8-6ccc4b876312",
+          "title": "06_embedded_scientific_figures.pdf",
+          "page_start": 1,
+          "page_end": 1,
+          "heading": "1. Microstructure-style image",
+          "heading_path": [
+            "1. Microstructure-style image"
+          ],
+          "embedding_version": "p4-v3"
+        }
+      ]
+    },
+    {
+      "query_id": "Q7",
+      "pdf": "06_embedded_scientific_figures.pdf",
+      "expected_page": 2,
+      "question": "List the four steps in order from the Illustrative Experimental Workflow diagram.",
+      "passed": true,
+      "answer": "The four steps in order from the Illustrative Experimental Workflow diagram are:\n1. Prepare specimen (Sample prep)\n2. Controlled condition (Exposure)\n3. Record response (Measurement)\n4. Compare replicates (Analysis) [S1, S2]",
+      "citations": [
+        {
+          "index": 1,
+          "source_id": "S1",
+          "document_id": "8486e644-fbad-4720-8738-c2c2b784771b",
+          "chunk_index": 4,
+          "chunk_id": "958162f1-f99e-423c-af2f-50eafcea3385",
+          "title": "06_embedded_scientific_figures.pdf",
+          "page_start": 2,
+          "page_end": 2,
+          "heading": "2. Experimental workflow",
+          "heading_path": [
+            "2. Experimental workflow"
+          ],
+          "embedding_version": "p4-v3"
+        },
+        {
+          "index": 2,
+          "source_id": "S2",
+          "document_id": "8486e644-fbad-4720-8738-c2c2b784771b",
+          "chunk_index": 3,
+          "chunk_id": "f7fbaad7-6332-455e-a7ee-5a406645a3db",
+          "title": "06_embedded_scientific_figures.pdf",
+          "page_start": 1,
+          "page_end": 1,
+          "heading": "2. Experimental workflow",
+          "heading_path": [
+            "2. Experimental workflow"
+          ],
+          "embedding_version": "p4-v3"
+        }
+      ]
+    },
+    {
+      "query_id": "Q8",
+      "pdf": "06_embedded_scientific_figures.pdf",
+      "expected_page": 3,
+      "question": "In the Illustrative Response Curve, how does the curve behave from x=0 to x=8?",
+      "passed": true,
+      "answer": "In the Illustrative Response Curve, the curve shows a generally increasing trend from x=0 to x=8. It starts just below 1.1 at x=0, rises steeply initially, then gradually levels off and approaches a plateau near the upper y-axis bounds around 4.0 as x approaches 8. The values are synthetic and not based on empirical data, illustrating a monotonically increasing response that approaches a plateau [S1, S2].",
+      "citations": [
+        {
+          "index": 1,
+          "source_id": "S1",
+          "document_id": "8486e644-fbad-4720-8738-c2c2b784771b",
+          "chunk_index": 6,
+          "chunk_id": "bd058210-f27f-4480-a183-f75b9376462c",
+          "title": "06_embedded_scientific_figures.pdf",
+          "page_start": 3,
+          "page_end": 3,
+          "heading": "Illustrative Response Curve",
+          "heading_path": [
+            "Illustrative Response Curve"
+          ],
+          "embedding_version": "p4-v3"
+        },
+        {
+          "index": 2,
+          "source_id": "S2",
+          "document_id": "8486e644-fbad-4720-8738-c2c2b784771b",
+          "chunk_index": 5,
+          "chunk_id": "b72a7afb-ccab-42ac-a603-48f4f424ce51",
+          "title": "06_embedded_scientific_figures.pdf",
+          "page_start": 3,
+          "page_end": 3,
+          "heading": "3. Illustrative response curve",
+          "heading_path": [
+            "3. Illustrative response curve"
+          ],
+          "embedding_version": "p4-v3"
+        }
+      ]
+    }
+  ],
+  "suites": [
+    {
+      "suite_id": "D1",
+      "title": "Docling picture detection",
+      "pdfs": "04, 05, 06",
+      "passed": true,
+      "checks": [
+        {
+          "name": "04_embedded_charts_operations_report.pdf: detected 3 embedded pictures",
+          "passed": true,
+          "detail": "detected=3"
+        },
+        {
+          "name": "05_embedded_architecture_diagrams.pdf: detected 2 embedded pictures",
+          "passed": true,
+          "detail": "detected=2"
+        },
+        {
+          "name": "06_embedded_scientific_figures.pdf: detected 3 embedded pictures",
+          "passed": true,
+          "detail": "detected=3"
+        },
+        {
+          "name": "Total embedded pictures detected across corpus == 8",
+          "passed": true,
+          "detail": "total=8"
+        }
+      ]
+    },
+    {
+      "suite_id": "D2",
+      "title": "Figure crop extraction & classification",
+      "pdfs": "04, 05, 06",
+      "passed": true,
+      "checks": [
+        {
+          "name": "04_embedded_charts_operations_report.pdf: embedded PNG crops non-empty & classified in allowlist",
+          "passed": true,
+          "detail": "sizes=[{'width': 910.0, 'height': 397.0}, {'width': 909.0, 'height': 398.0}, {'width': 910.0, 'height': 395.0}], classes=['line_chart', 'bar_chart', 'line_chart']"
+        },
+        {
+          "name": "05_embedded_architecture_diagrams.pdf: embedded PNG crops non-empty & classified in allowlist",
+          "passed": true,
+          "detail": "sizes=[{'width': 994.0, 'height': 529.0}, {'width': 993.0, 'height': 532.0}], classes=['flow_chart', 'flow_chart']"
+        },
+        {
+          "name": "06_embedded_scientific_figures.pdf: embedded PNG crops non-empty & classified in allowlist",
+          "passed": true,
+          "detail": "sizes=[{'width': 968.0, 'height': 534.0}, {'width': 965.0, 'height': 531.0}, {'width': 911.0, 'height': 408.0}], classes=['scatter_plot', 'flow_chart', 'line_chart']"
+        }
+      ]
+    },
+    {
+      "suite_id": "D3",
+      "title": "Caption association",
+      "pdfs": "04, 05, 06",
+      "passed": true,
+      "checks": [
+        {
+          "name": "04_embedded_charts_operations_report.pdf pic[0] (page 1): caption present for Docling mapper",
+          "passed": true,
+          "detail": "direct=['Figure 1. Monthly service availability across a synthetic twelve-month period.']"
+        },
+        {
+          "name": "04_embedded_charts_operations_report.pdf pic[1] (page 1): caption present for Docling mapper",
+          "passed": true,
+          "detail": "spilled_next_page=['Figure 2. Reported events by category in the synthetic dataset.']"
+        },
+        {
+          "name": "04_embedded_charts_operations_report.pdf pic[2] (page 3): caption present for Docling mapper",
+          "passed": true,
+          "detail": "direct=['Figure 3. Monthly storage capacity utilization; synthetic values only.']"
+        },
+        {
+          "name": "05_embedded_architecture_diagrams.pdf pic[0] (page 1): caption present for Docling mapper",
+          "passed": true,
+          "detail": "direct=['Figure 1. Synthetic RAG query architecture: client, gateway, orchestrator, retrieval stores and answer service.']"
+        },
+        {
+          "name": "05_embedded_architecture_diagrams.pdf pic[1] (page 1): caption present for Docling mapper",
+          "passed": true,
+          "detail": "spilled_next_page=['Figure 2. Synthetic PDF ingestion architecture with a separate figure-processing branch.']"
+        },
+        {
+          "name": "06_embedded_scientific_figures.pdf pic[0] (page 1): caption present for Docling mapper",
+          "passed": true,
+          "detail": "direct=['Figure 1. Synthetic particle-like microstructure illustration. Scale marker is decorative and not calibrated.']"
+        },
+        {
+          "name": "06_embedded_scientific_figures.pdf pic[1] (page 2): caption present for Docling mapper",
+          "passed": true,
+          "detail": "direct=['Figure 2. Illustrative experimental workflow; labels are generic and fictional.']"
+        },
+        {
+          "name": "06_embedded_scientific_figures.pdf pic[2] (page 3): caption present for Docling mapper",
+          "passed": true,
+          "detail": "direct=['Figure 3. Synthetic response curve; values are not empirical.']"
+        }
+      ]
+    },
+    {
+      "suite_id": "D4",
+      "title": "Page provenance (Docling JSON)",
+      "pdfs": "04, 05, 06",
+      "passed": true,
+      "checks": [
+        {
+          "name": "04_embedded_charts_operations_report.pdf: raw Docling page_no matches [1, 1, 3]",
+          "passed": true,
+          "detail": "actual=[1, 1, 3]"
+        },
+        {
+          "name": "05_embedded_architecture_diagrams.pdf: raw Docling page_no matches [1, 1]",
+          "passed": true,
+          "detail": "actual=[1, 1]"
+        },
+        {
+          "name": "06_embedded_scientific_figures.pdf: raw Docling page_no matches [1, 2, 3]",
+          "passed": true,
+          "detail": "actual=[1, 2, 3]"
+        }
+      ]
+    },
+    {
+      "suite_id": "V1",
+      "title": "Figure chunk isolation & provenance",
+      "pdfs": "04, 05, 06",
+      "passed": true,
+      "checks": [
+        {
+          "name": "04_embedded_charts_operations_report.pdf: 3 isolated figure chunks with vision_generated + gpt-4.1-mini provenance",
+          "passed": true,
+          "detail": "figure_chunks=3, figure_ids=['fig-001', 'fig-002', 'fig-003']"
+        },
+        {
+          "name": "05_embedded_architecture_diagrams.pdf: 2 isolated figure chunks with vision_generated + gpt-4.1-mini provenance",
+          "passed": true,
+          "detail": "figure_chunks=2, figure_ids=['fig-001', 'fig-002']"
+        },
+        {
+          "name": "06_embedded_scientific_figures.pdf: 3 isolated figure chunks with vision_generated + gpt-4.1-mini provenance",
+          "passed": true,
+          "detail": "figure_chunks=3, figure_ids=['fig-001', 'fig-002', 'fig-003']"
+        }
+      ]
+    },
+    {
+      "suite_id": "V2",
+      "title": "Chunk page provenance & cross-page headings",
+      "pdfs": "04, 05, 06",
+      "passed": true,
+      "checks": [
+        {
+          "name": "04_embedded_charts_operations_report.pdf: figure chunks have exact 1-based page_start/end [1, 1, 3]",
+          "passed": true,
+          "detail": "pages=[1, 1, 3]"
+        },
+        {
+          "name": "05_embedded_architecture_diagrams.pdf: figure chunks have exact 1-based page_start/end [1, 1]",
+          "passed": true,
+          "detail": "pages=[1, 1]"
+        },
+        {
+          "name": "06_embedded_scientific_figures.pdf: figure chunks have exact 1-based page_start/end [1, 2, 3]",
+          "passed": true,
+          "detail": "pages=[1, 2, 3]"
+        },
+        {
+          "name": "06 fig-002 (page 2): inherits cross-page heading '2. Experimental workflow' from page 1",
+          "passed": true,
+          "detail": "heading_path=['2. Experimental workflow']"
+        },
+        {
+          "name": "04_embedded_charts_operations_report.pdf: all 3 figure chunks associated with ['Figure 1', 'Figure 2', 'Figure 3']",
+          "passed": true,
+          "detail": "captions=['Figure 1. Monthly service availability across a synthetic twelve-month period.', 'Figure 2. Reported events by category in the synthetic dataset.', 'Figure 3. Monthly storage capacity utilization; synthetic values only.']"
+        },
+        {
+          "name": "05_embedded_architecture_diagrams.pdf: all 2 figure chunks associated with ['Figure 1', 'Figure 2']",
+          "passed": true,
+          "detail": "captions=['Figure 1. Synthetic RAG query architecture: client, gateway, orchestrator, retrieval stores and answer service.', 'Figure 2. Synthetic PDF ingestion architecture with a separate figure-processing branch.']"
+        },
+        {
+          "name": "06_embedded_scientific_figures.pdf: all 3 figure chunks associated with ['Figure 1', 'Figure 2', 'Figure 3']",
+          "passed": true,
+          "detail": "captions=['Figure 1. Synthetic particle-like microstructure illustration. Scale marker is decorative and not calibrated.', 'Figure 2. Illustrative experimental workflow; labels are generic and fictional.', 'Figure 3. Synthetic response curve; values are not empirical.']"
+        }
+      ]
+    },
+    {
+      "suite_id": "V3",
+      "title": "Chart understanding (trends, labels, values)",
+      "pdfs": "04",
+      "passed": true,
+      "checks": [
+        {
+          "name": "04 fig-001 (availability line chart): captures Jan-Dec months and ~95-100% range",
+          "passed": true,
+          "detail": "[Figure fig-001 | Page 1 | Caption: Figure 1. Monthly service availability across a synthetic twelve-month period.] - Visual Type: Line Chart - Title: Not explicitly stated in the image; inferred from caption as \"Monthly"
+        },
+        {
+          "name": "04 fig-002 (incident bar chart): captures all 5 categories and highest/lowest ordering",
+          "passed": true,
+          "detail": "[Figure fig-002 | Page 1 | Caption: Figure 2. Reported events by category in the synthetic dataset.] - Visual Type: Bar Chart - Title: None explicitly visible; implied as \"Reported events by category\" - Axes/Units:    - "
+        },
+        {
+          "name": "04 fig-003 (storage utilization): captures M1-M12 rising trend and ~90+ final value",
+          "passed": true,
+          "detail": "[Figure fig-003 | Page 3 | Caption: Figure 3. Monthly storage capacity utilization; synthetic values only.] - Visual Type: Line Chart - Title: Not explicitly stated in image; implied as \"Monthly Storage Capacity Utilizat"
+        }
+      ]
+    },
+    {
+      "suite_id": "V4",
+      "title": "Diagram understanding (nodes, arrows, relationships)",
+      "pdfs": "05",
+      "passed": true,
+      "checks": [
+        {
+          "name": "05 fig-001 (RAG query diagram): captures all 6 nodes & relationships",
+          "passed": true,
+          "detail": "[Figure fig-001 | Page 1 | Caption: Figure 1. Synthetic RAG query architecture: client, gateway, orchestrator, retrieval stores and answer service.] - Visual Type: Architecture Diagram - Title: SYNTHETIC RAG QUERY ARCHITECTURE - Key Compone"
+        },
+        {
+          "name": "05 fig-002 (PDF ingestion diagram): captures main + figure-captioning branch nodes",
+          "passed": true,
+          "detail": "[Figure fig-002 | Page 1 | Caption: Figure 2. Synthetic PDF ingestion architecture with a separate figure-processing branch.] - Visual Type: Flowchart   - Title and Key Components: \"SYNTHETIC PDF INGESTION ARCHITECTURE\"   - Nodes and Labels"
+        }
+      ]
+    },
+    {
+      "suite_id": "V5",
+      "title": "Scientific figure understanding (no invented findings)",
+      "pdfs": "06",
+      "passed": true,
+      "checks": [
+        {
+          "name": "06 fig-001 (microstructure): describes particle field & uncalibrated scale without inventing measurements",
+          "passed": true,
+          "detail": "[Figure fig-001 | Page 1 | Caption: Figure 1. Synthetic particle-like microstructure illustration. Scale marker is decorative and not calibrated.] - Visual Type: Synthetic Microstructure Illustration (Particle-like distribution image) - Tit"
+        },
+        {
+          "name": "06 fig-002 (experimental workflow): captures 4 ordered stages",
+          "passed": true,
+          "detail": "[Figure fig-002 | Page 2 | Caption: Figure 2. Illustrative experimental workflow; labels are generic and fictional.] - Visual Type: Flowchart - Title: Illustrative Experimental Workflow - Key Components and Labels:   1. Sample prep: \"Prepar"
+        },
+        {
+          "name": "06 fig-003 (response curve): captures increasing/plateau trend and 0..8 / 0..4.4 axes",
+          "passed": true,
+          "detail": "[Figure fig-003 | Page 3 | Caption: Figure 3. Synthetic response curve; values are not empirical.] - Visual Type: Line Chart - Title: None explicitly given in the image (caption suggests \"Synthetic response curve; values are not empirical\")"
+        }
+      ]
+    },
+    {
+      "suite_id": "V6",
+      "title": "Vision AI metering in usage_records",
+      "pdfs": "04, 05, 06",
+      "passed": true,
+      "checks": [
+        {
+          "name": "3 ingestion_vision rows recorded with openai / gpt-4.1-mini / vision-v1 / succeeded",
+          "passed": true,
+          "detail": "vision_rows=[{'request_id': 'job:d71b951d-21fd-41cb-bdec-21138a2addea:vision', 'operation': 'ingestion_vision', 'provider': 'openai', 'model': 'gpt-4.1-mini', 'prompt_version': 'vision-v1', 'outcome': 'succeeded', 'input_tokens': 2569, 'output_tokens': 547, 'embedding_tokens': 0, 'estimated_cost_usd': 0.0019028, 'duration_ms': 3478, 'created_at': '2026-12-22T20:26:07.423848+00:00'}, {'request_id': 'job:06739c30-9b08-477f-9682-28b545b7d5f3:vision', 'operation': 'ingestion_vision', 'provider': 'openai', 'model': 'gpt-4.1-mini', 'prompt_version': 'vision-v1', 'outcome': 'succeeded', 'input_tokens': 2270, 'output_tokens': 476, 'embedding_tokens': 0, 'estimated_cost_usd': 0.0016696, 'duration_ms': 4553, 'created_at': '2026-12-22T20:26:19.612272+00:00'}, {'request_id': 'job:243e21c8-c8a3-4022-b332-304ae7eb750b:vision', 'operation': 'ingestion_vision', 'provider': 'openai', 'model': 'gpt-4.1-mini', 'prompt_version': 'vision-v1', 'outcome': 'succeeded', 'input_tokens': 3066, 'output_tokens': 561, 'embedding_tokens': 0, 'estimated_cost_usd': 0.002124, 'duration_ms': 3484, 'created_at': '2026-12-22T20:26:31.058963+00:00'}]"
+        },
+        {
+          "name": "3 ingestion_embed rows recorded alongside vision usage",
+          "passed": true,
+          "detail": "embed_tokens=[811, 693, 814]"
+        }
+      ]
+    },
+    {
+      "suite_id": "V7",
+      "title": "Live Hybrid Search & RAG citations",
+      "pdfs": "04, 05, 06",
+      "passed": true,
+      "checks": [
+        {
+          "name": "04_embedded_charts_operations_report.pdf Q1 (exp p.1): In the Incident Volume by Category bar chart, which category has the highes...",
+          "passed": true,
+          "detail": "rag_status=200, fact=True, page_ok=True, cit_pages=[(1, 1)], search_hits=5"
+        },
+        {
+          "name": "04_embedded_charts_operations_report.pdf Q2 (exp p.1): In the Monthly Service Availability line chart, which month appears to have...",
+          "passed": true,
+          "detail": "rag_status=200, fact=True, page_ok=True, cit_pages=[(1, 1), (1, 1)], search_hits=5"
+        },
+        {
+          "name": "04_embedded_charts_operations_report.pdf Q3 (exp p.3): What trend does the Storage Utilization Trend chart show from M1 to M12?...",
+          "passed": true,
+          "detail": "rag_status=200, fact=True, page_ok=True, cit_pages=[(3, 3)], search_hits=5"
+        },
+        {
+          "name": "05_embedded_architecture_diagrams.pdf Q4 (exp p.1): In the Synthetic RAG Query Architecture diagram, which three downstream com...",
+          "passed": true,
+          "detail": "rag_status=200, fact=True, page_ok=True, cit_pages=[(1, 1)], search_hits=5"
+        },
+        {
+          "name": "05_embedded_architecture_diagrams.pdf Q5 (exp p.1): In the Synthetic PDF Ingestion Architecture diagram, what is the sequence o...",
+          "passed": true,
+          "detail": "rag_status=200, fact=True, page_ok=True, cit_pages=[(1, 1)], search_hits=5"
+        },
+        {
+          "name": "06_embedded_scientific_figures.pdf Q6 (exp p.1): In Figure 1 (the synthetic microstructure illustration), what physical scal...",
+          "passed": true,
+          "detail": "rag_status=200, fact=True, page_ok=True, cit_pages=[(1, 1)], search_hits=5"
+        },
+        {
+          "name": "06_embedded_scientific_figures.pdf Q7 (exp p.2): List the four steps in order from the Illustrative Experimental Workflow di...",
+          "passed": true,
+          "detail": "rag_status=200, fact=True, page_ok=True, cit_pages=[(2, 2), (1, 1)], search_hits=5"
+        },
+        {
+          "name": "06_embedded_scientific_figures.pdf Q8 (exp p.3): In the Illustrative Response Curve, how does the curve behave from x=0 to x...",
+          "passed": true,
+          "detail": "rag_status=200, fact=True, page_ok=True, cit_pages=[(3, 3), (3, 3)], search_hits=5"
+        }
+      ]
+    }
+  ]
+}

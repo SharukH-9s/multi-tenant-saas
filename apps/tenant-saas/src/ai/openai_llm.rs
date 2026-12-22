@@ -16,8 +16,8 @@ use super::llm::{
 };
 
 const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-const MAX_COMPLETE_BODY_BYTES: usize = 2 * 1024 * 1024; // 2 MiB
+pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const MAX_COMPLETE_BODY_BYTES: usize = 2 * 1024 * 1024; // 2 MiB
 const MAX_SSE_LINE_BYTES: usize = 256 * 1024; // 256 KiB
 
 pub struct OpenAiLlm {
@@ -29,20 +29,20 @@ pub struct OpenAiLlm {
 }
 
 #[derive(Deserialize)]
-struct CompleteResponse {
-    choices: Vec<CompleteChoice>,
-    usage: Option<ApiUsage>,
+pub(crate) struct CompleteResponse {
+    pub(crate) choices: Vec<CompleteChoice>,
+    pub(crate) usage: Option<ApiUsage>,
 }
 
 #[derive(Deserialize)]
-struct CompleteChoice {
-    message: CompleteMessage,
-    finish_reason: Option<String>,
+pub(crate) struct CompleteChoice {
+    pub(crate) message: CompleteMessage,
+    pub(crate) finish_reason: Option<String>,
 }
 
 #[derive(Deserialize)]
-struct CompleteMessage {
-    content: Option<String>,
+pub(crate) struct CompleteMessage {
+    pub(crate) content: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -65,7 +65,7 @@ struct StreamDelta {
 }
 
 #[derive(Deserialize)]
-struct ApiUsage {
+pub(crate) struct ApiUsage {
     prompt_tokens: Option<u64>,
     completion_tokens: Option<u64>,
 }
@@ -77,6 +77,43 @@ impl From<ApiUsage> for LlmUsage {
             output_tokens: u.completion_tokens.unwrap_or(0),
         }
     }
+}
+
+pub(crate) fn build_chat_completions_url(
+    base_url: Option<&str>,
+    api_version: Option<&str>,
+) -> String {
+    let base = base_url
+        .filter(|b| !b.trim().is_empty())
+        .unwrap_or(DEFAULT_BASE_URL)
+        .trim_end_matches('/');
+    match api_version.filter(|v| !v.trim().is_empty()) {
+        Some(v) => format!("{base}/chat/completions?api-version={v}"),
+        None => format!("{base}/chat/completions"),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CappedReadError {
+    TooLarge,
+    Transport,
+}
+
+pub(crate) async fn read_capped_bytes(
+    mut resp: reqwest::Response,
+    cap: usize,
+) -> Result<Vec<u8>, CappedReadError> {
+    if resp.content_length().is_some_and(|len| len > cap as u64) {
+        return Err(CappedReadError::TooLarge);
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|_| CappedReadError::Transport)? {
+        if body.len().saturating_add(chunk.len()) > cap {
+            return Err(CappedReadError::TooLarge);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
 }
 
 impl OpenAiLlm {
@@ -97,14 +134,7 @@ impl OpenAiLlm {
             .connect_timeout(CONNECT_TIMEOUT)
             .build()?;
 
-        let base = base_url
-            .filter(|b| !b.trim().is_empty())
-            .unwrap_or(DEFAULT_BASE_URL)
-            .trim_end_matches('/');
-        let url = match api_version.filter(|v| !v.trim().is_empty()) {
-            Some(v) => format!("{base}/chat/completions?api-version={v}"),
-            None => format!("{base}/chat/completions"),
-        };
+        let url = build_chat_completions_url(base_url, api_version);
 
         Ok(Self {
             complete_client,
@@ -115,7 +145,11 @@ impl OpenAiLlm {
         })
     }
 
-    fn status_error(status: StatusCode, retry_after: Option<Duration>) -> LlmError {
+    pub(crate) fn status_error_with_hint(
+        status: StatusCode,
+        retry_after: Option<Duration>,
+        env_var_hint: &str,
+    ) -> LlmError {
         match status.as_u16() {
             429 => LlmError::Transient {
                 reason: "provider rate limited the request".into(),
@@ -124,9 +158,12 @@ impl OpenAiLlm {
             401 | 403 => {
                 tracing::error!(
                     status = status.as_u16(),
-                    "llm provider rejected credentials; check LLM_API_KEY"
+                    env_var = env_var_hint,
+                    "llm provider rejected credentials; check {env_var_hint}"
                 );
-                LlmError::transient("provider rejected credentials (check LLM_API_KEY)")
+                LlmError::transient(format!(
+                    "provider rejected credentials (check {env_var_hint})"
+                ))
             }
             500..=599 => LlmError::transient(format!("provider returned HTTP {}", status.as_u16())),
             400..=499 => LlmError::Permanent {
@@ -136,7 +173,11 @@ impl OpenAiLlm {
         }
     }
 
-    fn map_send_error(e: reqwest::Error) -> LlmError {
+    fn status_error(status: StatusCode, retry_after: Option<Duration>) -> LlmError {
+        Self::status_error_with_hint(status, retry_after, "LLM_API_KEY")
+    }
+
+    pub(crate) fn map_send_error(e: reqwest::Error) -> LlmError {
         LlmError::transient(if e.is_timeout() {
             "request timed out"
         } else if e.is_connect() {
@@ -146,7 +187,7 @@ impl OpenAiLlm {
         })
     }
 
-    fn parse_retry_after(resp: &reqwest::Response) -> Option<Duration> {
+    pub(crate) fn parse_retry_after(resp: &reqwest::Response) -> Option<Duration> {
         resp.headers()
             .get(reqwest::header::RETRY_AFTER)
             .and_then(|v| v.to_str().ok())
@@ -154,22 +195,14 @@ impl OpenAiLlm {
             .map(Duration::from_secs)
     }
 
-    async fn read_capped(mut resp: reqwest::Response, cap: usize) -> Result<Vec<u8>, LlmError> {
-        if resp.content_length().is_some_and(|len| len > cap as u64) {
-            return Err(LlmError::invalid("response body too large"));
-        }
-        let mut body = Vec::new();
-        while let Some(chunk) = resp
-            .chunk()
-            .await
-            .map_err(|_| LlmError::transient("failed to read response body"))?
-        {
-            if body.len() + chunk.len() > cap {
-                return Err(LlmError::invalid("response body too large"));
-            }
-            body.extend_from_slice(&chunk);
-        }
-        Ok(body)
+    pub(crate) async fn read_capped(
+        resp: reqwest::Response,
+        cap: usize,
+    ) -> Result<Vec<u8>, LlmError> {
+        read_capped_bytes(resp, cap).await.map_err(|err| match err {
+            CappedReadError::TooLarge => LlmError::invalid("response body too large"),
+            CappedReadError::Transport => LlmError::transient("failed to read response body"),
+        })
     }
 
     fn build_request_body(&self, req: &LlmRequest, stream: bool) -> serde_json::Value {

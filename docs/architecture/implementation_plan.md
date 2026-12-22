@@ -89,7 +89,7 @@ Add the hardened `docling` service to the **default stack** (loopback-only host 
 ```yaml
   docling:
     # Pinned release tag (verified at pull time; never :latest)
-    image: ${DOCLING_IMAGE:-ghcr.io/docling-project/docling-serve-cpu:v1.x.y}
+    image: ${DOCLING_IMAGE:-ghcr.io/docling-project/docling-serve-cpu:v1.43.0}
     ports:
       - "127.0.0.1:${DOCLING_HOST_PORT:-5001}:5001"
     environment:
@@ -263,7 +263,7 @@ Async `PdfParser` trait (mirroring `EmbeddingProvider` and `LlmProvider`):
      - `image_export_mode`: `"embedded"` (when `include_images`) or `"placeholder"`
      - `do_picture_classification`: `cfg.docling_do_picture_classification` (when `include_images`)
      - `images_scale`: `cfg.docling_images_scale`
-  3. Streams response via `read_capped(..., 64 MiB)` to bound memory.
+  3. Streams response via shared `read_capped_bytes(..., 64 MiB)` (in `ai/openai_llm.rs`) to bound memory.
   4. Extracts `response.document.json_content` and maps via `docling_mapper::map_docling_document(...)`.
   5. Maps HTTP `429` / `5xx` / timeout / connect errors → `PdfParseBackendError::Unavailable`; HTTP `400` / `422` → `ParseError::Corrupt(PdfParseError)`.
 
@@ -377,7 +377,7 @@ Pure, deterministic, unit-tested selector that combines **dimensions, repetition
 OpenAI / Azure AI Foundry `/chat/completions` multimodal client (reusing `api-version`, `bearer_auth`, `read_capped`, and `LlmError` status mapping from [`openai_llm.rs`](file:///e:/projects/anti/portfolio-engine/apps/tenant-saas/src/ai/openai_llm.rs)). Sends `image_url: { url: "data:{mime};base64,...", detail }` plus a short text prompt carrying `page`, owning `heading_path`, and existing `caption`.
 
 ##### [NEW] [fake_vision.rs](file:///e:/projects/anti/portfolio-engine/apps/tenant-saas/src/ai/fake_vision.rs)
-Deterministic offline test double (blocked in `APP_ENV=production` by config validation).
+Deterministic offline `FakeVision` test double (blocked in `APP_ENV=production` by config validation).
 
 ##### [MODIFY] [mod.rs](file:///e:/projects/anti/portfolio-engine/apps/tenant-saas/src/ai/mod.rs) & [app_state.rs](file:///e:/projects/anti/portfolio-engine/apps/tenant-saas/src/app_state.rs)
 Export `vision`, `openai_vision`, `fake_vision`, `build_vision()`, and add `vision: Option<Arc<dyn VisionProvider>>`, `vision_breaker: CircuitBreaker`, and `with_vision()` on `AppState`.
@@ -408,8 +408,8 @@ Insert Stage 3.5 `caption_figures(deps, claimed, &mut document)` between `parse_
      - `figure_id: Some(fig.figure_id)`, `caption: fig.caption`, `bbox: fig.bbox`
      - `text`: clean figure header + vision description (without polluting surrounding prose paragraphs!)
 6. **Usage accounting & metrics:**
-   - Persist aggregated `NewUsageRecord` (`operation: RagOperation::IngestionVision`, `provider`, `model`, `input_tokens`, `output_tokens`, `estimated_cost_usd`, `duration_ms`).
-   - Emit `ai_vision_requests_total{provider, model, outcome}`, `ai_vision_figures_total{decision}`, `ai_vision_duration_seconds{provider, model}`.
+   - Persist aggregated `NewUsageRecord` via the shared `insert_ingestion_usage_in_tx` / `record_ingestion_usage_best_effort` helpers (`operation: RagOperation::IngestionVision`, `request_id: "job:{job_id}:vision"`, `prompt_version: VISION_PROMPT_VERSION`, `provider`, `model`, `input_tokens`, `output_tokens`, `estimated_cost_usd`, `duration_ms`).
+   - Emit `ai_vision_requests_total{provider, model, outcome}`, `ai_vision_figures_total{decision}`, `ai_vision_duration_seconds{provider, model}` (plus shared `ai_tokens_total` / `ai_estimated_cost_usd_total` via `emit_ingestion_usage_metrics`).
 
 ---
 
@@ -446,7 +446,7 @@ New automated test coverage:
 - **`chunker` unit tests:** Atomic Markdown tables, oversized table splitting with **repeated 2-line header rows**, and hard isolation of `ElementType::Figure` sections into dedicated chunks inheriting owning `heading_path`.
 - **`pdf_parser` (`DoclingPdfParser`) tests (local mock HTTP server):** Rust pre-flight rejects encrypted/corrupt/over-page PDFs before hitting HTTP; `/v1/convert/file` multipart field verification; `503`/timeout → `FailureCode::ParserUnavailable` + circuit breaker trip; optional fallback to `BuiltinPdfParser`.
 - **`figure_filter` unit tests:** Micro-image `<48px` drop; repeated logo across ≥ 3 pages drop; compact `80×80px` diagram/chemical structure **retained** via caption/surrounding-context override; classifier skip-list vs allowlist; prioritized 15-figure safety cap preserving reading order.
-- **`ingestion_service` + `vision` integration tests:** End-to-end worker test with mock `PdfParser` + `FakeVisionProvider` verifying dedicated figure chunks with `source_type = "vision_generated"`, `figure_id`, `parser`, `parser_version`, `vision_model` in `document_chunks.metadata`, `ingestion_vision` row in `usage_records`, bounded per-figure retry, `VISION_FAIL_OPEN=true` resilience on vision outage, lease-cancellation abort mid-vision, and Migration `017` CHECK-constraint sync.
+- **`ingestion_service` + `vision` integration tests:** End-to-end worker tests in `tests/integration/ingestion_pipeline.rs` with scripted `PdfParser` + `FakeVision` / scripted `VisionProvider` verifying dedicated figure chunks with `source_type = "vision_generated"`, `figure_id`, `parser`, `parser_version`, `vision_model` in `document_chunks.metadata`, `ingestion_vision` row in `usage_records`, bounded per-figure retry, `VISION_FAIL_OPEN=true` resilience on vision outage, lease-cancellation abort mid-vision, and Migration `017` CHECK-constraint sync.
 
 ### Manual Verification
 

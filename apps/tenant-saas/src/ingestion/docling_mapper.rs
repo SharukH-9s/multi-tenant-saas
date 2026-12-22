@@ -32,11 +32,7 @@ pub struct DoclingExportedDocument {
 #[derive(Debug, Deserialize, Default)]
 pub struct DoclingDocument {
     #[serde(default)]
-    pub schema_name: String,
-    #[serde(default)]
     pub version: String,
-    #[serde(default)]
-    pub name: String,
     #[serde(default)]
     pub body: DoclingGroup,
     #[serde(default)]
@@ -59,8 +55,6 @@ pub struct DoclingRef {
 
 #[derive(Debug, Deserialize, Default)]
 pub struct DoclingGroup {
-    #[serde(default)]
-    pub self_ref: Option<String>,
     #[serde(default)]
     pub label: Option<String>,
     #[serde(default)]
@@ -106,8 +100,6 @@ impl From<&DoclingBbox> for BoundingBox {
 #[derive(Debug, Deserialize, Default)]
 pub struct DoclingText {
     #[serde(default)]
-    pub self_ref: Option<String>,
-    #[serde(default)]
     pub label: Option<String>,
     #[serde(default)]
     pub content_layer: Option<String>,
@@ -123,8 +115,6 @@ pub struct DoclingText {
 
 #[derive(Debug, Deserialize, Default)]
 pub struct DoclingTable {
-    #[serde(default)]
-    pub self_ref: Option<String>,
     #[serde(default)]
     pub label: Option<String>,
     #[serde(default)]
@@ -170,14 +160,10 @@ pub struct DoclingTableCell {
     pub end_col_offset_idx: usize,
     #[serde(default)]
     pub column_header: bool,
-    #[serde(default)]
-    pub row_header: bool,
 }
 
 #[derive(Debug, Deserialize, Default)]
 pub struct DoclingPicture {
-    #[serde(default)]
-    pub self_ref: Option<String>,
     #[serde(default)]
     pub label: Option<String>,
     #[serde(default)]
@@ -213,20 +199,7 @@ pub struct DoclingSize {
 #[derive(Debug, Deserialize, Default)]
 pub struct DoclingPage {
     #[serde(default)]
-    pub page_no: Option<u32>,
-    #[serde(default)]
     pub size: Option<DoclingSize>,
-}
-
-/// Converts a raw `DoclingDocument` JSON value into [`ParsedDocument`].
-pub fn map_docling_json(
-    raw: &serde_json::Value,
-    limits: &ParseLimits,
-    include_images: bool,
-) -> Result<ParsedDocument, ParseError> {
-    let doc: DoclingDocument = serde_json::from_value(raw.clone())
-        .map_err(|_| ParseError::Corrupt(super::parser::CorruptReason::PdfParseError))?;
-    map_docling_document(&doc, limits, include_images)
 }
 
 /// Converts a parsed [`DoclingDocument`] into [`ParsedDocument`].
@@ -609,7 +582,9 @@ impl<'a> MapperState<'a> {
 
         let page_area_bps =
             compute_page_area_bps(bbox.as_ref(), self.doc.pages.get(&page.to_string()));
-        let caption = self.resolve_captions(&picture.captions);
+        let caption = self
+            .resolve_captions(&picture.captions)
+            .or_else(|| self.resolve_spilled_figure_caption(page));
         let classification = extract_classification(&picture.annotations);
         let (heading, heading_path, _) = self.current_heading_meta();
         let surrounding_text = self.surrounding_excerpt(&heading_path, pending_heading.as_deref());
@@ -656,6 +631,32 @@ impl<'a> MapperState<'a> {
         }
     }
 
+    /// Recovers a figure caption that wrapped onto the top of `pic_page + 1`
+    /// where Docling occasionally classifies an isolated `Figure <N>` line as
+    /// `page_header` furniture and leaves `picture.captions` empty.
+    fn resolve_spilled_figure_caption(&mut self, pic_page: u32) -> Option<String> {
+        let next_page = pic_page.saturating_add(1);
+        for (idx, t) in self.doc.texts.iter().enumerate() {
+            if prov_page(&t.prov) != Some(next_page) {
+                continue;
+            }
+            let label = t.label.as_deref().unwrap_or("");
+            if label != "page_header" && label != "caption" {
+                continue;
+            }
+            let ref_path = format!("#/texts/{idx}");
+            if self.claimed_captions.contains(&ref_path) {
+                continue;
+            }
+            let clean = clean_inline_text(&t.text);
+            if is_numbered_figure_caption(&clean) {
+                self.claimed_captions.insert(ref_path);
+                return Some(clean);
+            }
+        }
+        None
+    }
+
     fn surrounding_excerpt(
         &self,
         heading_path: &[String],
@@ -694,6 +695,24 @@ fn is_furniture(content_layer: Option<&str>, label: Option<&str>) -> bool {
 
 fn prov_page(prov: &[DoclingProv]) -> Option<u32> {
     prov.first().map(|p| p.page_no).filter(|&p| p >= 1)
+}
+
+fn is_numbered_figure_caption(text: &str) -> bool {
+    let trimmed = text.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let rest = if let Some(r) = lower.strip_prefix("figure ") {
+        r
+    } else if let Some(r) = lower.strip_prefix("fig. ") {
+        r
+    } else if let Some(r) = lower.strip_prefix("fig ") {
+        r
+    } else {
+        return false;
+    };
+    rest.trim_start()
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_digit())
 }
 
 fn clean_inline_text(s: &str) -> String {
@@ -919,6 +938,15 @@ mod tests {
         }
     }
 
+    fn map_docling_json(
+        raw: &serde_json::Value,
+        limits: &ParseLimits,
+        include_images: bool,
+    ) -> Result<ParsedDocument, ParseError> {
+        let doc: DoclingDocument = serde_json::from_value(raw.clone()).unwrap();
+        map_docling_document(&doc, limits, include_images)
+    }
+
     fn png_120x80_data_uri() -> String {
         // Minimal 24-byte PNG signature + IHDR chunk (width=120, height=80).
         let mut bytes = Vec::from(&b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"[..]);
@@ -1114,5 +1142,37 @@ mod tests {
         assert_eq!(parsed.sections.len(), 2);
         assert_eq!(parsed.sections[0].page, Some(1));
         assert_eq!(parsed.sections[1].page, Some(2));
+    }
+
+    #[test]
+    fn recovers_spilled_figure_caption_classified_as_next_page_header() {
+        let json = serde_json::json!({
+            "schema_name": "DoclingDocument",
+            "version": "1.13.0",
+            "body": {
+                "children": [
+                    { "$ref": "#/texts/0" },
+                    { "$ref": "#/pictures/0" }
+                ]
+            },
+            "texts": [
+                { "label": "section_header", "level": 2, "text": "2. Incident distribution", "prov": [{ "page_no": 1 }] },
+                { "label": "page_header", "content_layer": "furniture", "text": "Figure 2. Reported events by category.", "prov": [{ "page_no": 2 }] }
+            ],
+            "pictures": [
+                {
+                    "prov": [{ "page_no": 1, "bbox": { "l": 72.0, "t": 400.0, "r": 500.0, "b": 100.0, "coord_origin": "BOTTOMLEFT" } }],
+                    "captions": [],
+                    "image": { "mimetype": "image/png", "uri": png_120x80_data_uri() }
+                }
+            ]
+        });
+
+        let parsed = map_docling_json(&json, &limits(), true).unwrap();
+        assert_eq!(parsed.figures.len(), 1);
+        assert_eq!(
+            parsed.figures[0].caption.as_deref(),
+            Some("Figure 2. Reported events by category.")
+        );
     }
 }

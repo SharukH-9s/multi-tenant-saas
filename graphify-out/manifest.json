@@ -6,15 +6,15 @@
     "semantic_hash": ""
   },
   "Cargo.toml": {
-    "mtime": 1797960228.5801256,
-    "seen": 1797961107.2608368,
-    "ast_hash": "c6c8e2a87dafe7a47d16585897ae5404",
+    "mtime": 1797967949.666208,
+    "seen": 1797969371.4275405,
+    "ast_hash": "12e906d4d1c0896bb9fdea6879cf8389",
     "semantic_hash": ""
   },
   "apps/tenant-saas/Cargo.toml": {
-    "mtime": 1797960578.1685712,
-    "seen": 1797961107.2608368,
-    "ast_hash": "0b1862d1cb49438f22498f71cd309766",
+    "mtime": 1797967949.6673148,
+    "seen": 1797969371.4275405,
+    "ast_hash": "14e868a6930a86bab0a6304855936589",
     "semantic_hash": ""
   },
   "apps/tenant-saas/migrations/001_foundation.sql": {
@@ -138,10 +138,10 @@
     "semantic_hash": "fb8dccd173b00117b54540955465d6d9"
   },
   "apps/tenant-saas/src/ai/mod.rs": {
-    "mtime": 1797525288.7980494,
-    "seen": 1797919617.7333682,
-    "ast_hash": "574ff473d496c600573389535429534d",
-    "semantic_hash": "574ff473d496c600573389535429534d"
+    "mtime": 1797968454.252842,
+    "seen": 1797969371.4320362,
+    "ast_hash": "9b920e4a427bfb643bdefd7544ef26ab",
+    "semantic_hash": ""
   },
   "apps/tenant-saas/src/ai/openai.rs": {
     "mtime": 1797526824.5036526,
@@ -150,15 +150,15 @@
     "semantic_hash": "a8c8d4396e391f575b557bd8ba003eff"
   },
   "apps/tenant-saas/src/ai/openai_llm.rs": {
-    "mtime": 1797328870.1341157,
-    "seen": 1797919617.7333682,
-    "ast_hash": "5e22e4bedfa3a4db1a91f9b9e00cc9f5",
-    "semantic_hash": "5e22e4bedfa3a4db1a91f9b9e00cc9f5"
+    "mtime": 1797971906.3319678,
+    "seen": 1797972258.6795716,
+    "ast_hash": "6bf2b449c1316ec13aa357372ff91939",
+    "semantic_hash": ""
   },
   "apps/tenant-saas/src/app_state.rs": {
-    "mtime": 1797960453.9937563,
-    "seen": 1797961107.2608368,
-    "ast_hash": "8ec3d6972e5329e05d294e72bdf19288",
+    "mtime": 1797968398.041334,
+    "seen": 1797969371.4320362,
+    "ast_hash": "09b60459cbdacf3ec4e287aad4246052",
     "semantic_hash": ""
   },
   "apps/tenant-saas/src/auth/client_ip.rs": {
@@ -222,9 +222,9 @@
     "semantic_hash": "4bb336aea81cdfa799aeb8cb6fe3f910"
   },
   "apps/tenant-saas/src/domain/ingestion.rs": {
-    "mtime": 1797960460.1064813,
-    "seen": 1797961107.2658806,
-    "ast_hash": "314712b441a0cd800361a4c2edb1cd5e",
+    "mtime": 1797967949.6691964,
+    "seen": 1797969371.4320362,
+    "ast_hash": "cdbf863c08f6e57a6983961163cf13d3",
     "semantic_hash": ""
   },
   "apps/tenant-saas/src/domain/mod.rs": {
@@ -240,10 +240,10 @@
     "semantic_hash": "a8c3faaa67f344b42267a1e883008c11"
   },
   "apps/tenant-saas/src/domain/rag.rs": {
-    "mtime": 1797526928.266025,
-    "seen": 1797919617.7333682,
-    "ast_hash": "e763b2b1497ea9a09ac957220f1f43da",
-    "semantic_hash": "e763b2b1497ea9a09ac957220f1f43da"
+    "mtime": 1797968316.8840551,
+    "seen": 1797969371.4320362,
+    "ast_hash": "f71125574ac3ab3e9b0dc1714e686992",
+    "semantic_hash": ""
   },
   "apps/tenant-saas/src/domain/search.rs": {
     "mtime": 1797358716.6520967,
@@ -276,10 +276,10 @@
     "semantic_hash": "69bd3c89f5f0a538ba49ec9eef9b04e0"
   },
   "apps/tenant-saas/src/handlers/documents.rs": {
-    "mtime": 1797887707.8060834,
-    "seen": 1797919617.733417,
-    "ast_hash": "af7fc7ec6ebc80c898cbc4664b5769f6",
-    "semantic_hash": "af7fc7ec6ebc80c898cbc4664b5769f6"
+    "mtime": 1797967948.5730073,
+    "seen": 1797969371.436782,
+    "ast_hash": "765a292f3ecbaf9d53d1510099ac6e46",
+    "semantic_hash": ""
   },
   "apps/tenant-saas/src/handlers/health.rs": {
     "mtime": 1797337330.2676737,
@@ -300,9 +300,9 @@
     "semantic_hash": "beb36d9f21a6020f7823795b5422ed45"
   },
   "apps/tenant-saas/src/handlers/metrics.rs": {
-    "mtime": 1797960454.0171943,
-    "seen": 1797961107.2707863,
-    "ast_hash": "749784cab8b39eff6cc3038d2d4b29c6",
+    "mtime": 1797967949.6691964,
+    "seen": 1797969371.437036,
+    "ast_hash": "42839638d58bd687c19f8a62f3da6c9a",
     "semantic_hash": ""
   },
   "apps/tenant-saas/src/handlers/mod.rs": {
@@ -336,15 +336,15 @@
     "semantic_hash": "34b5c0f029d63a160b014694d45603c9"
   },
   "apps/tenant-saas/src/ingestion/chunker.rs": {
-    "mtime": 1797960460.1460378,
-    "seen": 1797961107.2707863,
-    "ast_hash": "649eff5cec5825732549f4c12e17e01a",
+    "mtime": 1797967949.6701975,
+    "seen": 1797969371.437036,
+    "ast_hash": "f53dc0e414903a4cdcb81b0b3a972ff0",
     "semantic_hash": ""
   },
   "apps/tenant-saas/src/ingestion/mod.rs": {
-    "mtime": 1797960298.737514,
-    "seen": 1797961107.2707863,
-    "ast_hash": "24b0d3e154c7ba79c4625ca8398a73b0",
+    "mtime": 1797968353.494862,
+    "seen": 1797969371.437036,
+    "ast_hash": "d4019f3c0b940f9ad97d4b3955113186",
     "semantic_hash": ""
   },
   "apps/tenant-saas/src/ingestion/normalize.rs": {
@@ -354,9 +354,9 @@
     "semantic_hash": "5b18fa8ac389b06d5f46e877dfbc0d60"
   },
   "apps/tenant-saas/src/ingestion/parser.rs": {
-    "mtime": 1797960298.7069697,
-    "seen": 1797961107.2707863,
-    "ast_hash": "d921340a506e919319e947f3adc16651",
+    "mtime": 1797967949.6732683,
+    "seen": 1797969371.437036,
+    "ast_hash": "b4b016cc69323068f97d4422ba47bbc0",
     "semantic_hash": ""
   },
   "apps/tenant-saas/src/lib.rs": {
@@ -396,10 +396,10 @@
     "semantic_hash": "0f897f4dc690a691c304b85307d7df68"
   },
   "apps/tenant-saas/src/repositories/document_repo.rs": {
-    "mtime": 1797859306.330131,
-    "seen": 1797919617.733417,
-    "ast_hash": "6b8c46f63f71144864abd3f07e9fe38b",
-    "semantic_hash": "6b8c46f63f71144864abd3f07e9fe38b"
+    "mtime": 1797967948.6304204,
+    "seen": 1797969371.437036,
+    "ast_hash": "d2a29eb778235cc1bc10e1821ab08238",
+    "semantic_hash": ""
   },
   "apps/tenant-saas/src/repositories/ingestion_repo.rs": {
     "mtime": 1797525289.0612483,
@@ -492,9 +492,9 @@
     "semantic_hash": "af5c5fc781959da2da31669a4df7f9ba"
   },
   "apps/tenant-saas/src/services/ingestion_service.rs": {
-    "mtime": 1797960460.2190573,
-    "seen": 1797961107.275822,
-    "ast_hash": "02094a93453c5031af84bb5f1685356e",
+    "mtime": 1797971976.527328,
+    "seen": 1797972258.6978219,
+    "ast_hash": "f4f25d9a02d5bb6d7194bbbafc0aa57f",
     "semantic_hash": ""
   },
   "apps/tenant-saas/src/services/membership_service.rs": {
@@ -666,9 +666,9 @@
     "semantic_hash": "12795faa80ff59d7d37d87a7b8c85ecd"
   },
   "crates/common-config/src/lib.rs": {
-    "mtime": 1797960252.4733756,
-    "seen": 1797961107.3014815,
-    "ast_hash": "fab224fb5dc5a016dd5f963d57685ac3",
+    "mtime": 1797971976.6043193,
+    "seen": 1797972258.723356,
+    "ast_hash": "e710d4d2a147f80c68ea2927ef2687b4",
     "semantic_hash": ""
   },
   "crates/common-database/Cargo.toml": {
@@ -774,9 +774,9 @@
     "semantic_hash": "45e4e2c03a38592e1c4fec5550f78ab2"
   },
   "infra/docker-compose.yml": {
-    "mtime": 1797960228.665192,
-    "seen": 1797961107.3064559,
-    "ast_hash": "d3eb9ca0b2fa9803baf4e1c0717d04c3",
+    "mtime": 1797967949.8304234,
+    "seen": 1797969371.4724932,
+    "ast_hash": "a67036db09f9856b95c79225e130429e",
     "semantic_hash": ""
   },
   "infra/observability/grafana/dashboards/01-api-health-and-latency.json": {
@@ -942,9 +942,9 @@
     "semantic_hash": "979fe4171ce389efe988ff8817c88d59"
   },
   "tests/integration/ingestion_pipeline.rs": {
-    "mtime": 1797961035.081436,
-    "seen": 1797961107.3155718,
-    "ast_hash": "3dd5dd2617335987bdd4d933097c2de0",
+    "mtime": 1797969225.447275,
+    "seen": 1797969371.4769914,
+    "ast_hash": "83e383f646d944fb3bdf6d15f402e25f",
     "semantic_hash": ""
   },
   "tests/integration/ingestion_recovery.rs": {
@@ -1806,9 +1806,9 @@
     "semantic_hash": ""
   },
   "apps/web/e2e/core-journey.spec.ts": {
-    "mtime": 1797925337.6233144,
-    "seen": 1797925433.5576787,
-    "ast_hash": "64ab1dde4f5952a63f5cddef716e0ecf",
+    "mtime": 1797967948.65048,
+    "seen": 1797969371.4469697,
+    "ast_hash": "4c94d59f43aa08e215360e2565dff1b5",
     "semantic_hash": ""
   },
   "apps/web/eslint.config.js": {
@@ -2100,9 +2100,9 @@
     "semantic_hash": ""
   },
   "apps/web/src/lib/format.ts": {
-    "mtime": 1797960228.9913914,
-    "seen": 1797961107.2964978,
-    "ast_hash": "cb677d12639865694a5c4e0518dc6c65",
+    "mtime": 1797967949.6752672,
+    "seen": 1797969371.4619782,
+    "ast_hash": "52065f33ce460274ab19f935ebcc0bcb",
     "semantic_hash": ""
   },
   "apps/web/src/lib/validation.test.ts": {
@@ -2148,9 +2148,9 @@
     "semantic_hash": ""
   },
   "apps/web/test-results/.last-run.json": {
-    "mtime": 1797925346.1740234,
-    "seen": 1797925433.5576787,
-    "ast_hash": "f196824657d8858bc7fa44eecbba38b1",
+    "mtime": 1797967525.1563306,
+    "seen": 1797969371.4640248,
+    "ast_hash": "5970244f4baa12f805a34ee49fa86ab5",
     "semantic_hash": ""
   },
   "apps/web/tsconfig.app.json": {
@@ -2232,39 +2232,129 @@
     "semantic_hash": ""
   },
   "apps/tenant-saas/src/ingestion/docling_mapper.rs": {
-    "mtime": 1797960460.155494,
-    "seen": 1797961107.2707863,
-    "ast_hash": "d2b039fa37b297b8185f685c7eba8c04",
+    "mtime": 1797971906.4068675,
+    "seen": 1797972258.688821,
+    "ast_hash": "ded18bd3fbbe87cda1d2b162a9e65dba",
     "semantic_hash": ""
   },
   "apps/tenant-saas/src/ingestion/pdf_parser.rs": {
-    "mtime": 1797962437.2737315,
-    "seen": 1797963225.8106143,
-    "ast_hash": "ef304abd9b03be948c78ae15d4cc5adf",
+    "mtime": 1797971906.370125,
+    "seen": 1797972258.689825,
+    "ast_hash": "2ee86202780c2a3346a21f7b3a10b3d9",
     "semantic_hash": ""
   },
   "docs/architecture/implementation_plan.md": {
-    "mtime": 1797959282.32108,
-    "seen": 1797961107.3315113,
-    "ast_hash": "1b46f3afa981776a593bc19f2e7b8c54",
+    "mtime": 1797971971.8310778,
+    "seen": 1797972258.7615967,
+    "ast_hash": "2f02582163eb5ac6bee6c2b98dfb46ab",
     "semantic_hash": ""
   },
   "docs/Layout-aware PDF parser testing/sample pdfs/01_table_heavy_asset_register.pdf": {
-    "mtime": 1797961771.8090894,
-    "seen": 1797963225.8915982,
+    "mtime": 1797967949.6802673,
+    "seen": 1797969371.5170019,
     "ast_hash": "f98a2f882f44844c2462b9e925074909",
     "semantic_hash": ""
   },
   "docs/Layout-aware PDF parser testing/sample pdfs/02_table_heavy_security_control_matrix.pdf": {
-    "mtime": 1797961839.6584802,
-    "seen": 1797963225.8915982,
+    "mtime": 1797967949.6812687,
+    "seen": 1797969371.5170019,
     "ast_hash": "a5ea53a2c75f86b4b595514aeeb893b1",
     "semantic_hash": ""
   },
   "docs/Layout-aware PDF parser testing/sample pdfs/03_scanned_records_ocr_test.pdf": {
-    "mtime": 1797961844.8503478,
-    "seen": 1797963225.8915982,
+    "mtime": 1797967949.6842446,
+    "seen": 1797969371.5170019,
     "ast_hash": "e48859557cfbb4a4fdf235fb5c09c199",
+    "semantic_hash": ""
+  },
+  "apps/tenant-saas/src/ai/fake_vision.rs": {
+    "mtime": 1797968819.1727614,
+    "seen": 1797969371.4318016,
+    "ast_hash": "ac0b4413157ad0372ffdac8054ad9421",
+    "semantic_hash": ""
+  },
+  "apps/tenant-saas/src/ai/openai_vision.rs": {
+    "mtime": 1797968819.2094119,
+    "seen": 1797969371.4320362,
+    "ast_hash": "5297b6d1667117dad41e7827ed56ba33",
+    "semantic_hash": ""
+  },
+  "apps/tenant-saas/src/ai/vision.rs": {
+    "mtime": 1797968819.2104135,
+    "seen": 1797969371.4320362,
+    "ast_hash": "b801738fddf3f8bb69d34e9c1a0519e3",
+    "semantic_hash": ""
+  },
+  "apps/tenant-saas/src/ingestion/figure_filter.rs": {
+    "mtime": 1797968971.6787665,
+    "seen": 1797969371.437036,
+    "ast_hash": "9f10364ea7de1155392a0cca929ecbf2",
+    "semantic_hash": ""
+  },
+  "docs/Layout-aware PDF parser testing/docling_test_results.json": {
+    "mtime": 1797967949.6792688,
+    "seen": 1797969371.4724932,
+    "ast_hash": "0990d23cd5a897ee79662de588339614",
+    "semantic_hash": ""
+  },
+  "docs/Layout-aware PDF parser testing/run_docling_tests.py": {
+    "mtime": 1797967949.6802673,
+    "seen": 1797969371.4724932,
+    "ast_hash": "3c198cb50e72d69bd00dcb23ab9eaa04",
+    "semantic_hash": ""
+  },
+  "docs/Layout-aware PDF parser testing/TEST_PLAN.md": {
+    "mtime": 1797967949.6782682,
+    "seen": 1797969371.491953,
+    "ast_hash": "2f6c3a849a0f47440faf1286bc728e63",
+    "semantic_hash": ""
+  },
+  "docs/Layout-aware PDF parser testing/TEST_RESULTS.md": {
+    "mtime": 1797967949.6782682,
+    "seen": 1797969371.491953,
+    "ast_hash": "d7853de72be7ccf2b7a6b72672a09c41",
+    "semantic_hash": ""
+  },
+  "docs/Vision captioning testing/run_vision_tests.py": {
+    "mtime": 1797971137.5217383,
+    "seen": 1797971262.0241625,
+    "ast_hash": "a47bb19add92a5b1949f4a8702e5e1a7",
+    "semantic_hash": ""
+  },
+  "docs/Vision captioning testing/vision_test_results.json": {
+    "mtime": 1797971205.8958745,
+    "seen": 1797971262.0241625,
+    "ast_hash": "81e5dbf48af0ab5bb598c9b2644a642c",
+    "semantic_hash": ""
+  },
+  "docs/Vision captioning testing/TEST_PLAN.md": {
+    "mtime": 1797970613.9012623,
+    "seen": 1797971262.0475328,
+    "ast_hash": "d0dc663db82edaad45746f88b77267f7",
+    "semantic_hash": ""
+  },
+  "docs/Vision captioning testing/TEST_RESULTS.md": {
+    "mtime": 1797971205.8958745,
+    "seen": 1797971262.0475328,
+    "ast_hash": "93c702d020f161050c792911f6a00417",
+    "semantic_hash": ""
+  },
+  "docs/Vision captioning testing/sample pdfs/04_embedded_charts_operations_report.pdf": {
+    "mtime": 1797970046.358866,
+    "seen": 1797971262.0691154,
+    "ast_hash": "d063998911cef3bead4a11b1b52eedd1",
+    "semantic_hash": ""
+  },
+  "docs/Vision captioning testing/sample pdfs/05_embedded_architecture_diagrams.pdf": {
+    "mtime": 1797970053.314168,
+    "seen": 1797971262.0691154,
+    "ast_hash": "3c7200e2a6cb814bc33edd4ed9c2cbcd",
+    "semantic_hash": ""
+  },
+  "docs/Vision captioning testing/sample pdfs/06_embedded_scientific_figures.pdf": {
+    "mtime": 1797970060.169339,
+    "seen": 1797971262.0691154,
+    "ast_hash": "6380cf934cc23d493c4058742b45b70c",
     "semantic_hash": ""
   },
   "apps/web/package-lock.json": {

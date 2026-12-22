@@ -13,6 +13,7 @@ use super::parser::{
     parse, parse_pdf_isolated, preflight_pdf, resolve_pdf_worker_exe, CorruptReason,
     IsolatedParseError, ParseError, ParseLimits, ParsedDocument,
 };
+use crate::ai::openai_llm::{read_capped_bytes, CappedReadError};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_DOCLING_RESPONSE_BYTES: usize = 64 * 1024 * 1024; // 64 MiB
@@ -142,25 +143,6 @@ impl DoclingPdfParser {
         })
     }
 
-    async fn read_capped(
-        mut resp: reqwest::Response,
-        cap: usize,
-    ) -> Result<Vec<u8>, PdfParseBackendError> {
-        if resp.content_length().is_some_and(|len| len > cap as u64) {
-            return Err(PdfParseBackendError::Parse(ParseError::TooLarge));
-        }
-        let mut body = Vec::new();
-        while let Some(chunk) = resp.chunk().await.map_err(|_| {
-            PdfParseBackendError::Unavailable("failed to read docling response".into())
-        })? {
-            if body.len().saturating_add(chunk.len()) > cap {
-                return Err(PdfParseBackendError::Parse(ParseError::TooLarge));
-            }
-            body.extend_from_slice(&chunk);
-        }
-        Ok(body)
-    }
-
     fn build_multipart_form(
         &self,
         bytes: Vec<u8>,
@@ -274,7 +256,14 @@ impl PdfParser for DoclingPdfParser {
         }
 
         // 3. Read capped response body and decode DoclingDocument.
-        let body = Self::read_capped(resp, MAX_DOCLING_RESPONSE_BYTES).await?;
+        let body = read_capped_bytes(resp, MAX_DOCLING_RESPONSE_BYTES)
+            .await
+            .map_err(|err| match err {
+                CappedReadError::TooLarge => PdfParseBackendError::Parse(ParseError::TooLarge),
+                CappedReadError::Transport => {
+                    PdfParseBackendError::Unavailable("failed to read docling response".into())
+                }
+            })?;
         let parsed_resp: DoclingConvertResponse = serde_json::from_slice(&body).map_err(|_| {
             PdfParseBackendError::Unavailable("invalid docling JSON response".into())
         })?;
