@@ -282,7 +282,7 @@ impl IngestionConfig {
                 "must not be empty".into(),
             ));
         }
-        let positive: [(&str, u64); 10] = [
+        let positive: [(&str, u64); 23] = [
             ("ingestion.outbox_poll_ms", self.outbox_poll_ms),
             ("ingestion.outbox_batch", self.outbox_batch as u64),
             ("ingestion.outbox_claim_secs", self.outbox_claim_secs),
@@ -296,6 +296,46 @@ impl IngestionConfig {
             ("ingestion.sweep_interval_secs", self.sweep_interval_secs),
             ("ingestion.parse_timeout_secs", self.parse_timeout_secs),
             ("ingestion.max_pdf_pages", self.max_pdf_pages as u64),
+            (
+                "ingestion.max_extracted_chars",
+                self.max_extracted_chars as u64,
+            ),
+            (
+                "ingestion.chunk_target_tokens",
+                self.chunk_target_tokens as u64,
+            ),
+            (
+                "ingestion.max_chunks_per_doc",
+                self.max_chunks_per_doc as u64,
+            ),
+            ("ingestion.embedding_dim", self.embedding_dim as u64),
+            ("ingestion.embedding_batch", self.embedding_batch as u64),
+            (
+                "ingestion.embedding_timeout_secs",
+                self.embedding_timeout_secs,
+            ),
+            ("ingestion.docling_timeout_secs", self.docling_timeout_secs),
+            (
+                "ingestion.docling_max_concurrency",
+                self.docling_max_concurrency as u64,
+            ),
+            ("ingestion.vision_timeout_secs", self.vision_timeout_secs),
+            (
+                "ingestion.vision_max_output_tokens",
+                self.vision_max_output_tokens as u64,
+            ),
+            (
+                "ingestion.vision_max_figures_per_doc",
+                self.vision_max_figures_per_doc as u64,
+            ),
+            (
+                "ingestion.vision_max_image_bytes",
+                self.vision_max_image_bytes as u64,
+            ),
+            (
+                "ingestion.vision_concurrency",
+                self.vision_concurrency as u64,
+            ),
         ];
         for (field, value) in positive {
             if value == 0 {
@@ -305,28 +345,10 @@ impl IngestionConfig {
                 ));
             }
         }
-        if self.max_extracted_chars == 0 {
-            return Err(ConfigError::Validation(
-                "ingestion.max_extracted_chars".into(),
-                "must be greater than 0".into(),
-            ));
-        }
-        if self.chunk_target_tokens == 0 {
-            return Err(ConfigError::Validation(
-                "ingestion.chunk_target_tokens".into(),
-                "must be greater than 0".into(),
-            ));
-        }
         if self.chunk_overlap_tokens >= self.chunk_target_tokens {
             return Err(ConfigError::Validation(
                 "ingestion.chunk_overlap_tokens".into(),
                 "must be strictly less than chunk_target_tokens".into(),
-            ));
-        }
-        if self.max_chunks_per_doc == 0 {
-            return Err(ConfigError::Validation(
-                "ingestion.max_chunks_per_doc".into(),
-                "must be greater than 0".into(),
             ));
         }
         if self.job_lease_secs <= self.outbox_claim_secs {
@@ -364,28 +386,10 @@ impl IngestionConfig {
                 "must not be empty".into(),
             ));
         }
-        if self.embedding_dim == 0 {
-            return Err(ConfigError::Validation(
-                "ingestion.embedding_dim".into(),
-                "must be greater than 0".into(),
-            ));
-        }
         if self.embedding_dim != 1536 {
             return Err(ConfigError::Validation(
                 "ingestion.embedding_dim".into(),
                 "must be 1536 (fixed by pgvector column schema)".into(),
-            ));
-        }
-        if self.embedding_batch == 0 {
-            return Err(ConfigError::Validation(
-                "ingestion.embedding_batch".into(),
-                "must be greater than 0".into(),
-            ));
-        }
-        if self.embedding_timeout_secs == 0 {
-            return Err(ConfigError::Validation(
-                "ingestion.embedding_timeout_secs".into(),
-                "must be greater than 0".into(),
             ));
         }
         match self.pdf_parser.as_str() {
@@ -405,18 +409,6 @@ impl IngestionConfig {
                     format!("must be 'fast' or 'accurate'; got '{other}'"),
                 ));
             }
-        }
-        if self.docling_timeout_secs == 0 {
-            return Err(ConfigError::Validation(
-                "ingestion.docling_timeout_secs".into(),
-                "must be greater than 0".into(),
-            ));
-        }
-        if self.docling_max_concurrency == 0 {
-            return Err(ConfigError::Validation(
-                "ingestion.docling_max_concurrency".into(),
-                "must be greater than 0".into(),
-            ));
         }
         if !self.docling_images_scale.is_finite() || self.docling_images_scale <= 0.0 {
             return Err(ConfigError::Validation(
@@ -447,36 +439,6 @@ impl IngestionConfig {
                     format!("must be 'auto', 'low', or 'high'; got '{other}'"),
                 ));
             }
-        }
-        if self.vision_timeout_secs == 0 {
-            return Err(ConfigError::Validation(
-                "ingestion.vision_timeout_secs".into(),
-                "must be greater than 0".into(),
-            ));
-        }
-        if self.vision_max_output_tokens == 0 {
-            return Err(ConfigError::Validation(
-                "ingestion.vision_max_output_tokens".into(),
-                "must be greater than 0".into(),
-            ));
-        }
-        if self.vision_max_figures_per_doc == 0 {
-            return Err(ConfigError::Validation(
-                "ingestion.vision_max_figures_per_doc".into(),
-                "must be greater than 0".into(),
-            ));
-        }
-        if self.vision_max_image_bytes == 0 {
-            return Err(ConfigError::Validation(
-                "ingestion.vision_max_image_bytes".into(),
-                "must be greater than 0".into(),
-            ));
-        }
-        if self.vision_concurrency == 0 {
-            return Err(ConfigError::Validation(
-                "ingestion.vision_concurrency".into(),
-                "must be greater than 0".into(),
-            ));
         }
         Ok(())
     }

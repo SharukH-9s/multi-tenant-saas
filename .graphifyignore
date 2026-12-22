@@ -1,0 +1,2 @@
+# Exclude documentation, ADRs, and PDF test fixtures/reports from the code knowledge graph
+docs/

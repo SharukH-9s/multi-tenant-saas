@@ -27,7 +27,10 @@ use tokio::sync::Semaphore;
 use tracing::{info, warn};
 
 use crate::{
-    ai::{embed_in_batches, BatchEmbedOutcome, EmbeddingError},
+    ai::{
+        embed_in_batches, format_figure_section_text, BatchEmbedOutcome, EmbeddingError, LlmError,
+        VisionCaptionRequest, VisionCaptionResult, VisionProvider, VISION_PROMPT_VERSION,
+    },
     app_state::AppState,
     domain::{
         ingestion::{retry_delay, FailureCode, FailureKind},
@@ -35,7 +38,11 @@ use crate::{
     },
     ingestion::{
         chunker::{Chunk, ChunkError, Chunker, ChunkerConfig, EMBEDDING_VERSION},
-        parser::{parse, ParseError, ParseLimits, ParsedDocument},
+        figure_filter,
+        parser::{
+            parse, ElementType, ExtractedFigure, ParseError, ParseLimits, ParsedDocument, Section,
+            SourceType,
+        },
         pdf_parser::{BuiltinPdfParser, PdfParseBackendError, PdfParser},
     },
     repositories::{
@@ -44,7 +51,7 @@ use crate::{
         tenant_repo,
         usage_repo::{self, NewUsageRecord},
     },
-    services::check_monthly_ai_quota_in_tx,
+    services::{check_monthly_ai_quota_in_tx, circuit_breaker::CircuitBreaker},
 };
 
 pub struct IngestionDeps {
@@ -200,10 +207,30 @@ async fn run(deps: &IngestionDeps, event: &IngestionEvent) -> ProcessOutcome {
     }
 }
 
-/// Download, parse, chunk, embed, persist. Returns the chunk count.
+/// Download, parse, selectively caption figures, chunk, embed, persist. Returns the chunk count.
 async fn run_pipeline(deps: &IngestionDeps, claimed: &ClaimedJob) -> Result<usize, Stop> {
     let bytes = download(deps, claimed).await?;
-    let document = parse_document(deps, claimed, bytes).await?;
+    let mut document = parse_document(deps, claimed, bytes).await?;
+    let vision_stage = caption_figures(deps, claimed, &mut document).await?;
+
+    let res = run_post_vision_stages(deps, claimed, document, vision_stage.as_ref()).await;
+    if let (Err(stop), Some(vs)) = (&res, vision_stage.as_ref()) {
+        let outcome = if matches!(stop, Stop::Superseded) {
+            RagOutcome::Cancelled
+        } else {
+            RagOutcome::Failed
+        };
+        record_ingestion_usage_best_effort(deps, claimed, &vs.as_usage(outcome)).await;
+    }
+    res
+}
+
+async fn run_post_vision_stages(
+    deps: &IngestionDeps,
+    claimed: &ClaimedJob,
+    document: ParsedDocument,
+    vision_stage: Option<&VisionStageResult>,
+) -> Result<usize, Stop> {
     let parser_name = document.parser_name.clone();
     let parser_version = document.parser_version.clone();
     let chunks = chunk_document(deps, document).await?;
@@ -215,6 +242,7 @@ async fn run_pipeline(deps: &IngestionDeps, claimed: &ClaimedJob) -> Result<usiz
         &embedded,
         &parser_name,
         &parser_version,
+        vision_stage,
     )
     .await?;
     Ok(chunks.len())
@@ -358,6 +386,7 @@ async fn parse_document(
     if claimed.mime_type == "application/pdf" {
         let _permit = permit;
         let backend = deps.state.pdf_parser.parser_name();
+        let fallback_timeout = Duration::from_secs(cfg.parse_timeout_secs);
         if is_docling && deps.state.docling_breaker.is_open() {
             metrics::counter!(
                 "ingestion_parse_requests_total",
@@ -367,13 +396,11 @@ async fn parse_document(
             .increment(1);
             if cfg.docling_fallback_to_builtin {
                 warn!("docling circuit breaker open; falling back to builtin pdf parser");
-                return run_builtin_pdf_fallback(
-                    &bytes,
-                    &limits,
-                    Duration::from_secs(cfg.parse_timeout_secs),
-                    started,
-                )
-                .await;
+                let fb_started = Instant::now();
+                let fb_res = BuiltinPdfParser
+                    .parse_pdf(&bytes, &limits, fallback_timeout)
+                    .await;
+                return map_pdf_parse_result(fb_res, "builtin_fallback", None, fb_started);
             }
             return Err(Stop::Failed {
                 code: FailureCode::ParserUnavailable,
@@ -392,91 +419,26 @@ async fn parse_document(
         )
         .await?;
 
-        let elapsed = started.elapsed();
-        metrics::histogram!(
-            "ingestion_parse_duration_seconds",
-            "backend" => backend,
-        )
-        .record(elapsed.as_secs_f64());
-
-        match parse_res {
-            Ok(doc) => {
-                if is_docling {
-                    deps.state.docling_breaker.record_success();
-                }
-                metrics::counter!(
-                    "ingestion_parse_requests_total",
-                    "backend" => backend,
-                    "outcome" => "succeeded",
-                )
-                .increment(1);
-                log_step("parse", started);
-                return Ok(doc);
-            }
-            Err(PdfParseBackendError::Unavailable(why)) => {
-                if is_docling {
-                    deps.state.docling_breaker.record_failure();
-                }
-                metrics::counter!(
-                    "ingestion_parse_requests_total",
-                    "backend" => backend,
-                    "outcome" => "unavailable",
-                )
-                .increment(1);
-                warn!(error = %why, backend, "pdf parser unavailable");
-                if is_docling && cfg.docling_fallback_to_builtin {
-                    warn!("falling back to builtin pdf parser after docling unavailability");
-                    return run_builtin_pdf_fallback(
-                        &bytes,
-                        &limits,
-                        Duration::from_secs(cfg.parse_timeout_secs),
-                        started,
-                    )
-                    .await;
-                }
-                return Err(failed(
-                    FailureCode::ParserUnavailable,
-                    "document parser unavailable",
-                ));
-            }
-            Err(PdfParseBackendError::Timeout) => {
-                if is_docling {
-                    deps.state.docling_breaker.record_failure();
-                }
-                metrics::counter!(
-                    "ingestion_parse_requests_total",
-                    "backend" => backend,
-                    "outcome" => "timeout",
-                )
-                .increment(1);
-                return Err(failed(FailureCode::ParseTimeout, "parse timed out"));
-            }
-            Err(PdfParseBackendError::Parse(pe)) => {
-                if is_docling {
-                    deps.state.docling_breaker.record_success();
-                }
-                metrics::counter!(
-                    "ingestion_parse_requests_total",
-                    "backend" => backend,
-                    "outcome" => "parse_error",
-                )
-                .increment(1);
-                return Err(parse_failure(pe));
-            }
-            Err(PdfParseBackendError::Subprocess(why)) => {
-                metrics::counter!(
-                    "ingestion_parse_requests_total",
-                    "backend" => backend,
-                    "outcome" => "subprocess_error",
-                )
-                .increment(1);
-                warn!(error = %why, "isolated pdf parser error");
-                return Err(failed(
-                    FailureCode::ParseFailed,
-                    "corrupt document: pdf parse error",
-                ));
-            }
+        let breaker = is_docling.then_some(&deps.state.docling_breaker);
+        let mapped = map_pdf_parse_result(parse_res, backend, breaker, started);
+        if is_docling
+            && cfg.docling_fallback_to_builtin
+            && matches!(
+                mapped,
+                Err(Stop::Failed {
+                    code: FailureCode::ParserUnavailable,
+                    ..
+                })
+            )
+        {
+            warn!("falling back to builtin pdf parser after docling unavailability");
+            let fb_started = Instant::now();
+            let fb_res = BuiltinPdfParser
+                .parse_pdf(&bytes, &limits, fallback_timeout)
+                .await;
+            return map_pdf_parse_result(fb_res, "builtin_fallback", None, fb_started);
         }
+        return mapped;
     }
 
     let mime = claimed.mime_type.clone();
@@ -516,46 +478,76 @@ async fn parse_document(
     Ok(document)
 }
 
-async fn run_builtin_pdf_fallback(
-    bytes: &[u8],
-    limits: &ParseLimits,
-    timeout: Duration,
+fn map_pdf_parse_result(
+    res: Result<ParsedDocument, PdfParseBackendError>,
+    backend: &'static str,
+    breaker: Option<&CircuitBreaker>,
     started: Instant,
 ) -> Result<ParsedDocument, Stop> {
-    let fallback_started = Instant::now();
-    let res = BuiltinPdfParser.parse_pdf(bytes, limits, timeout).await;
-    metrics::histogram!(
-        "ingestion_parse_duration_seconds",
-        "backend" => "builtin_fallback",
-    )
-    .record(fallback_started.elapsed().as_secs_f64());
-    match res {
+    let elapsed = started.elapsed();
+    metrics::histogram!("ingestion_parse_duration_seconds", "backend" => backend)
+        .record(elapsed.as_secs_f64());
+
+    let (outcome, err) = match res {
         Ok(doc) => {
+            if let Some(b) = breaker {
+                b.record_success();
+            }
             metrics::counter!(
                 "ingestion_parse_requests_total",
-                "backend" => "builtin_fallback",
+                "backend" => backend,
                 "outcome" => "succeeded",
             )
             .increment(1);
             log_step("parse", started);
-            Ok(doc)
+            return Ok(doc);
+        }
+        Err(PdfParseBackendError::Unavailable(why)) => {
+            if let Some(b) = breaker {
+                b.record_failure();
+            }
+            warn!(error = %why, backend, "pdf parser unavailable");
+            (
+                "unavailable",
+                failed(
+                    FailureCode::ParserUnavailable,
+                    "document parser unavailable",
+                ),
+            )
         }
         Err(PdfParseBackendError::Timeout) => {
-            Err(failed(FailureCode::ParseTimeout, "parse timed out"))
+            if let Some(b) = breaker {
+                b.record_failure();
+            }
+            (
+                "timeout",
+                failed(FailureCode::ParseTimeout, "parse timed out"),
+            )
         }
-        Err(PdfParseBackendError::Parse(pe)) => Err(parse_failure(pe)),
-        Err(PdfParseBackendError::Unavailable(_)) => Err(failed(
-            FailureCode::ParserUnavailable,
-            "document parser unavailable",
-        )),
+        Err(PdfParseBackendError::Parse(pe)) => {
+            if let Some(b) = breaker {
+                b.record_success();
+            }
+            ("parse_error", parse_failure(pe))
+        }
         Err(PdfParseBackendError::Subprocess(why)) => {
-            warn!(error = %why, "isolated fallback pdf parser error");
-            Err(failed(
-                FailureCode::ParseFailed,
-                "corrupt document: pdf parse error",
-            ))
+            warn!(error = %why, backend, "isolated pdf parser error");
+            (
+                "subprocess_error",
+                failed(
+                    FailureCode::ParseFailed,
+                    "corrupt document: pdf parse error",
+                ),
+            )
         }
-    }
+    };
+    metrics::counter!(
+        "ingestion_parse_requests_total",
+        "backend" => backend,
+        "outcome" => outcome,
+    )
+    .increment(1);
+    Err(err)
 }
 
 /// Runs `parser.parse_pdf(...)` while periodically extending the job lease
@@ -616,6 +608,441 @@ fn parse_failure(e: ParseError) -> Stop {
             failed(FailureCode::ParseFailed, format!("corrupt document: {why}"))
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Step 3.5: selective vision captioning (no tx, fail-open by default)
+// ---------------------------------------------------------------------------
+
+const VISION_MAX_RETRIES: u32 = 2;
+const VISION_MAX_RETRY_BACKOFF: Duration = Duration::from_secs(5);
+
+struct VisionStageResult {
+    provider: &'static str,
+    model: String,
+    input_tokens: u64,
+    output_tokens: u64,
+    duration_ms: u64,
+}
+
+impl VisionStageResult {
+    fn as_usage(&self, outcome: RagOutcome) -> IngestionUsage<'_> {
+        IngestionUsage {
+            operation: RagOperation::IngestionVision,
+            request_suffix: ":vision",
+            provider: self.provider,
+            model: &self.model,
+            prompt_version: VISION_PROMPT_VERSION,
+            outcome,
+            input_tokens: self.input_tokens,
+            output_tokens: self.output_tokens,
+            embedding_tokens: 0,
+            duration_ms: self.duration_ms,
+        }
+    }
+}
+
+enum FigureCaptionOutcome {
+    Captioned {
+        figure: Box<ExtractedFigure>,
+        description: String,
+        input_tokens: u64,
+        output_tokens: u64,
+    },
+    Decorative {
+        input_tokens: u64,
+        output_tokens: u64,
+    },
+    Aborted {
+        code: FailureCode,
+        detail: &'static str,
+        retry_after: Option<Duration>,
+    },
+}
+
+async fn caption_figures(
+    deps: &IngestionDeps,
+    claimed: &ClaimedJob,
+    document: &mut ParsedDocument,
+) -> Result<Option<VisionStageResult>, Stop> {
+    let Some(vision) = deps.state.vision.as_ref() else {
+        return Ok(None);
+    };
+    if document.figures.is_empty() {
+        return Ok(None);
+    }
+
+    let started = Instant::now();
+    let cfg = &deps.state.config.ingestion;
+    let provider = vision.provider_name();
+    let model = vision.model().to_owned();
+
+    let report = figure_filter::select_figures(&document.figures, cfg);
+    for (reason, count) in &report.skipped_by_reason {
+        metrics::counter!("ai_vision_figures_total", "decision" => *reason)
+            .increment(*count as u64);
+    }
+    info!(
+        total_figures = document.figures.len(),
+        selected_figures = report.selected.len(),
+        skipped_figures = report.skipped_total(),
+        skipped_reasons = ?report.skipped_by_reason,
+        "figure filter completed"
+    );
+
+    if report.selected.is_empty() {
+        return Ok(None);
+    }
+
+    match check_pre_embed_quota(deps, claimed).await {
+        Ok(()) => {}
+        Err(Stop::Failed {
+            code: FailureCode::QuotaExceeded,
+            detail,
+            retry_after,
+        }) => {
+            for fig in &report.selected {
+                warn!(
+                    figure_id = %fig.figure_id,
+                    status = "caption_skipped",
+                    reason = "quota_exhausted",
+                    page = fig.page,
+                    retryable = true,
+                    "skipping vision captioning due to tenant quota"
+                );
+            }
+            metrics::counter!("ai_vision_figures_total", "decision" => "quota_exhausted")
+                .increment(report.selected.len() as u64);
+            if cfg.vision_fail_open {
+                return Ok(None);
+            }
+            return Err(Stop::Failed {
+                code: FailureCode::QuotaExceeded,
+                detail,
+                retry_after,
+            });
+        }
+        Err(other) => return Err(other),
+    }
+
+    let selected: Vec<ExtractedFigure> = report.selected.into_iter().cloned().collect();
+    let concurrency = cfg.vision_concurrency.max(1);
+    let per_attempt_timeout = Duration::from_secs(cfg.vision_timeout_secs);
+
+    let mut total_input_tokens = 0u64;
+    let mut total_output_tokens = 0u64;
+    let mut captioned_sections: Vec<(usize, usize, Section)> = Vec::new();
+
+    for (wave_idx, wave) in selected.chunks(concurrency).enumerate() {
+        if wave_idx > 0
+            && matches!(
+                ingestion_repo::extend_lease(
+                    &deps.state.db,
+                    claimed.tenant_id,
+                    claimed.job_id,
+                    claimed.lease_token,
+                    cfg.job_lease_secs,
+                )
+                .await,
+                Ok(false)
+            )
+        {
+            let partial = VisionStageResult {
+                provider,
+                model,
+                input_tokens: total_input_tokens,
+                output_tokens: total_output_tokens,
+                duration_ms: started.elapsed().as_millis() as u64,
+            };
+            record_ingestion_usage_best_effort(
+                deps,
+                claimed,
+                &partial.as_usage(RagOutcome::Cancelled),
+            )
+            .await;
+            return Err(Stop::Superseded);
+        }
+
+        let futs = wave.iter().map(|fig| {
+            let vision = vision.clone();
+            let breaker = deps.state.vision_breaker.clone();
+            let detail = cfg.vision_detail.clone();
+            let max_output_tokens = cfg.vision_max_output_tokens;
+            let fig = fig.clone();
+            let model_label = model.clone();
+
+            async move {
+                if breaker.is_open() {
+                    warn!(
+                        figure_id = %fig.figure_id,
+                        status = "caption_skipped",
+                        reason = "circuit_open",
+                        page = fig.page,
+                        retryable = true,
+                        "vision circuit breaker open; skipping figure"
+                    );
+                    metrics::counter!(
+                        "ai_vision_requests_total",
+                        "provider" => provider,
+                        "model" => model_label,
+                        "outcome" => "circuit_open",
+                    )
+                    .increment(1);
+                    metrics::counter!("ai_vision_figures_total", "decision" => "circuit_open")
+                        .increment(1);
+                    return FigureCaptionOutcome::Aborted {
+                        code: FailureCode::ParserUnavailable,
+                        detail: "vision circuit breaker open",
+                        retry_after: Some(Duration::from_secs(15)),
+                    };
+                }
+
+                let req = VisionCaptionRequest::from_figure(&fig, &detail, max_output_tokens);
+                let fig_started = Instant::now();
+                let res =
+                    caption_figure_with_retry(vision.as_ref(), &req, per_attempt_timeout).await;
+                metrics::histogram!(
+                    "ai_vision_duration_seconds",
+                    "provider" => provider,
+                    "model" => model_label.clone(),
+                )
+                .record(fig_started.elapsed().as_secs_f64());
+
+                match res {
+                    Ok(VisionCaptionResult {
+                        description,
+                        is_decorative,
+                        usage,
+                    }) => {
+                        breaker.record_success();
+                        let (in_tok, out_tok) = usage
+                            .map(|u| (u.input_tokens, u.output_tokens))
+                            .unwrap_or((0, 0));
+                        metrics::counter!(
+                            "ai_vision_requests_total",
+                            "provider" => provider,
+                            "model" => model_label,
+                            "outcome" => "succeeded",
+                        )
+                        .increment(1);
+
+                        if is_decorative {
+                            info!(
+                                figure_id = %fig.figure_id,
+                                status = "caption_skipped",
+                                reason = "decorative",
+                                page = fig.page,
+                                retryable = false,
+                                "vision classified figure as decorative"
+                            );
+                            metrics::counter!("ai_vision_figures_total", "decision" => "decorative")
+                                .increment(1);
+                            FigureCaptionOutcome::Decorative {
+                                input_tokens: in_tok,
+                                output_tokens: out_tok,
+                            }
+                        } else {
+                            metrics::counter!("ai_vision_figures_total", "decision" => "captioned")
+                                .increment(1);
+                            FigureCaptionOutcome::Captioned {
+                                figure: Box::new(fig),
+                                description,
+                                input_tokens: in_tok,
+                                output_tokens: out_tok,
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        let (outcome_label, retryable, reason) = match &err {
+                            LlmError::Transient { reason, .. } => {
+                                breaker.record_failure();
+                                ("transient_error", true, reason.as_str())
+                            }
+                            LlmError::InvalidResponse { reason } => {
+                                breaker.record_failure();
+                                ("invalid_response", true, reason.as_str())
+                            }
+                            LlmError::Permanent { reason } => {
+                                ("permanent_error", false, reason.as_str())
+                            }
+                        };
+                        metrics::counter!(
+                            "ai_vision_requests_total",
+                            "provider" => provider,
+                            "model" => model_label,
+                            "outcome" => outcome_label,
+                        )
+                        .increment(1);
+                        metrics::counter!("ai_vision_figures_total", "decision" => "caption_failed")
+                            .increment(1);
+                        warn!(
+                            figure_id = %fig.figure_id,
+                            status = "caption_failed",
+                            reason,
+                            page = fig.page,
+                            retryable,
+                            "vision captioning failed for figure"
+                        );
+                        FigureCaptionOutcome::Aborted {
+                            code: if retryable {
+                                FailureCode::ParserUnavailable
+                            } else {
+                                FailureCode::ParseFailed
+                            },
+                            detail: "vision captioning failed",
+                            retry_after: None,
+                        }
+                    }
+                }
+            }
+        });
+
+        let outcomes = futures_util::future::join_all(futs).await;
+        for outcome in outcomes {
+            match outcome {
+                FigureCaptionOutcome::Captioned {
+                    figure,
+                    description,
+                    input_tokens,
+                    output_tokens,
+                } => {
+                    total_input_tokens = total_input_tokens.saturating_add(input_tokens);
+                    total_output_tokens = total_output_tokens.saturating_add(output_tokens);
+                    let section = Section {
+                        text: format_figure_section_text(&figure, &description),
+                        page: Some(figure.page),
+                        heading: figure.heading.clone(),
+                        heading_path: figure.heading_path.clone(),
+                        heading_level: None,
+                        element_type: ElementType::Figure,
+                        source_type: SourceType::VisionGenerated,
+                        figure_id: Some(figure.figure_id),
+                        caption: figure.caption,
+                        bbox: figure.bbox,
+                    };
+                    captioned_sections.push((
+                        figure.insert_after_section,
+                        figure.figure_index,
+                        section,
+                    ));
+                }
+                FigureCaptionOutcome::Decorative {
+                    input_tokens,
+                    output_tokens,
+                } => {
+                    total_input_tokens = total_input_tokens.saturating_add(input_tokens);
+                    total_output_tokens = total_output_tokens.saturating_add(output_tokens);
+                }
+                FigureCaptionOutcome::Aborted {
+                    code,
+                    detail,
+                    retry_after,
+                } if !cfg.vision_fail_open => {
+                    let partial = VisionStageResult {
+                        provider,
+                        model,
+                        input_tokens: total_input_tokens,
+                        output_tokens: total_output_tokens,
+                        duration_ms: started.elapsed().as_millis() as u64,
+                    };
+                    record_ingestion_usage_best_effort(
+                        deps,
+                        claimed,
+                        &partial.as_usage(RagOutcome::Failed),
+                    )
+                    .await;
+                    return Err(Stop::Failed {
+                        code,
+                        detail: detail.into(),
+                        retry_after,
+                    });
+                }
+                FigureCaptionOutcome::Aborted { .. } => {}
+            }
+        }
+    }
+
+    let has_captioned = !captioned_sections.is_empty();
+    if has_captioned {
+        insert_figure_sections(document, captioned_sections);
+    }
+
+    let duration_ms = started.elapsed().as_millis() as u64;
+    log_step("vision_caption", started);
+
+    if !has_captioned && total_input_tokens == 0 && total_output_tokens == 0 {
+        return Ok(None);
+    }
+
+    Ok(Some(VisionStageResult {
+        provider,
+        model,
+        input_tokens: total_input_tokens,
+        output_tokens: total_output_tokens,
+        duration_ms,
+    }))
+}
+
+async fn caption_figure_with_retry(
+    vision: &dyn VisionProvider,
+    req: &VisionCaptionRequest,
+    per_attempt_timeout: Duration,
+) -> Result<VisionCaptionResult, LlmError> {
+    for attempt in 0..=VISION_MAX_RETRIES {
+        match tokio::time::timeout(per_attempt_timeout, vision.caption(req)).await {
+            Ok(Ok(res)) => return Ok(res),
+            Ok(Err(LlmError::Transient { retry_after, .. })) if attempt < VISION_MAX_RETRIES => {
+                let default_wait = Duration::from_secs(1u64 << attempt);
+                let wait = retry_after
+                    .unwrap_or(default_wait)
+                    .min(VISION_MAX_RETRY_BACKOFF);
+                if !wait.is_zero() {
+                    tokio::time::sleep(wait).await;
+                }
+            }
+            Err(_) if attempt < VISION_MAX_RETRIES => {
+                let wait = Duration::from_secs(1u64 << attempt).min(VISION_MAX_RETRY_BACKOFF);
+                if !wait.is_zero() {
+                    tokio::time::sleep(wait).await;
+                }
+            }
+            Err(_) => {
+                return Err(LlmError::transient("vision request timed out"));
+            }
+            Ok(Err(e)) => return Err(e),
+        }
+    }
+    unreachable!("loop returns within VISION_MAX_RETRIES + 1 attempts")
+}
+
+fn insert_figure_sections(
+    document: &mut ParsedDocument,
+    mut captioned: Vec<(usize, usize, Section)>,
+) {
+    captioned.sort_by_key(|(pos, fig_idx, _)| (*pos, *fig_idx));
+    let old_sections = std::mem::take(&mut document.sections);
+    let len = old_sections.len();
+    let mut rebuilt = Vec::with_capacity(len + captioned.len());
+    let mut old_iter = old_sections.into_iter();
+    let mut cap_iter = captioned.into_iter().peekable();
+
+    for idx in 0..=len {
+        while cap_iter
+            .peek()
+            .is_some_and(|(pos, _, _)| (*pos).min(len) == idx)
+        {
+            let (_, _, fig_sec) = cap_iter.next().unwrap();
+            document.char_count = document
+                .char_count
+                .saturating_add(fig_sec.text.chars().count());
+            rebuilt.push(fig_sec);
+        }
+        if let Some(sec) = old_iter.next() {
+            rebuilt.push(sec);
+        }
+    }
+
+    document.sections = rebuilt;
 }
 
 // ---------------------------------------------------------------------------
@@ -794,14 +1221,13 @@ async fn embed(
             )
             .increment(1);
             if prompt_tokens > 0 {
-                record_partial_usage_best_effort(
+                let usage = IngestionUsage::embedding(
                     deps,
-                    claimed,
                     RagOutcome::Cancelled,
                     prompt_tokens,
                     duration_ms,
-                )
-                .await;
+                );
+                record_ingestion_usage_best_effort(deps, claimed, &usage).await;
             }
             Err(Stop::Superseded)
         }
@@ -826,14 +1252,13 @@ async fn embed(
             .increment(1);
 
             if err.prompt_tokens_spent > 0 {
-                record_partial_usage_best_effort(
+                let usage = IngestionUsage::embedding(
                     deps,
-                    claimed,
                     RagOutcome::Failed,
                     err.prompt_tokens_spent,
                     duration_ms,
-                )
-                .await;
+                );
+                record_ingestion_usage_best_effort(deps, claimed, &usage).await;
             }
 
             Err(match err.error {
@@ -864,8 +1289,10 @@ async fn persist(
     embedded: &EmbedStageResult,
     parser_name: &str,
     parser_version: &str,
+    vision_stage: Option<&VisionStageResult>,
 ) -> Result<(), Stop> {
     let started = Instant::now();
+    let vision_model_name = vision_stage.map(|v| v.model.as_str());
 
     let new_chunks: Vec<NewChunk<'_>> = chunks
         .iter()
@@ -893,6 +1320,11 @@ async fn persist(
             }
             if let Some(caption) = &chunk.caption {
                 meta.insert("caption".into(), serde_json::json!(caption));
+            }
+            if chunk.source_type == SourceType::VisionGenerated {
+                if let Some(vm) = vision_model_name {
+                    meta.insert("vision_model".into(), serde_json::json!(vm));
+                }
             }
             if let Some(bbox) = &chunk.bbox {
                 meta.insert("bbox".into(), serde_json::json!(bbox));
@@ -976,22 +1408,39 @@ async fn persist(
         }
     }
 
-    let (truncated_model, cost_usd) = match insert_embedding_usage_in_tx(
-        &mut tx,
+    let embed_usage = IngestionUsage::embedding(
         deps,
-        claimed,
         RagOutcome::Succeeded,
         embedded.prompt_tokens,
         embedded.duration_ms,
-    )
-    .await
+    );
+    let (truncated_model, cost_usd) =
+        match insert_ingestion_usage_in_tx(&mut tx, claimed, &embed_usage, &deps.state.config.rag)
+            .await
+        {
+            Ok(res) => res,
+            Err(e) => {
+                warn!(error = %e, "ingestion usage_records insert failed");
+                let _ = tx.rollback().await;
+                return Err(Stop::Unavailable);
+            }
+        };
+
+    let vision_usage_metrics = if let Some(vs) =
+        vision_stage.filter(|v| v.input_tokens > 0 || v.output_tokens > 0)
     {
-        Ok(res) => res,
-        Err(e) => {
-            warn!(error = %e, "ingestion usage_records insert failed");
-            let _ = tx.rollback().await;
-            return Err(Stop::Unavailable);
+        let v_usage = vs.as_usage(RagOutcome::Succeeded);
+        match insert_ingestion_usage_in_tx(&mut tx, claimed, &v_usage, &deps.state.config.rag).await
+        {
+            Ok((v_model, v_cost)) => Some((v_usage, v_model, v_cost)),
+            Err(e) => {
+                warn!(error = %e, "ingestion vision usage_records insert failed");
+                let _ = tx.rollback().await;
+                return Err(Stop::Unavailable);
+            }
         }
+    } else {
+        None
     };
 
     tx.commit().await.map_err(|e| {
@@ -999,84 +1448,130 @@ async fn persist(
         Stop::Unavailable
     })?;
 
-    emit_embedding_usage_metrics(
-        deps.state.embedder.provider_name(),
-        &truncated_model,
-        embedded.prompt_tokens,
-        cost_usd,
-    );
+    emit_ingestion_usage_metrics(&embed_usage, &truncated_model, cost_usd);
+    if let Some((v_usage, v_model, v_cost)) = vision_usage_metrics {
+        emit_ingestion_usage_metrics(&v_usage, &v_model, v_cost);
+    }
 
     log_step("persist", started);
     Ok(())
 }
 
-async fn insert_embedding_usage_in_tx(
-    tx: &mut Tx,
-    deps: &IngestionDeps,
-    claimed: &ClaimedJob,
+struct IngestionUsage<'a> {
+    operation: RagOperation,
+    request_suffix: &'a str,
+    provider: &'a str,
+    model: &'a str,
+    prompt_version: &'a str,
     outcome: RagOutcome,
-    prompt_tokens: u64,
+    input_tokens: u64,
+    output_tokens: u64,
+    embedding_tokens: u64,
     duration_ms: u64,
+}
+
+impl<'a> IngestionUsage<'a> {
+    fn embedding(
+        deps: &'a IngestionDeps,
+        outcome: RagOutcome,
+        embedding_tokens: u64,
+        duration_ms: u64,
+    ) -> Self {
+        Self {
+            operation: RagOperation::IngestionEmbed,
+            request_suffix: "",
+            provider: deps.state.embedder.provider_name(),
+            model: deps.state.embedder.model(),
+            prompt_version: EMBEDDING_VERSION,
+            outcome,
+            input_tokens: 0,
+            output_tokens: 0,
+            embedding_tokens,
+            duration_ms,
+        }
+    }
+}
+
+async fn insert_ingestion_usage_in_tx(
+    tx: &mut Tx,
+    claimed: &ClaimedJob,
+    usage: &IngestionUsage<'_>,
+    rag_cfg: &common_config::RagConfig,
 ) -> Result<(String, f64), AppError> {
-    let model: String = deps.state.embedder.model().chars().take(200).collect();
-    let cost_usd = estimate_cost_usd(0, 0, prompt_tokens, &deps.state.config.rag);
+    let model: String = usage.model.chars().take(200).collect();
+    let cost_usd = estimate_cost_usd(
+        usage.input_tokens,
+        usage.output_tokens,
+        usage.embedding_tokens,
+        rag_cfg,
+    );
     let cost_str = format_cost_numeric(cost_usd);
-    let req_id = format!("job:{}", claimed.job_id);
+    let req_id = format!("job:{}{}", claimed.job_id, usage.request_suffix);
     let rec = NewUsageRecord {
         tenant_id: claimed.tenant_id,
         actor_user_id: claimed.uploaded_by,
         request_id: &req_id,
-        operation: RagOperation::IngestionEmbed,
-        provider: deps.state.embedder.provider_name(),
+        operation: usage.operation,
+        provider: usage.provider,
         model: &model,
-        prompt_version: EMBEDDING_VERSION,
-        outcome,
-        input_tokens: 0,
-        output_tokens: 0,
-        embedding_tokens: i32::try_from(prompt_tokens).unwrap_or(i32::MAX),
+        prompt_version: usage.prompt_version,
+        outcome: usage.outcome,
+        input_tokens: i32::try_from(usage.input_tokens).unwrap_or(i32::MAX),
+        output_tokens: i32::try_from(usage.output_tokens).unwrap_or(i32::MAX),
+        embedding_tokens: i32::try_from(usage.embedding_tokens).unwrap_or(i32::MAX),
         estimated_cost_usd: &cost_str,
-        duration_ms: i32::try_from(duration_ms).unwrap_or(i32::MAX),
+        duration_ms: i32::try_from(usage.duration_ms).unwrap_or(i32::MAX),
     };
     usage_repo::insert(tx, &rec).await?;
     Ok((model, cost_usd))
 }
 
-fn emit_embedding_usage_metrics(provider: &str, model: &str, tokens: u64, cost_usd: f64) {
-    if tokens > 0 {
-        metrics::counter!(
-            "ai_tokens_total",
-            "provider" => provider.to_owned(),
-            "model" => model.to_owned(),
-            "direction" => "embedding",
-        )
-        .increment(tokens);
+fn emit_ingestion_usage_metrics(usage: &IngestionUsage<'_>, model: &str, cost_usd: f64) {
+    for (direction, tokens) in [
+        ("input", usage.input_tokens),
+        ("output", usage.output_tokens),
+        ("embedding", usage.embedding_tokens),
+    ] {
+        if tokens > 0 {
+            metrics::counter!(
+                "ai_tokens_total",
+                "provider" => usage.provider.to_owned(),
+                "model" => model.to_owned(),
+                "direction" => direction,
+            )
+            .increment(tokens);
+        }
     }
     if cost_usd > 0.0 {
         metrics::gauge!(
             "ai_estimated_cost_usd_total",
-            "provider" => provider.to_owned(),
+            "provider" => usage.provider.to_owned(),
             "model" => model.to_owned(),
         )
         .increment(cost_usd);
     }
 }
 
-async fn record_partial_usage_best_effort(
+async fn record_ingestion_usage_best_effort(
     deps: &IngestionDeps,
     claimed: &ClaimedJob,
-    outcome: RagOutcome,
-    prompt_tokens: u64,
-    duration_ms: u64,
+    usage: &IngestionUsage<'_>,
 ) {
-    let provider = deps.state.embedder.provider_name();
-    let model: String = deps.state.embedder.model().chars().take(200).collect();
-    let cost_usd = estimate_cost_usd(0, 0, prompt_tokens, &deps.state.config.rag);
-    emit_embedding_usage_metrics(provider, &model, prompt_tokens, cost_usd);
+    if usage.input_tokens == 0 && usage.output_tokens == 0 && usage.embedding_tokens == 0 {
+        return;
+    }
+    let model: String = usage.model.chars().take(200).collect();
+    let cost_usd = estimate_cost_usd(
+        usage.input_tokens,
+        usage.output_tokens,
+        usage.embedding_tokens,
+        &deps.state.config.rag,
+    );
+    emit_ingestion_usage_metrics(usage, &model, cost_usd);
 
     let res: Result<(), AppError> = async {
         let mut tx = begin_system_tenant_tx(&deps.state.db, claimed.tenant_id).await?;
-        insert_embedding_usage_in_tx(&mut tx, deps, claimed, outcome, prompt_tokens, duration_ms)
-            .await?;
+        insert_ingestion_usage_in_tx(&mut tx, claimed, usage, &deps.state.config.rag).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -1086,10 +1581,12 @@ async fn record_partial_usage_best_effort(
         tracing::error!(
             target: "usage",
             tenant_id = %claimed.tenant_id,
-            request_id = %format!("job:{}", claimed.job_id),
-            operation = RagOperation::IngestionEmbed.as_str(),
-            outcome = outcome.as_str(),
-            embedding_tokens = prompt_tokens,
+            request_id = %format!("job:{}{}", claimed.job_id, usage.request_suffix),
+            operation = usage.operation.as_str(),
+            outcome = usage.outcome.as_str(),
+            input_tokens = usage.input_tokens,
+            output_tokens = usage.output_tokens,
+            embedding_tokens = usage.embedding_tokens,
             error = %e,
             "failed to persist partial ingestion usage_records row"
         );

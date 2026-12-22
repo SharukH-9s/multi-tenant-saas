@@ -470,6 +470,7 @@ pub enum RagOperation {
     Ask,
     Stream,
     IngestionEmbed,
+    IngestionVision,
 }
 
 impl RagOperation {
@@ -478,11 +479,17 @@ impl RagOperation {
             Self::Ask => "rag_ask",
             Self::Stream => "rag_stream",
             Self::IngestionEmbed => "ingestion_embed",
+            Self::IngestionVision => "ingestion_vision",
         }
     }
 
     pub fn all_str() -> &'static [&'static str] {
-        &["rag_ask", "rag_stream", "ingestion_embed"]
+        &[
+            "rag_ask",
+            "rag_stream",
+            "ingestion_embed",
+            "ingestion_vision",
+        ]
     }
 }
 
@@ -717,7 +724,7 @@ mod tests {
     #[test]
     fn operation_and_outcome_enums_match_migration_check_constraints() {
         let sql_011 = include_str!("../../migrations/011_usage_records.sql");
-        let sql_016 = include_str!("../../migrations/016_harden_phase1_to_4.sql");
+        let sql_017 = include_str!("../../migrations/017_vision_usage_operation.sql");
         fn extract_in_list<'a>(sql: &'a str, marker: &str) -> Vec<&'a str> {
             let after = sql.split(marker).nth(1).expect(marker);
             let list = after.split("))").next().unwrap();
@@ -730,7 +737,7 @@ mod tests {
 
         assert_eq!(
             RagOperation::all_str(),
-            extract_in_list(sql_016, "CHECK (operation IN (").as_slice()
+            extract_in_list(sql_017, "CHECK (operation IN (").as_slice()
         );
         assert_eq!(
             RagOutcome::all_str(),

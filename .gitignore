@@ -27,4 +27,14 @@ Thumbs.db
 tests/real_e2e/state/
 tests/real_e2e/corpus/
 
+# Graphify local caches, dated backup snapshots, generated HTML, and machine-local state
+graphify-out/cache/
+graphify-out/20[0-9][0-9]-[0-9][0-9]-[0-9][0-9]/
+graphify-out/graph.html
+graphify-out/.graphify_build_state.json
+graphify-out/.graphify_partition_cache.json
+graphify-out/.graphify_labels.pending.json
+graphify-out/.graphify_python
+graphify-out/.graphify_root
+
 
