@@ -455,35 +455,17 @@ async fn delete_document(
 mod tests {
     use super::*;
 
-    fn row(status: &str, failure_code: Option<&str>) -> DocumentRow {
-        let now = Utc::now();
-        DocumentRow {
-            id: Uuid::new_v4(),
-            tenant_id: Uuid::new_v4(),
-            uploaded_by: None,
-            title: "document".into(),
-            original_filename: "document.txt".into(),
-            content_hash: "hash".into(),
-            object_key: "object".into(),
-            mime_type: "text/plain".into(),
-            size_bytes: 1,
-            status: status.into(),
-            failure_code: failure_code.map(str::to_owned),
-            failure_detail: None,
-            chunk_count: 0,
-            created_at: now,
-            updated_at: now,
-            deleted_at: None,
-        }
-    }
-
     #[test]
     fn document_list_response_exposes_safe_failure_code() {
-        let healthy = serde_json::to_value(doc_response(row("ready", None))).unwrap();
+        let healthy =
+            serde_json::to_value(doc_response(DocumentRow::test_stub("ready", None))).unwrap();
         assert!(healthy["failure_code"].is_null());
 
-        let failed =
-            serde_json::to_value(doc_response(row("failed", Some("PARSE_FAILED")))).unwrap();
+        let failed = serde_json::to_value(doc_response(DocumentRow::test_stub(
+            "failed",
+            Some("PARSE_FAILED"),
+        )))
+        .unwrap();
         assert_eq!(failed["failure_code"], "PARSE_FAILED");
     }
 }

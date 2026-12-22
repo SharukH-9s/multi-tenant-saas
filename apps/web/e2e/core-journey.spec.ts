@@ -47,13 +47,13 @@ async function installMockBackend(page: Page) {
     name: string
     role: 'owner' | 'admin' | 'member' | 'viewer'
   }> = [
-    {
-      tenant_id: 'tenant-viewer',
-      slug: 'readonly-org',
-      name: 'ReadOnly Org',
-      role: 'viewer',
-    },
-  ]
+      {
+        tenant_id: 'tenant-viewer',
+        slug: 'readonly-org',
+        name: 'ReadOnly Org',
+        role: 'viewer',
+      },
+    ]
   const docsByTenant = new Map<string, MockDoc[]>([
     [
       'tenant-viewer',
@@ -373,98 +373,109 @@ test('full core journey: auth, reload hygiene, upload/poll/duplicate, search, as
 
   // Wait for authenticated shell, then ensure we are on /tenants for axe + workspace creation
   await expect(page.getByRole('link', { name: 'Workspaces' })).toBeVisible()
-  if (!page.url().endsWith('/tenants')) {
-    await page.getByRole('link', { name: 'Workspaces' }).click()
-  }
-  await expect(
-    page.getByRole('heading', { name: 'Choose a workspace' }),
-  ).toBeVisible()
-  await assertNoSeriousA11yViolations(page)
+    if (!LIVE_API) {
+      // Mock backend pre-seeds 1 membership (tenant-viewer), so TenantPickerPage auto-selects it
+      // before we navigate back to /tenants via Workspaces.
+      await expect(page).toHaveURL(/\/t\/tenant-viewer\/documents$/)
+      await page.getByRole('link', { name: 'Workspaces' }).click()
+    } else if (!page.url().endsWith('/tenants')) {
+      await page.getByRole('link', { name: 'Workspaces' }).click()
+    }
+    await expect(
+      page.getByRole('heading', { name: 'Choose a workspace' }),
+    ).toBeVisible()
+    await assertNoSeriousA11yViolations(page)
 
-  const slug = LIVE_API ? `acme-${Date.now().toString().slice(-6)}` : 'acme-eng'
-  await page.getByLabel('Workspace name').fill('Acme Engineering')
-  await page.getByLabel('Slug').fill(slug)
-  await page.getByRole('button', { name: 'Create workspace' }).click()
+    const slug = LIVE_API ? `acme-${Date.now().toString().slice(-6)}` : 'acme-eng'
+    await page.getByLabel('Workspace name').fill('Acme Engineering')
+    await page.getByLabel('Slug').fill(slug)
+    await page.getByRole('button', { name: 'Create workspace' }).click()
 
-  await expect(page.getByRole('heading', { name: 'Documents' })).toBeVisible()
+    await expect(
+      page.getByRole('heading', { name: 'Documents', exact: true }),
+    ).toBeVisible()
 
-  // Reload page -> verify cookie refresh restores session and storage holds zero tokens
-  await page.reload()
-  await expect(page.getByRole('heading', { name: 'Documents' })).toBeVisible()
-  await assertNoTokensInWebStorage(page)
-  await assertNoSeriousA11yViolations(page)
+    // Reload page -> verify cookie refresh restores session and storage holds zero tokens
+    await page.reload()
+    await expect(
+      page.getByRole('heading', { name: 'Documents', exact: true }),
+    ).toBeVisible()
+    await assertNoTokensInWebStorage(page)
+    await assertNoSeriousA11yViolations(page)
 
-  // 2. Upload document -> wait for ready -> re-upload duplicate notice
-  await page.getByLabel(/Title override/i).fill('Engineering Notes')
-  const fileBuffer = Buffer.from(
-    'Hybrid search fuses vector and lexical ranks via RRF.\n',
-    'utf-8',
-  )
-  await page.locator('#document-file').setInputFiles({
-    name: 'notes.txt',
-    mimeType: 'text/plain',
-    buffer: fileBuffer,
-  })
-  await expect(page.getByText('Uploaded and queued for indexing')).toBeVisible()
-  await expect(page.getByText('Engineering Notes')).toBeVisible()
-  await expect(page.getByText('ready', { exact: true })).toBeVisible({
-    timeout: 10_000,
-  })
+    // 2. Upload document -> wait for ready -> re-upload duplicate notice
+    await page.getByLabel(/Title override/i).fill('Engineering Notes')
+    const fileBuffer = Buffer.from(
+      'Hybrid search fuses vector and lexical ranks via RRF.\n',
+      'utf-8',
+    )
+    await page.locator('#document-file').setInputFiles({
+      name: 'notes.txt',
+      mimeType: 'text/plain',
+      buffer: fileBuffer,
+    })
+    await expect(page.getByText('Uploaded and queued for indexing')).toBeVisible()
+    await expect(page.getByText('Engineering Notes')).toBeVisible()
+    await expect(page.getByText('ready', { exact: true })).toBeVisible({
+      timeout: 10_000,
+    })
 
-  // Re-upload same file -> duplicate 200 notice
-  await page.locator('#document-file').setInputFiles({
-    name: 'notes.txt',
-    mimeType: 'text/plain',
-    buffer: fileBuffer,
-  })
-  await expect(page.getByText(/This file was already uploaded as/i)).toBeVisible()
+    // Re-upload same file -> duplicate 200 notice
+    await page.locator('#document-file').setInputFiles({
+      name: 'notes.txt',
+      mimeType: 'text/plain',
+      buffer: fileBuffer,
+    })
+    await expect(page.getByText(/This file was already uploaded as/i)).toBeVisible()
 
-  // 3. Navigate to Search via AppShell -> verify snippet + highlight link + axe
-  await page.getByRole('link', { name: 'Search' }).click()
-  await expect(
-    page.getByRole('heading', { name: 'Hybrid search' }),
-  ).toBeVisible()
-  await assertNoSeriousA11yViolations(page)
+    // 3. Navigate to Search via AppShell -> verify snippet + highlight link + axe
+    await page.getByRole('link', { name: 'Search' }).click()
+    await expect(
+      page.getByRole('heading', { name: 'Hybrid search' }),
+    ).toBeVisible()
+    await assertNoSeriousA11yViolations(page)
 
-  await page.getByLabel('Search query').fill('RRF hybrid search')
-  await page.getByRole('button', { name: 'Search' }).click()
-  await expect(
-    page.getByText(/Hybrid search fuses vector and lexical ranks/i),
-  ).toBeVisible()
-  await expect(
-    page.getByRole('link', { name: 'Engineering Notes' }),
-  ).toHaveAttribute('href', /\/documents\?highlight=/)
+    await page.getByLabel('Search query').fill('RRF hybrid search')
+    await page.getByRole('button', { name: 'Search' }).click()
+    await expect(
+      page.getByText(/Hybrid search fuses vector and lexical ranks/i),
+    ).toBeVisible()
+    await expect(
+      page.getByRole('link', { name: 'Engineering Notes' }),
+    ).toHaveAttribute('href', /\/documents\?highlight=/)
 
-  // 4. Navigate to Ask via AppShell -> verify streaming + [S1] citation + source card + axe
-  await page.getByRole('link', { name: 'Ask' }).click()
-  await expect(page.getByRole('heading', { name: 'Ask' })).toBeVisible()
-  await assertNoSeriousA11yViolations(page)
+    // 4. Navigate to Ask via AppShell -> verify streaming + [S1] citation + source card + axe
+    await page.getByRole('link', { name: 'Ask' }).click()
+    await expect(
+      page.getByRole('heading', { name: 'Ask', exact: true }),
+    ).toBeVisible()
+    await assertNoSeriousA11yViolations(page)
 
-  await page.getByLabel('Question').fill('How does hybrid search fuse ranks?')
-  await page.getByRole('button', { name: 'Ask' }).click()
-  await expect(page.getByRole('button', { name: '[S1]' })).toBeVisible()
-  await expect(page.getByText('Search › Retrieval')).toBeVisible()
-  await assertNoSeriousA11yViolations(page)
-
-  // Test Stop generating cancellation in mocked mode
-  if (!LIVE_API) {
-    await page.getByRole('button', { name: 'New question' }).click()
-    await page.getByLabel('Question').fill('Cancel this stream')
+    await page.getByLabel('Question').fill('How does hybrid search fuse ranks?')
     await page.getByRole('button', { name: 'Ask' }).click()
-    await page.getByRole('button', { name: 'Stop generating' }).click()
-    await expect(page.getByText('Generation stopped.')).toBeVisible()
-  }
+    await expect(page.getByRole('button', { name: '[S1]' })).toBeVisible()
+    await expect(page.getByText('Search › Retrieval')).toBeVisible()
+    await assertNoSeriousA11yViolations(page)
 
-  // 5. Role & tenant isolation + Sign out
-  if (!LIVE_API) {
-    await page.getByLabel('Switch workspace').selectOption('tenant-viewer')
-    await expect(page.getByText('Viewer Reference Manual')).toBeVisible()
-    await expect(page.getByText('Engineering Notes')).toHaveCount(0)
-    await expect(page.getByText('Upload document')).toHaveCount(0)
-    await expect(page.getByRole('button', { name: 'Delete' })).toHaveCount(0)
-  }
+    // Test Stop generating cancellation in mocked mode
+    if (!LIVE_API) {
+      await page.getByRole('button', { name: 'New question' }).click()
+      await page.getByLabel('Question').fill('Cancel this stream')
+      await page.getByRole('button', { name: 'Ask' }).click()
+      await page.getByRole('button', { name: 'Stop generating' }).click()
+      await expect(page.getByText('Generation stopped.')).toBeVisible()
+    }
 
-  await page.getByRole('button', { name: 'Sign out' }).click()
-  await expect(page.getByRole('heading', { name: 'Sign in' })).toBeVisible()
-  await assertNoTokensInWebStorage(page)
-})
+    // 5. Role & tenant isolation + Sign out
+    if (!LIVE_API) {
+      await page.getByLabel('Switch workspace').selectOption('tenant-viewer')
+      await expect(page.getByText('Viewer Reference Manual')).toBeVisible()
+      await expect(page.getByText('Engineering Notes')).toHaveCount(0)
+      await expect(page.getByText('Upload document')).toHaveCount(0)
+      await expect(page.getByRole('button', { name: 'Delete' })).toHaveCount(0)
+    }
+
+    await page.getByRole('button', { name: 'Sign out' }).click()
+    await expect(page.getByRole('heading', { name: 'Sign in' })).toBeVisible()
+    await assertNoTokensInWebStorage(page)
+  })
