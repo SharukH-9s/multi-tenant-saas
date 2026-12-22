@@ -100,3 +100,22 @@ pub async fn revoke_family_of_token<'e>(
     .await?;
     Ok(())
 }
+
+/// Revokes the family identified by a refresh token, without requiring its owner.
+/// Returns the owning `user_id` when an active family was revoked, or `None` for
+/// unknown / already-revoked tokens so callers can log audit ids without revealing validity.
+pub async fn revoke_family_by_token_hash<'e>(
+    executor: impl PgExecutor<'e>,
+    token_hash: &[u8; 32],
+) -> Result<Option<Uuid>, AppError> {
+    let user_ids = sqlx::query_scalar::<_, Uuid>(
+        "UPDATE refresh_tokens SET revoked_at = now()
+          WHERE revoked_at IS NULL
+            AND family_id IN (SELECT family_id FROM refresh_tokens WHERE token_hash = $1)
+        RETURNING user_id",
+    )
+    .bind(&token_hash[..])
+    .fetch_all(executor)
+    .await?;
+    Ok(user_ids.into_iter().next())
+}

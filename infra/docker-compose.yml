@@ -1,4 +1,64 @@
 services:
+  # ---------------------------------------------------------------------------
+  # Optional Containerized App Stack (`docker compose --profile app up -d --build`)
+  # Keeps default `docker compose up -d` lightweight (Postgres + Redis + MinIO).
+  # ---------------------------------------------------------------------------
+  api:
+    profiles: ["app"]
+    build:
+      context: ..
+      dockerfile: apps/tenant-saas/Dockerfile
+    env_file:
+      - ../.env
+    environment:
+      DATABASE_URL: ${DOCKER_DATABASE_URL:-postgres://app_runtime:runtime_password@postgres:5432/tenant_saas}
+      REDIS_URL: ${DOCKER_REDIS_URL:-redis://redis:6379}
+      OBJECT_STORAGE_ENDPOINT: ${DOCKER_OBJECT_STORAGE_ENDPOINT:-http://minio:9000}
+      AUTH_RATE_LIMIT_TRUSTED_PROXY_HOPS: ${DOCKER_TRUSTED_PROXY_HOPS:-1}
+    ports:
+      - "${API_HOST_PORT:-8080}:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+
+  worker:
+    profiles: ["app"]
+    build:
+      context: ..
+      dockerfile: apps/tenant-saas/Dockerfile
+    env_file:
+      - ../.env
+    environment:
+      DATABASE_URL: ${DOCKER_DATABASE_URL:-postgres://app_runtime:runtime_password@postgres:5432/tenant_saas}
+      REDIS_URL: ${DOCKER_REDIS_URL:-redis://redis:6379}
+      OBJECT_STORAGE_ENDPOINT: ${DOCKER_OBJECT_STORAGE_ENDPOINT:-http://minio:9000}
+    entrypoint: ["./tenant-saas-worker"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+
+  web:
+    profiles: ["app"]
+    build:
+      context: ..
+      dockerfile: apps/web/Dockerfile
+    ports:
+      - "${WEB_HOST_PORT:-8081}:80"
+    depends_on:
+      - api
+
   postgres:
     image: pgvector/pgvector:0.8.0-pg16 # Pinned: Phase 5 needs pgvector iterative scans
     shm_size: 2gb # Lazy tmpfs ceiling (0 idle overhead); prevents /dev/shm exhaustion during parallel HNSW builds

@@ -117,6 +117,7 @@ Exposed on `POST /documents`, `GET /documents`, `GET /documents/{document_id}`.
   "mime_type": "application/pdf",
   "size_bytes": 1048576,
   "status": "pending",
+  "failure_code": null,
   "chunk_count": 0,
   "uploaded_by": "22222222-2222-2222-2222-222222222222",
   "created_at": "2026-11-13T00:00:00Z",

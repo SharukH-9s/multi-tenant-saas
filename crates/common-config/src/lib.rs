@@ -81,6 +81,8 @@ pub struct AuthConfig {
     pub jwt_audience: String,
     pub jwt_expiry_secs: u64,
     pub refresh_token_ttl_secs: u64,
+    pub cookie_secure: bool,
+    pub cookie_allowed_origin: Option<String>,
     pub argon2_memory_kib: u32,
     pub argon2_iterations: u32,
     pub argon2_parallelism: u32,
@@ -888,9 +890,10 @@ impl AppConfig {
             }
         }
 
+        let app_env = text("APP_ENV", "development");
         let config = AppConfig {
             app: AppSettings {
-                env: text("APP_ENV", "development"),
+                env: app_env.clone(),
                 host: text("APP_HOST", "0.0.0.0"),
                 port: number(&get_env, "APP_PORT", 8080)?,
                 rust_log: text("RUST_LOG", "info,tenant_saas=debug"),
@@ -946,6 +949,24 @@ impl AppConfig {
                 jwt_audience: text("JWT_AUDIENCE", "tenant-saas-api"),
                 jwt_expiry_secs: number(&get_env, "JWT_EXPIRY_SECS", 900)?,
                 refresh_token_ttl_secs: number(&get_env, "REFRESH_TOKEN_TTL_SECS", 1_209_600)?,
+                cookie_secure: match get_env("AUTH_COOKIE_SECURE")
+                    .filter(|value| !value.trim().is_empty())
+                {
+                    None => app_env == "production",
+                    Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                        "true" | "1" | "yes" => true,
+                        "false" | "0" | "no" => false,
+                        _ => {
+                            return Err(ConfigError::Validation(
+                                "AUTH_COOKIE_SECURE".into(),
+                                "must be a boolean ('true'/'false' or '1'/'0')".into(),
+                            ));
+                        }
+                    },
+                },
+                cookie_allowed_origin: get_env("AUTH_COOKIE_ALLOWED_ORIGIN")
+                    .map(|value| value.trim().to_owned())
+                    .filter(|value| !value.is_empty()),
                 argon2_memory_kib: number(&get_env, "ARGON2_MEMORY_KIB", 19_456)?,
                 argon2_iterations: number(&get_env, "ARGON2_ITERATIONS", 2)?,
                 argon2_parallelism: number(&get_env, "ARGON2_PARALLELISM", 1)?,
@@ -1302,6 +1323,15 @@ impl AppConfig {
                 "must not be empty".into(),
             ));
         }
+        if let Some(origin) = self.auth.cookie_allowed_origin.as_deref() {
+            if !is_valid_http_origin(origin) {
+                return Err(ConfigError::Validation(
+                    "auth.cookie_allowed_origin".into(),
+                    "must be a valid http:// or https:// origin with no path, query, or userinfo"
+                        .into(),
+                ));
+            }
+        }
         // --- storage ---
         match self.storage.backend.as_str() {
             "s3" | "local" | "memory" => {}
@@ -1347,6 +1377,43 @@ impl AppConfig {
         self.telemetry.validate()?;
         self.shutdown.validate()?;
         Ok(())
+    }
+}
+
+fn is_valid_http_origin(origin: &str) -> bool {
+    let Some((scheme, rest)) = origin.split_once("://") else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return false;
+    }
+    let authority = rest.strip_suffix('/').unwrap_or(rest);
+    if authority.is_empty()
+        || authority.contains(['/', '?', '#', '@'])
+        || authority
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        return false;
+    }
+    if let Some(ipv6_rest) = authority.strip_prefix('[') {
+        let Some((addr, port_part)) = ipv6_rest.split_once(']') else {
+            return false;
+        };
+        if addr.is_empty() {
+            return false;
+        }
+        return match port_part {
+            "" => true,
+            p => p
+                .strip_prefix(':')
+                .and_then(|port| port.parse::<u16>().ok())
+                .is_some_and(|port| port > 0),
+        };
+    }
+    match authority.split_once(':') {
+        None => true,
+        Some((host, port)) => !host.is_empty() && port.parse::<u16>().is_ok_and(|value| value > 0),
     }
 }
 
@@ -1400,6 +1467,8 @@ mod tests {
         assert_eq!(cfg.auth.jwt_issuer, "tenant-saas");
         assert_eq!(cfg.auth.jwt_audience, "tenant-saas-api");
         assert_eq!(cfg.auth.refresh_token_ttl_secs, 1_209_600);
+        assert!(!cfg.auth.cookie_secure);
+        assert_eq!(cfg.auth.cookie_allowed_origin, None);
         assert_eq!(cfg.auth.argon2_memory_kib, 19_456);
         assert_eq!(cfg.auth.argon2_iterations, 2);
         assert_eq!(cfg.auth.argon2_parallelism, 1);
@@ -1464,13 +1533,80 @@ mod tests {
         let mut env = mock_env();
         env.insert("APP_PORT", "9090");
         env.insert("APP_ENV", "production");
+        env.insert("AUTH_COOKIE_ALLOWED_ORIGIN", "https://app.example.com");
         env.insert("DATABASE_MAX_CONNECTIONS", "25");
 
         let cfg = load(&env).unwrap();
 
         assert_eq!(cfg.app.port, 9090);
         assert_eq!(cfg.app.env, "production");
+        assert!(cfg.auth.cookie_secure);
+        assert_eq!(
+            cfg.auth.cookie_allowed_origin.as_deref(),
+            Some("https://app.example.com")
+        );
         assert_eq!(cfg.database.max_connections, 25);
+    }
+
+    #[test]
+    fn auth_cookie_secure_can_be_overridden_in_production() {
+        let mut env = mock_env();
+        env.insert("APP_ENV", "production");
+        env.insert("AUTH_COOKIE_SECURE", "false");
+
+        assert!(!load(&env).unwrap().auth.cookie_secure);
+
+        env.insert("AUTH_COOKIE_SECURE", "FALSE");
+        assert!(!load(&env).unwrap().auth.cookie_secure);
+
+        env.insert("AUTH_COOKIE_SECURE", "   ");
+        assert!(load(&env).unwrap().auth.cookie_secure);
+    }
+
+    #[test]
+    fn auth_cookie_config_rejects_invalid_values() {
+        let mut env = mock_env();
+        env.insert("AUTH_COOKIE_SECURE", "maybe");
+        assert!(
+            matches!(load(&env), Err(ConfigError::Validation(f, _)) if f == "AUTH_COOKIE_SECURE")
+        );
+
+        let mut env = mock_env();
+        env.insert("AUTH_COOKIE_ALLOWED_ORIGIN", "   ");
+        assert_eq!(load(&env).unwrap().auth.cookie_allowed_origin, None);
+
+        for invalid in [
+            "app.example.com",
+            "ftp://app.example.com",
+            "https://user@app.example.com",
+            "https://app.example.com/path",
+            "https://app.example.com?a=1",
+            "https://app.example.com#frag",
+            "https://",
+            "https://app.example.com:0",
+            "https://app.example.com:notaport",
+        ] {
+            let mut env = mock_env();
+            env.insert("AUTH_COOKIE_ALLOWED_ORIGIN", invalid);
+            assert!(
+                matches!(load(&env), Err(ConfigError::Validation(f, _)) if f == "auth.cookie_allowed_origin"),
+                "expected {invalid:?} to fail validation"
+            );
+        }
+
+        for valid in [
+            "https://app.example.com",
+            "https://app.example.com/",
+            "http://localhost:5173",
+            "http://[::1]:5173",
+        ] {
+            let mut env = mock_env();
+            env.insert("AUTH_COOKIE_ALLOWED_ORIGIN", valid);
+            assert_eq!(
+                load(&env).unwrap().auth.cookie_allowed_origin.as_deref(),
+                Some(valid)
+            );
+        }
     }
 
     #[test]

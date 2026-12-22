@@ -700,6 +700,8 @@ mod tests {
             jwt_audience: "test".into(),
             jwt_expiry_secs: 900,
             refresh_token_ttl_secs: 1000,
+            cookie_secure: false,
+            cookie_allowed_origin: None,
             argon2_memory_kib: 19456,
             argon2_iterations: 2,
             argon2_parallelism: 1,

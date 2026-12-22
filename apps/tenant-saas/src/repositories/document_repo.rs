@@ -40,6 +40,31 @@ pub struct DocumentRow {
     pub deleted_at: Option<DateTime<Utc>>,
 }
 
+#[cfg(test)]
+impl DocumentRow {
+    pub(crate) fn test_stub(status: &str, failure_code: Option<&str>) -> Self {
+        let now = Utc::now();
+        Self {
+            id: Uuid::new_v4(),
+            tenant_id: Uuid::new_v4(),
+            uploaded_by: None,
+            title: "document".into(),
+            original_filename: "document.txt".into(),
+            content_hash: "hash".into(),
+            object_key: "object".into(),
+            mime_type: "text/plain".into(),
+            size_bytes: 1,
+            status: status.into(),
+            failure_code: failure_code.map(str::to_owned),
+            failure_detail: None,
+            chunk_count: 0,
+            created_at: now,
+            updated_at: now,
+            deleted_at: None,
+        }
+    }
+}
+
 /// Input to [`insert_pending`].
 pub struct NewDocument {
     pub id: Uuid,

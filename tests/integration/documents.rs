@@ -508,6 +508,23 @@ async fn list_documents_pagination_and_deleted_hidden() {
     assert_eq!(s3, StatusCode::ACCEPTED);
     let id3: Uuid = b3["id"].as_str().unwrap().parse().unwrap();
 
+    let mut tx = app.owner_scoped_tx(tenant_id, session.user_id).await;
+    sqlx::query("UPDATE documents SET status = $2, failure_code = $3 WHERE id = $1")
+        .bind(id1)
+        .bind("failed")
+        .bind("PARSE_FAILED")
+        .execute(&mut *tx)
+        .await
+        .expect("mark one document failed");
+    sqlx::query("UPDATE documents SET status = $2, failure_code = $3 WHERE id = $1")
+        .bind(id2)
+        .bind("retry_scheduled")
+        .bind("DOCUMENT_EMPTY")
+        .execute(&mut *tx)
+        .await
+        .expect("mark one document for retry");
+    tx.commit().await.expect("commit document statuses");
+
     // List all: newest first -> doc3, doc2, doc1
     let (status, list) = app
         .request(
@@ -523,6 +540,20 @@ async fn list_documents_pagination_and_deleted_hidden() {
     assert_eq!(items[0]["id"], id3.to_string());
     assert_eq!(items[1]["id"], id2.to_string());
     assert_eq!(items[2]["id"], id1.to_string());
+    assert!(items[0]["failure_code"].is_null());
+    assert_eq!(items[1]["failure_code"], "DOCUMENT_EMPTY");
+    assert_eq!(items[2]["failure_code"], "PARSE_FAILED");
+
+    let (status, fetched) = app
+        .request(
+            Method::GET,
+            &format!("/api/v1/tenants/{tenant_id}/documents/{id1}"),
+            None,
+            Some(&session.access_token),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(fetched["failure_code"], "PARSE_FAILED");
 
     // Keyset pagination: limit = 2
     let (status, page1) = app
