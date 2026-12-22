@@ -127,6 +127,7 @@ pub enum FailureCode {
     StorageUnavailable,
     EmbeddingUnavailable,
     DatabaseUnavailable,
+    ParserUnavailable,
     ParseTimeout,
     AttemptsExhausted,
     QuotaExceeded,
@@ -134,7 +135,7 @@ pub enum FailureCode {
 }
 
 impl FailureCode {
-    pub const ALL: [FailureCode; 15] = [
+    pub const ALL: [FailureCode; 16] = [
         Self::ParseFailed,
         Self::DocumentEmpty,
         Self::DocumentTooLarge,
@@ -146,6 +147,7 @@ impl FailureCode {
         Self::StorageUnavailable,
         Self::EmbeddingUnavailable,
         Self::DatabaseUnavailable,
+        Self::ParserUnavailable,
         Self::ParseTimeout,
         Self::AttemptsExhausted,
         Self::QuotaExceeded,
@@ -165,6 +167,7 @@ impl FailureCode {
             Self::StorageUnavailable => "STORAGE_UNAVAILABLE",
             Self::EmbeddingUnavailable => "EMBEDDING_UNAVAILABLE",
             Self::DatabaseUnavailable => "DATABASE_UNAVAILABLE",
+            Self::ParserUnavailable => "PARSER_UNAVAILABLE",
             Self::ParseTimeout => "PARSE_TIMEOUT",
             Self::AttemptsExhausted => "ATTEMPTS_EXHAUSTED",
             Self::QuotaExceeded => "QUOTA_EXCEEDED",
@@ -177,6 +180,7 @@ impl FailureCode {
             Self::StorageUnavailable
             | Self::EmbeddingUnavailable
             | Self::DatabaseUnavailable
+            | Self::ParserUnavailable
             | Self::ParseTimeout
             | Self::Internal => FailureKind::Transient,
             Self::ParseFailed
@@ -321,6 +325,10 @@ mod tests {
         );
         assert_eq!(FailureCode::QuotaExceeded.kind(), FailureKind::Permanent);
         assert_eq!(FailureCode::ParseTimeout.kind(), FailureKind::Transient);
+        assert_eq!(
+            FailureCode::ParserUnavailable.kind(),
+            FailureKind::Transient
+        );
         assert_eq!(
             FailureCode::EmbeddingUnavailable.kind(),
             FailureKind::Transient

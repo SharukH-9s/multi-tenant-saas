@@ -94,7 +94,7 @@ pub struct AuthConfig {
     pub trusted_proxy_hops: u8,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq)]
 pub struct IngestionConfig {
     pub stream: String,
     pub group: String,
@@ -110,6 +110,28 @@ pub struct IngestionConfig {
     pub parse_timeout_secs: u64,
     pub max_pdf_pages: u32,
     pub max_extracted_chars: usize,
+    pub pdf_parser: String,
+    pub docling_base_url: String,
+    pub docling_timeout_secs: u64,
+    pub docling_do_ocr: bool,
+    pub docling_force_ocr: bool,
+    pub docling_table_mode: String,
+    pub docling_do_picture_classification: bool,
+    pub docling_images_scale: f64,
+    pub docling_max_concurrency: usize,
+    pub docling_fallback_to_builtin: bool,
+    pub vision_provider: String,
+    pub vision_model: Option<String>,
+    pub vision_api_key: Option<String>,
+    pub vision_base_url: Option<String>,
+    pub vision_api_version: Option<String>,
+    pub vision_timeout_secs: u64,
+    pub vision_max_output_tokens: u32,
+    pub vision_max_figures_per_doc: usize,
+    pub vision_max_image_bytes: usize,
+    pub vision_concurrency: usize,
+    pub vision_detail: String,
+    pub vision_fail_open: bool,
     pub chunk_target_tokens: usize,
     pub chunk_overlap_tokens: usize,
     pub max_chunks_per_doc: usize,
@@ -121,6 +143,75 @@ pub struct IngestionConfig {
     pub embedding_api_key: Option<String>,
     pub embedding_base_url: Option<String>,
     pub embedding_api_version: Option<String>,
+}
+
+impl fmt::Debug for IngestionConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IngestionConfig")
+            .field("stream", &self.stream)
+            .field("group", &self.group)
+            .field("outbox_poll_ms", &self.outbox_poll_ms)
+            .field("outbox_batch", &self.outbox_batch)
+            .field("outbox_claim_secs", &self.outbox_claim_secs)
+            .field("worker_concurrency", &self.worker_concurrency)
+            .field("job_lease_secs", &self.job_lease_secs)
+            .field("job_max_attempts", &self.job_max_attempts)
+            .field("retry_base_secs", &self.retry_base_secs)
+            .field("retry_max_secs", &self.retry_max_secs)
+            .field("sweep_interval_secs", &self.sweep_interval_secs)
+            .field("parse_timeout_secs", &self.parse_timeout_secs)
+            .field("max_pdf_pages", &self.max_pdf_pages)
+            .field("max_extracted_chars", &self.max_extracted_chars)
+            .field("pdf_parser", &self.pdf_parser)
+            .field("docling_base_url", &self.docling_base_url)
+            .field("docling_timeout_secs", &self.docling_timeout_secs)
+            .field("docling_do_ocr", &self.docling_do_ocr)
+            .field("docling_force_ocr", &self.docling_force_ocr)
+            .field("docling_table_mode", &self.docling_table_mode)
+            .field(
+                "docling_do_picture_classification",
+                &self.docling_do_picture_classification,
+            )
+            .field("docling_images_scale", &self.docling_images_scale)
+            .field("docling_max_concurrency", &self.docling_max_concurrency)
+            .field(
+                "docling_fallback_to_builtin",
+                &self.docling_fallback_to_builtin,
+            )
+            .field("vision_provider", &self.vision_provider)
+            .field("vision_model", &self.vision_model)
+            .field(
+                "vision_api_key",
+                &self.vision_api_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("vision_base_url", &self.vision_base_url)
+            .field("vision_api_version", &self.vision_api_version)
+            .field("vision_timeout_secs", &self.vision_timeout_secs)
+            .field("vision_max_output_tokens", &self.vision_max_output_tokens)
+            .field(
+                "vision_max_figures_per_doc",
+                &self.vision_max_figures_per_doc,
+            )
+            .field("vision_max_image_bytes", &self.vision_max_image_bytes)
+            .field("vision_concurrency", &self.vision_concurrency)
+            .field("vision_detail", &self.vision_detail)
+            .field("vision_fail_open", &self.vision_fail_open)
+            .field("chunk_target_tokens", &self.chunk_target_tokens)
+            .field("chunk_overlap_tokens", &self.chunk_overlap_tokens)
+            .field("max_chunks_per_doc", &self.max_chunks_per_doc)
+            .field("embedding_provider", &self.embedding_provider)
+            .field("embedding_model", &self.embedding_model)
+            .field("embedding_dim", &self.embedding_dim)
+            .field("embedding_batch", &self.embedding_batch)
+            .field("embedding_timeout_secs", &self.embedding_timeout_secs)
+            .field(
+                "embedding_api_key",
+                &self.embedding_api_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("embedding_base_url", &self.embedding_base_url)
+            .field("embedding_api_version", &self.embedding_api_version)
+            .finish()
+    }
 }
 
 impl Default for IngestionConfig {
@@ -140,6 +231,28 @@ impl Default for IngestionConfig {
             parse_timeout_secs: 60,
             max_pdf_pages: 500,
             max_extracted_chars: 5_000_000,
+            pdf_parser: "builtin".into(),
+            docling_base_url: "http://127.0.0.1:5001".into(),
+            docling_timeout_secs: 180,
+            docling_do_ocr: true,
+            docling_force_ocr: false,
+            docling_table_mode: "accurate".into(),
+            docling_do_picture_classification: false,
+            docling_images_scale: 2.0,
+            docling_max_concurrency: 2,
+            docling_fallback_to_builtin: false,
+            vision_provider: "disabled".into(),
+            vision_model: None,
+            vision_api_key: None,
+            vision_base_url: None,
+            vision_api_version: None,
+            vision_timeout_secs: 45,
+            vision_max_output_tokens: 400,
+            vision_max_figures_per_doc: 15,
+            vision_max_image_bytes: 4_194_304,
+            vision_concurrency: 3,
+            vision_detail: "auto".into(),
+            vision_fail_open: true,
             chunk_target_tokens: 500,
             chunk_overlap_tokens: 75,
             max_chunks_per_doc: 2000,
@@ -272,6 +385,96 @@ impl IngestionConfig {
         if self.embedding_timeout_secs == 0 {
             return Err(ConfigError::Validation(
                 "ingestion.embedding_timeout_secs".into(),
+                "must be greater than 0".into(),
+            ));
+        }
+        match self.pdf_parser.as_str() {
+            "builtin" | "docling" => {}
+            other => {
+                return Err(ConfigError::Validation(
+                    "ingestion.pdf_parser".into(),
+                    format!("must be 'builtin' or 'docling'; got '{other}'"),
+                ));
+            }
+        }
+        match self.docling_table_mode.as_str() {
+            "fast" | "accurate" => {}
+            other => {
+                return Err(ConfigError::Validation(
+                    "ingestion.docling_table_mode".into(),
+                    format!("must be 'fast' or 'accurate'; got '{other}'"),
+                ));
+            }
+        }
+        if self.docling_timeout_secs == 0 {
+            return Err(ConfigError::Validation(
+                "ingestion.docling_timeout_secs".into(),
+                "must be greater than 0".into(),
+            ));
+        }
+        if self.docling_max_concurrency == 0 {
+            return Err(ConfigError::Validation(
+                "ingestion.docling_max_concurrency".into(),
+                "must be greater than 0".into(),
+            ));
+        }
+        if !self.docling_images_scale.is_finite() || self.docling_images_scale <= 0.0 {
+            return Err(ConfigError::Validation(
+                "ingestion.docling_images_scale".into(),
+                "must be a positive finite number".into(),
+            ));
+        }
+        if self.pdf_parser == "docling" && !is_valid_http_base_url(&self.docling_base_url) {
+            return Err(ConfigError::Validation(
+                "ingestion.docling_base_url".into(),
+                "must be a valid http:// or https:// URL when PDF_PARSER=docling".into(),
+            ));
+        }
+        match self.vision_provider.as_str() {
+            "disabled" | "openai" | "fake" => {}
+            other => {
+                return Err(ConfigError::Validation(
+                    "ingestion.vision_provider".into(),
+                    format!("must be 'disabled', 'openai', or 'fake'; got '{other}'"),
+                ));
+            }
+        }
+        match self.vision_detail.as_str() {
+            "auto" | "low" | "high" => {}
+            other => {
+                return Err(ConfigError::Validation(
+                    "ingestion.vision_detail".into(),
+                    format!("must be 'auto', 'low', or 'high'; got '{other}'"),
+                ));
+            }
+        }
+        if self.vision_timeout_secs == 0 {
+            return Err(ConfigError::Validation(
+                "ingestion.vision_timeout_secs".into(),
+                "must be greater than 0".into(),
+            ));
+        }
+        if self.vision_max_output_tokens == 0 {
+            return Err(ConfigError::Validation(
+                "ingestion.vision_max_output_tokens".into(),
+                "must be greater than 0".into(),
+            ));
+        }
+        if self.vision_max_figures_per_doc == 0 {
+            return Err(ConfigError::Validation(
+                "ingestion.vision_max_figures_per_doc".into(),
+                "must be greater than 0".into(),
+            ));
+        }
+        if self.vision_max_image_bytes == 0 {
+            return Err(ConfigError::Validation(
+                "ingestion.vision_max_image_bytes".into(),
+                "must be greater than 0".into(),
+            ));
+        }
+        if self.vision_concurrency == 0 {
+            return Err(ConfigError::Validation(
+                "ingestion.vision_concurrency".into(),
                 "must be greater than 0".into(),
             ));
         }
@@ -889,6 +1092,23 @@ impl AppConfig {
                 }),
             }
         }
+        fn boolean(
+            get_env: &impl Fn(&str) -> Option<String>,
+            key: &str,
+            default: bool,
+        ) -> Result<bool, ConfigError> {
+            match get_env(key).filter(|v| !v.trim().is_empty()) {
+                None => Ok(default),
+                Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                    "true" | "1" | "yes" => Ok(true),
+                    "false" | "0" | "no" => Ok(false),
+                    _ => Err(ConfigError::Validation(
+                        key.into(),
+                        "must be a boolean ('true'/'false' or '1'/'0')".into(),
+                    )),
+                },
+            }
+        }
 
         let app_env = text("APP_ENV", "development");
         let config = AppConfig {
@@ -991,6 +1211,40 @@ impl AppConfig {
                 parse_timeout_secs: number(&get_env, "PARSE_TIMEOUT_SECS", 60u64)?,
                 max_pdf_pages: number(&get_env, "MAX_PDF_PAGES", 500u32)?,
                 max_extracted_chars: number(&get_env, "MAX_EXTRACTED_CHARS", 5_000_000usize)?,
+                pdf_parser: text("PDF_PARSER", "builtin"),
+                docling_base_url: text("DOCLING_BASE_URL", "http://127.0.0.1:5001"),
+                docling_timeout_secs: number(&get_env, "DOCLING_TIMEOUT_SECS", 180u64)?,
+                docling_do_ocr: boolean(&get_env, "DOCLING_DO_OCR", true)?,
+                docling_force_ocr: boolean(&get_env, "DOCLING_FORCE_OCR", false)?,
+                docling_table_mode: text("DOCLING_TABLE_MODE", "accurate"),
+                docling_do_picture_classification: boolean(
+                    &get_env,
+                    "DOCLING_DO_PICTURE_CLASSIFICATION",
+                    false,
+                )?,
+                docling_images_scale: number(&get_env, "DOCLING_IMAGES_SCALE", 2.0f64)?,
+                docling_max_concurrency: number(&get_env, "DOCLING_MAX_CONCURRENCY", 2usize)?,
+                docling_fallback_to_builtin: boolean(
+                    &get_env,
+                    "DOCLING_FALLBACK_TO_BUILTIN",
+                    false,
+                )?,
+                vision_provider: text("VISION_PROVIDER", "disabled"),
+                vision_model: get_env("VISION_MODEL").filter(|s| !s.trim().is_empty()),
+                vision_api_key: get_env("VISION_API_KEY").filter(|s| !s.trim().is_empty()),
+                vision_base_url: get_env("VISION_BASE_URL").filter(|s| !s.trim().is_empty()),
+                vision_api_version: get_env("VISION_API_VERSION").filter(|s| !s.trim().is_empty()),
+                vision_timeout_secs: number(&get_env, "VISION_TIMEOUT_SECS", 45u64)?,
+                vision_max_output_tokens: number(&get_env, "VISION_MAX_OUTPUT_TOKENS", 400u32)?,
+                vision_max_figures_per_doc: number(
+                    &get_env,
+                    "VISION_MAX_FIGURES_PER_DOC",
+                    15usize,
+                )?,
+                vision_max_image_bytes: number(&get_env, "VISION_MAX_IMAGE_BYTES", 4_194_304usize)?,
+                vision_concurrency: number(&get_env, "VISION_CONCURRENCY", 3usize)?,
+                vision_detail: text("VISION_DETAIL", "auto"),
+                vision_fail_open: boolean(&get_env, "VISION_FAIL_OPEN", true)?,
                 chunk_target_tokens: {
                     let key = if get_env("CHUNK_TARGET_TOKENS").is_some() {
                         "CHUNK_TARGET_TOKENS"
@@ -1369,6 +1623,28 @@ impl AppConfig {
             ));
         }
         self.ingestion.validate()?;
+        if self.app.env == "production" && self.ingestion.vision_provider == "fake" {
+            return Err(ConfigError::Validation(
+                "ingestion.vision_provider".into(),
+                "VISION_PROVIDER=fake is not allowed when APP_ENV=production".into(),
+            ));
+        }
+        if self.ingestion.vision_provider == "openai" {
+            let effective_key = self
+                .ingestion
+                .vision_api_key
+                .as_deref()
+                .or(self.rag.api_key.as_deref())
+                .map(str::trim)
+                .unwrap_or("");
+            if effective_key.is_empty() {
+                return Err(ConfigError::Validation(
+                    "ingestion.vision_api_key".into(),
+                    "VISION_API_KEY (or LLM_API_KEY) is required when VISION_PROVIDER=openai"
+                        .into(),
+                ));
+            }
+        }
         self.search.validate()?;
         self.rag.validate(self.search.max_limit)?;
         self.rate_limit.validate()?;
@@ -1377,6 +1653,47 @@ impl AppConfig {
         self.telemetry.validate()?;
         self.shutdown.validate()?;
         Ok(())
+    }
+}
+
+fn is_valid_http_base_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return false;
+    }
+    if rest.is_empty()
+        || rest.contains(['?', '#', '@'])
+        || rest
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        return false;
+    }
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.is_empty() {
+        return false;
+    }
+    if let Some(ipv6_rest) = authority.strip_prefix('[') {
+        let Some((addr, port_part)) = ipv6_rest.split_once(']') else {
+            return false;
+        };
+        if addr.is_empty() {
+            return false;
+        }
+        return match port_part {
+            "" => true,
+            p => p
+                .strip_prefix(':')
+                .and_then(|port| port.parse::<u16>().ok())
+                .is_some_and(|port| port > 0),
+        };
+    }
+    match authority.split_once(':') {
+        None => true,
+        Some((host, port)) => !host.is_empty() && port.parse::<u16>().is_ok_and(|value| value > 0),
     }
 }
 
@@ -2177,5 +2494,92 @@ mod tests {
         assert!(
             matches!(load(&env), Err(ConfigError::Validation(f, _)) if f == "telemetry.worker_metrics_port")
         );
+    }
+
+    #[test]
+    fn docling_and_vision_config_validation() {
+        let cfg = load(&mock_env()).unwrap();
+        assert_eq!(cfg.ingestion.pdf_parser, "builtin");
+        assert_eq!(cfg.ingestion.docling_base_url, "http://127.0.0.1:5001");
+        assert_eq!(cfg.ingestion.docling_table_mode, "accurate");
+        assert_eq!(cfg.ingestion.docling_max_concurrency, 2);
+        assert_eq!(cfg.ingestion.vision_provider, "disabled");
+        assert!(cfg.ingestion.vision_fail_open);
+
+        // Valid docling config
+        let mut env = mock_env();
+        env.insert("PDF_PARSER", "docling");
+        env.insert("DOCLING_BASE_URL", "http://docling:5001");
+        env.insert("DOCLING_TABLE_MODE", "fast");
+        env.insert("DOCLING_DO_OCR", "false");
+        env.insert("DOCLING_MAX_CONCURRENCY", "4");
+        let cfg = load(&env).unwrap();
+        assert_eq!(cfg.ingestion.pdf_parser, "docling");
+        assert_eq!(cfg.ingestion.docling_table_mode, "fast");
+        assert!(!cfg.ingestion.docling_do_ocr);
+        assert_eq!(cfg.ingestion.docling_max_concurrency, 4);
+
+        // Invalid pdf_parser
+        let mut bad = mock_env();
+        bad.insert("PDF_PARSER", "tesseract");
+        assert!(
+            matches!(load(&bad), Err(ConfigError::Validation(f, _)) if f == "ingestion.pdf_parser")
+        );
+
+        // Invalid docling URL when PDF_PARSER=docling
+        let mut bad = mock_env();
+        bad.insert("PDF_PARSER", "docling");
+        bad.insert("DOCLING_BASE_URL", "ftp://docling:5001");
+        assert!(
+            matches!(load(&bad), Err(ConfigError::Validation(f, _)) if f == "ingestion.docling_base_url")
+        );
+
+        // Invalid table mode
+        let mut bad = mock_env();
+        bad.insert("DOCLING_TABLE_MODE", "turbo");
+        assert!(
+            matches!(load(&bad), Err(ConfigError::Validation(f, _)) if f == "ingestion.docling_table_mode")
+        );
+
+        // Zero docling concurrency / timeout
+        let mut bad = mock_env();
+        bad.insert("DOCLING_MAX_CONCURRENCY", "0");
+        assert!(
+            matches!(load(&bad), Err(ConfigError::Validation(f, _)) if f == "ingestion.docling_max_concurrency")
+        );
+
+        // VISION_PROVIDER=fake rejected in production
+        let mut bad = mock_env();
+        bad.insert("APP_ENV", "production");
+        bad.insert("VISION_PROVIDER", "fake");
+        assert!(
+            matches!(load(&bad), Err(ConfigError::Validation(f, _)) if f == "ingestion.vision_provider")
+        );
+
+        // VISION_PROVIDER=fake allowed in development
+        let mut dev_fake = mock_env();
+        dev_fake.insert("VISION_PROVIDER", "fake");
+        assert!(load(&dev_fake).is_ok());
+
+        // VISION_PROVIDER=openai requires VISION_API_KEY or LLM_API_KEY
+        let mut bad = mock_env();
+        bad.insert("VISION_PROVIDER", "openai");
+        assert!(
+            matches!(load(&bad), Err(ConfigError::Validation(f, _)) if f == "ingestion.vision_api_key")
+        );
+
+        // Falls back to LLM_API_KEY when VISION_API_KEY is unset
+        let mut fallback = mock_env();
+        fallback.insert("VISION_PROVIDER", "openai");
+        fallback.insert("LLM_API_KEY", "sk-shared-key");
+        assert!(load(&fallback).is_ok());
+
+        // Debug redacts vision_api_key
+        let mut red = mock_env();
+        red.insert("VISION_PROVIDER", "openai");
+        red.insert("VISION_API_KEY", "sk-secret-vision-key");
+        let debug = format!("{:?}", load(&red).unwrap().ingestion);
+        assert!(debug.contains("[REDACTED]"), "{debug}");
+        assert!(!debug.contains("sk-secret-vision-key"), "{debug}");
     }
 }

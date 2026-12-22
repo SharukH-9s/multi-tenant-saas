@@ -48,6 +48,13 @@ pub fn refresh_live_gauges(state: &AppState) {
             0.0
         },
     );
+    metrics::gauge!("circuit_breaker_open", "dependency" => "docling").set(
+        if state.docling_breaker.is_open_snapshot() {
+            1.0
+        } else {
+            0.0
+        },
+    );
 }
 
 /// Renders the Prometheus metrics text exposition format.

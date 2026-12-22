@@ -38,6 +38,7 @@ services:
       DATABASE_URL: ${DOCKER_DATABASE_URL:-postgres://app_runtime:runtime_password@postgres:5432/tenant_saas}
       REDIS_URL: ${DOCKER_REDIS_URL:-redis://redis:6379}
       OBJECT_STORAGE_ENDPOINT: ${DOCKER_OBJECT_STORAGE_ENDPOINT:-http://minio:9000}
+      DOCLING_BASE_URL: ${DOCKER_DOCLING_BASE_URL:-http://docling:5001}
     entrypoint: ["./tenant-saas-worker"]
     depends_on:
       postgres:
@@ -48,6 +49,8 @@ services:
         condition: service_healthy
       minio-init:
         condition: service_completed_successfully
+      docling:
+        condition: service_healthy
 
   web:
     profiles: ["app"]
@@ -124,6 +127,35 @@ services:
       "
     restart: "no"
 
+  # Hardened layout-aware PDF parser sidecar (loopback-only on host)
+  docling:
+    # Pinned release tag (never :latest)
+    image: ${DOCLING_IMAGE:-ghcr.io/docling-project/docling-serve-cpu:v1.43.0}
+    ports:
+      - "127.0.0.1:${DOCLING_HOST_PORT:-5001}:5001"
+    environment:
+      DOCLING_SERVE_ENABLE_UI: "false"
+      DOCLING_SERVE_MAX_SYNC_WAIT: "300"
+      DOCLING_SERVE_MAX_NUM_PAGES: "500"
+      DOCLING_SERVE_MAX_FILE_SIZE: "20971520"
+      OMP_NUM_THREADS: "4"
+    mem_limit: 4g
+    cpus: "4"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=512m
+    volumes:
+      - docling_cache:/opt/app-root/src/.cache
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:5001/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 90s
+
   # ---------------------------------------------------------------------------
   # Optional Phase 7 Observability Stack (`docker compose --profile observability up -d`)
   # Default `docker compose up` remains lightweight (Postgres + Redis + MinIO only).
@@ -176,5 +208,6 @@ volumes:
   postgres_data:
   redis_data:
   minio_data:
+  docling_cache:
   prometheus_data:
   grafana_data:

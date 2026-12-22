@@ -21,6 +21,7 @@ use sqlx::Row;
 use tenant_saas::{
     ai::{EmbeddingError, EmbeddingProvider},
     domain::ingestion::FailureCode,
+    ingestion::pdf_parser::{DoclingConfig, DoclingPdfParser},
     repositories::ingestion_repo,
     services::ingestion_service::{self, IngestionDeps, ProcessOutcome},
 };
@@ -1212,4 +1213,241 @@ async fn ingestion_meters_usage_enforces_ai_quota_and_matches_pdf_ligatures() {
         )
         .await;
     assert_eq!(s_retry, StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
+async fn docling_parser_persists_table_provenance_trips_breaker_and_supports_fallback() {
+    let Some(app) = TestApp::spawn().await else {
+        return;
+    };
+    let owner = app.create_session().await;
+    let tenant_id = app.seed_membership(owner.user_id, "owner", "active").await;
+
+    // Spin up a local mock docling-serve endpoint controlled by an atomic mode flag:
+    // 0 = return DoclingDocument JSON with a complex table, 1 = return HTTP 503.
+    let mode = Arc::new(AtomicUsize::new(0));
+    let hits = Arc::new(AtomicUsize::new(0));
+    let mode_h = mode.clone();
+    let hits_h = hits.clone();
+    let mock_router = axum::Router::new().route(
+        "/v1/convert/file",
+        axum::routing::post(move || {
+            let mode = mode_h.clone();
+            let hits = hits_h.clone();
+            async move {
+                use axum::response::IntoResponse as _;
+                hits.fetch_add(1, Ordering::SeqCst);
+                if mode.load(Ordering::SeqCst) == 1 {
+                    return (StatusCode::SERVICE_UNAVAILABLE, "docling overloaded")
+                        .into_response();
+                }
+                axum::Json(serde_json::json!({
+                    "status": "success",
+                    "errors": [],
+                    "document": {
+                        "schema_name": "DoclingDocument",
+                        "version": "1.13.0",
+                        "json_content": {
+                            "schema_name": "DoclingDocument",
+                            "version": "1.13.0",
+                            "body": {
+                                "children": [
+                                    { "$ref": "#/texts/0" },
+                                    { "$ref": "#/tables/0" }
+                                ]
+                            },
+                            "texts": [
+                                { "label": "section_header", "level": 2, "text": "2. Latency SLA", "prov": [{ "page_no": 2 }] },
+                                { "label": "caption", "text": "Table 1: Regional Latency Targets", "prov": [{ "page_no": 2 }] }
+                            ],
+                            "tables": [
+                                {
+                                    "captions": [{ "$ref": "#/texts/1" }],
+                                    "prov": [{ "page_no": 2, "bbox": { "l": 72.0, "t": 620.0, "r": 500.0, "b": 420.0, "coord_origin": "BOTTOMLEFT" } }],
+                                    "data": {
+                                        "num_rows": 2,
+                                        "num_cols": 2,
+                                        "table_cells": [
+                                            { "text": "Region", "start_row_offset_idx": 0, "end_row_offset_idx": 1, "start_col_offset_idx": 0, "end_col_offset_idx": 1, "column_header": true },
+                                            { "text": "P99 Target", "start_row_offset_idx": 0, "end_row_offset_idx": 1, "start_col_offset_idx": 1, "end_col_offset_idx": 2, "column_header": true },
+                                            { "text": "eu-central-1", "start_row_offset_idx": 1, "end_row_offset_idx": 2, "start_col_offset_idx": 0, "end_col_offset_idx": 1 },
+                                            { "text": "42ms", "start_row_offset_idx": 1, "end_row_offset_idx": 2, "start_col_offset_idx": 1, "end_col_offset_idx": 2 }
+                                        ]
+                                    }
+                                }
+                            ]
+                        }
+                    }
+                }))
+                .into_response()
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        axum::serve(listener, mock_router).await.unwrap();
+    });
+
+    let docling = Arc::new(
+        DoclingPdfParser::new(DoclingConfig {
+            base_url,
+            timeout: Duration::from_secs(5),
+            do_ocr: true,
+            force_ocr: false,
+            table_mode: "accurate".into(),
+            include_images: false,
+            do_picture_classification: false,
+            images_scale: 2.0,
+        })
+        .unwrap(),
+    );
+
+    let state = app.state.clone().with_pdf_parser(docling.clone());
+    let deps = IngestionDeps::new(state.clone(), "docling-worker".into());
+
+    let unique_pdf = |tag: &str| {
+        let mut bytes = FIXTURE_TWO_PAGES_PDF.to_vec();
+        bytes.extend_from_slice(format!("\n% {tag}\n").as_bytes());
+        bytes
+    };
+
+    // 1. Happy path: Docling table provenance & p4-v3 stored in document_chunks.metadata.
+    let (s, b) = app
+        .upload_file(
+            tenant_id,
+            &owner.access_token,
+            "sla.pdf",
+            &unique_pdf("sla"),
+            Some("SLA Table Doc"),
+        )
+        .await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{b}");
+    let doc_id: Uuid = b["id"].as_str().unwrap().parse().unwrap();
+    let (job_id,): (Uuid,) =
+        sqlx::query_as("SELECT id FROM ingestion_jobs WHERE tenant_id = $1 AND document_id = $2")
+            .bind(tenant_id)
+            .bind(doc_id)
+            .fetch_one(app.owner())
+            .await
+            .unwrap();
+
+    let outcome =
+        ingestion_service::process(&deps, &IngestionEvent::new(job_id, tenant_id, doc_id)).await;
+    assert!(matches!(outcome, ProcessOutcome::Succeeded { chunks: 1 }));
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    let (content, version, meta): (String, String, serde_json::Value) = sqlx::query_as(
+        "SELECT content, embedding_version, metadata \
+           FROM document_chunks WHERE document_id = $1",
+    )
+    .bind(doc_id)
+    .fetch_one(app.owner())
+    .await
+    .unwrap();
+    assert_eq!(version, "p4-v3");
+    assert!(content.contains("| eu-central-1 | 42ms |"), "{content}");
+    assert_eq!(meta["element_type"], "table");
+    assert_eq!(meta["source_type"], "extracted");
+    assert_eq!(meta["parser"], "docling");
+    assert_eq!(meta["parser_version"], "docling-1.13.0");
+    assert_eq!(meta["page_start"], 2);
+    assert_eq!(meta["caption"], "Table 1: Regional Latency Targets");
+    assert!(meta["bbox"].is_object());
+
+    // Hybrid search finds table cell content.
+    let (s_search, b_search) = app
+        .request(
+            axum::http::Method::POST,
+            &format!("/api/v1/tenants/{tenant_id}/search"),
+            Some(serde_json::json!({ "query": "eu-central-1 42ms" })),
+            Some(&owner.access_token),
+        )
+        .await;
+    assert_eq!(s_search, StatusCode::OK, "{b_search}");
+    assert!(!b_search["results"].as_array().unwrap().is_empty());
+
+    // 2. Docling 503 x3 -> transient PARSER_UNAVAILABLE + breaker opens -> 4th fast-fails (0 HTTP hits).
+    mode.store(1, Ordering::SeqCst);
+    for attempt in 1..=4 {
+        let (su, bu) = app
+            .upload_file(
+                tenant_id,
+                &owner.access_token,
+                &format!("fail-{attempt}.pdf"),
+                &unique_pdf(&format!("fail-{attempt}")),
+                None,
+            )
+            .await;
+        assert_eq!(su, StatusCode::ACCEPTED, "{bu}");
+        let fail_doc: Uuid = bu["id"].as_str().unwrap().parse().unwrap();
+        let (fail_job,): (Uuid,) = sqlx::query_as(
+            "SELECT id FROM ingestion_jobs WHERE tenant_id = $1 AND document_id = $2",
+        )
+        .bind(tenant_id)
+        .bind(fail_doc)
+        .fetch_one(app.owner())
+        .await
+        .unwrap();
+
+        let out =
+            ingestion_service::process(&deps, &IngestionEvent::new(fail_job, tenant_id, fail_doc))
+                .await;
+        assert!(
+            matches!(out, ProcessOutcome::RetryScheduled { .. }),
+            "attempt {attempt}: {out:?}"
+        );
+        let (err_code,): (Option<String>,) =
+            sqlx::query_as("SELECT last_error_code FROM ingestion_jobs WHERE id = $1")
+                .bind(fail_job)
+                .fetch_one(app.owner())
+                .await
+                .unwrap();
+        assert_eq!(err_code.as_deref(), Some("PARSER_UNAVAILABLE"));
+    }
+    // 1 initial success + 3 503 failures = 4 total HTTP hits; 4th failure was fast-failed by breaker.
+    assert_eq!(hits.load(Ordering::SeqCst), 4);
+    assert!(state.docling_breaker.is_open_snapshot());
+
+    // 3. With docling_fallback_to_builtin = true, open breaker falls back cleanly to BuiltinPdfParser.
+    let mut cfg_fb = (*state.config).clone();
+    cfg_fb.ingestion.docling_fallback_to_builtin = true;
+    let mut state_fb = state.clone();
+    state_fb.config = Arc::new(cfg_fb);
+    let deps_fb = IngestionDeps::new(state_fb, "docling-fb-worker".into());
+
+    let (sfb, bfb) = app
+        .upload_file(
+            tenant_id,
+            &owner.access_token,
+            "fallback.pdf",
+            &unique_pdf("fallback"),
+            None,
+        )
+        .await;
+    assert_eq!(sfb, StatusCode::ACCEPTED, "{bfb}");
+    let fb_doc: Uuid = bfb["id"].as_str().unwrap().parse().unwrap();
+    let (fb_job,): (Uuid,) =
+        sqlx::query_as("SELECT id FROM ingestion_jobs WHERE tenant_id = $1 AND document_id = $2")
+            .bind(tenant_id)
+            .bind(fb_doc)
+            .fetch_one(app.owner())
+            .await
+            .unwrap();
+
+    let fb_out =
+        ingestion_service::process(&deps_fb, &IngestionEvent::new(fb_job, tenant_id, fb_doc)).await;
+    assert!(
+        matches!(fb_out, ProcessOutcome::Succeeded { .. }),
+        "{fb_out:?}"
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 4, "must not hit open docling");
+
+    let (fb_meta,): (serde_json::Value,) =
+        sqlx::query_as("SELECT metadata FROM document_chunks WHERE document_id = $1 LIMIT 1")
+            .bind(fb_doc)
+            .fetch_one(app.owner())
+            .await
+            .unwrap();
+    assert_eq!(fb_meta["parser"], "builtin");
 }

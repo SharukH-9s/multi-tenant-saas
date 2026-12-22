@@ -69,7 +69,7 @@ tiktoken-rs  = "0.6"
 pdf-extract  = "0.7"
 flate2       = "1"
 libc         = "0.2"
-reqwest      = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+reqwest      = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "multipart"] }
 
 # --- Test helpers ---
 http-body-util = "0.1"

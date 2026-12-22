@@ -1,0 +1,1214 @@
+{
+  "timestamp_utc": "2026-12-22T18:54:03Z",
+  "git_branch": "feat/layout-aware-pdf-parsing",
+  "git_commit": "66fa959",
+  "api_base": "http://127.0.0.1:8080",
+  "docling_base": "http://127.0.0.1:5001",
+  "tenant_id": "979d64b8-f66e-42c7-a47e-9ae91df84d92",
+  "overall_passed": false,
+  "documents": {
+    "01_table_heavy_asset_register.pdf": {
+      "document_id": "20081ae7-60ec-4d73-8328-3ad0ccb9288a",
+      "status": "ready",
+      "chunk_count": 8,
+      "ingest_secs": 24.468000000000757,
+      "parser": "docling",
+      "parser_version": "docling-1.13.0",
+      "embedding_version": "p4-v3",
+      "embedding_model": "text-embedding-3-small",
+      "element_types": {
+        "text": 2,
+        "mixed": 1,
+        "table": 5
+      },
+      "chunks": [
+        {
+          "chunk_index": 0,
+          "token_count": 65,
+          "embedding_model": "text-embedding-3-small",
+          "embedding_version": "p4-v3",
+          "metadata": {
+            "parser": "docling",
+            "heading": "Enterprise Technology Asset Register",
+            "page_end": 1,
+            "page_start": 1,
+            "source_type": "extracted",
+            "element_type": "text",
+            "heading_path": [
+              "Enterprise Technology Asset Register"
+            ],
+            "parser_version": "docling-1.13.0",
+            "section_chunk_index": 0
+          },
+          "content": "# Enterprise Technology Asset Register\n\nDocument ID: MFG-OPS-014 | Revision: 2.3 | Effective: 2026-09-01 | Owner: Infrastructure Operations\n\nTest purpose. Synthetic content for PDF parsing, table extraction, page provenance and chunking. Not a real company record or standard."
+        },
+        {
+          "chunk_index": 1,
+          "token_count": 490,
+          "embedding_model": "text-embedding-3-small",
+          "embedding_version": "p4-v3",
+          "metadata": {
+            "parser": "docling",
+            "heading": "1. Asset inventory",
+            "page_end": 1,
+            "page_start": 1,
+            "source_type": "extracted",
+            "element_type": "mixed",
+            "heading_path": [
+              "1. Asset inventory"
+            ],
+            "parser_version": "docling-1.13.0",
+            "section_chunk_index": 0
+          },
+          "content": "# 1. Asset inventory\n\nThe register records ownership, location, classification and lifecycle requirements. The table intentionally spans multiple pages and includes wrapped cells.\n\n| Asset ID | Asset / model | Class | Owner | Location | Data tier | Status | Review / replacement rule |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n| AST-1001 | Backup appliance Vault B12 | Storage | Continuity Team | DC-B / Rack 02 | Highly restricted | In service | Review configuration quarterly; retain approval, maintenance and custody evidence. Replace at end of vendor support or approved lifecycle. |\n| AST-1002 | Core switch North 48P | Network | Network Ops | DC-A / Row 2 | Internal | In service | Review configuration quarterly; retain approval, maintenance and custody evidence. Replace at end of vendor support or approved lifecycle. |\n| AST-1003 | Edge firewall Gate X9 | Security | Security Ops | DC-A / Perimeter | Restricted | Under review | Review configuration quarterly; retain approval, maintenance and custody evidence. Replace at end of vendor support or approved lifecycle. |\n| AST-1004 | Engineering laptop LTP-221 | Endpoint | Engineering | Dhaka / Office 3 | Confidential | Assigned | Review configuration quarterly; retain approval, maintenance and custody evidence. Replace at end of vendor support or approved lifecycle. |\n| AST-1005 | Finance workstation FIN-044 | Endpoint | Finance | Dhaka / Office 2 | Highly restricted | Assigned | Review configuration quarterly; retain approval, maintenance and custody evidence. Replace at end of vendor support or approved lifecycle. |\n| AST-1006 | Compute node Atlas R640 | Server | Platform Ops | DC-A / Rack 04 | Restricted | In service | Review configuration quarterly; retain approval, maintenance and custody evidence. Replace at end of vendor support or approved lifecycle. |\n| AST-1007 | Backup appliance Vault B12 | Storage | Continuity Team | DC-B / Rack 02 | Highly restricted | In service | Review configuration quarterly; retain approval, maintenance and custody evidence. Replace at end of vendor support or approved lifecycle. |\n| AST-1008 | Core switch North 48P | Network | Network Ops | DC-A / Row 2 | Internal | In service | Review configuration quarterly; retain approval, maintenance and custody evidence. Replace at end of vendor support or approved lifecycle. |"
+        },
+        {
+          "chunk_index": 2,
+          "token_count": 203,
+          "embedding_model": "text-embedding-3-small",
+          "embedding_version": "p4-v3",
+          "metadata": {
+            "bbox": {
+              "b": 73.18187890866682,
+              "l": 76.3844489084946,
+              "r": 764.7200306080001,
+              "t": 449.20837159027514,
+              "coord_origin": "BOTTOMLEFT"
+            },
+            "parser": "docling",
+            "heading": "1. Asset inventory",
+            "page_end": 1,
+            "page_start": 1,
+            "source_type": "extracted",
+            "element_type": "table",
+            "heading_path": [
+              "1. Asset inventory"
+            ],
+            "parser_version": "docling-1.13.0",
+            "section_chunk_index": 1
+          },
+          "content": "[Section: 1. Asset inventory]\n\n| Asset ID | Asset / model | Class | Owner | Location | Data tier | Status | Review / replacement rule |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n| AST-1009 | Edge firewall Gate X9 | Security | Security Ops | DC-A / Perimeter | Restricted | Under review | Review configuration quarterly; retain approval, maintenance and custody evidence. Replace at end of vendor support or approved lifecycle. |\n| AST-1010 | Engineering laptop LTP-221 | Endpoint | Engineering | Dhaka / Office 3 | Confidential | Assigned | Review configuration quarterly; retain approval, maintenance and custody evidence. Replace at end of vendor support or approved lifecycle. |\n| AST-1011 | Finance workstation FIN-044 | Endpoint | Finance | Dhaka / Office 2 | Highly restricted | Assigned | Review configuration quarterly; retain approval, maintenance and custody evidence. Replace at end of vendor support or approved lifecycle. |"
+        },
+        {
+          "chunk_index": 3,
+          "token_count": 468,
+          "embedding_model": "text-embedding-3-small",
+          "embedding_version": "p4-v3",
+          "metadata": {
+            "bbox": {
+              "b": 79.05626104474163,
+              "l": 76.1330932601367,
+              "r": 765.1633319566306,
+              "t": 553.7086564425553,
+              "coord_origin": "BOTTOMLEFT"
+            },
+            "parser": "docling",
+            "heading": "1. Asset inventory",
+            "page_end": 2,
+            "page_start": 2,
+            "source_type": "extracted",
+            "element_type": "table",
+            "heading_path": [
+              "1. Asset inventory"
+            ],
+            "parser_version": "docling-1.13.0",
+            "section_chunk_index": 2
+          },
+          "content": "[Section: 1. Asset inventory]\n\n| Asset ID | Asset / model | Class | Owner | Location | Data tier | Status | Review / replacement rule |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n| AST-1012 | Compute node Atlas R640 | Server | Platform Ops | DC-A / Rack 04 | Restricted | In service | Review configuration quarterly; retain approval, maintenance and custody evidence. Replace at end of vendor support or approved lifecycle. |\n| AST-1013 | Backup appliance Vault B12 | Storage | Continuity Team | DC-B / Rack 02 | Highly restricted | In service | Review configuration quarterly; retain approval, maintenance and custody evidence. Replace at end of vendor support or approved lifecycle. |\n| AST-1014 | Core switch North 48P | Network | Network Ops | DC-A / Row 2 | Internal | In service | Review configuration quarterly; retain approval, maintenance and custody evidence. Replace at end of vendor support or approved lifecycle. |\n| AST-1015 | Edge firewall Gate X9 | Security | Security Ops | DC-A / Perimeter | Restricted | Under review | Review configuration quarterly; retain approval, maintenance and custody evidence. Replace at end of vendor support or approved lifecycle. |\n| AST-1016 | Engineering laptop LTP-221 | Endpoint | Engineering | Dhaka / Office 3 | Confidential | Assigned | Review configuration quarterly; retain approval, maintenance and custody evidence. Replace at end of vendor support or approved lifecycle. |\n| AST-1017 | Finance workstation FIN-044 | Endpoint | Finance | Dhaka / Office 2 | Highly restricted | Assigned | Review configuration quarterly; retain approval, maintenance and custody evidence. Replace at end of vendor support or approved lifecycle. |\n| AST-1018 | Compute node Atlas R640 | Server | Platform Ops | DC-A / Rack 04 | Restricted | In service | Review configuration quarterly; retain approval, maintenance and custody evidence. Replace at end of vendor support or approved lifecycle. |\n| AST-1019 | Backup appliance Vault B12 | Storage | Continuity Team | DC-B / Rack 02 | Highly restricted | In service | Review configuration quarterly; retain approval, maintenance and custody evidence. Replace at end of vendor support or approved lifecycle. |"
+        },
+        {
+          "chunk_index": 4,
+          "token_count": 362,
+          "embedding_model": "text-embedding-3-small",
+          "embedding_version": "p4-v3",
+          "metadata": {
+            "bbox": {
+              "b": 79.05626104474163,
+              "l": 76.1330932601367,
+              "r": 765.1633319566306,
+              "t": 553.7086564425553,
+              "coord_origin": "BOTTOMLEFT"
+            },
+            "parser": "docling",
+            "heading": "1. Asset inventory",
+            "page_end": 2,
+            "page_start": 2,
+            "source_type": "extracted",
+            "element_type": "table",
+            "heading_path": [
+              "1. Asset inventory"
+            ],
+            "parser_version": "docling-1.13.0",
+            "section_chunk_index": 3
+          },
+          "content": "[Section: 1. Asset inventory]\n\n| Asset ID | Asset / model | Class | Owner | Location | Data tier | Status | Review / replacement rule |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n| AST-1020 | Core switch North 48P | Network | Network Ops | DC-A / Row 2 | Internal | In service | Review configuration quarterly; retain approval, maintenance and custody evidence. Replace at end of vendor support or approved lifecycle. |\n| AST-1021 | Edge firewall Gate X9 | Security | Security Ops | DC-A / Perimeter | Restricted | Under review | Review configuration quarterly; retain approval, maintenance and custody evidence. Replace at end of vendor support or approved lifecycle. |\n| AST-1022 | Engineering laptop LTP-221 | Endpoint | Engineering | Dhaka / Office 3 | Confidential | Assigned | Review configuration quarterly; retain approval, maintenance and custody evidence. Replace at end of vendor support or approved lifecycle. |\n| AST-1023 | Finance workstation FIN-044 | Endpoint | Finance | Dhaka / Office 2 | Highly restricted | Assigned | Review configuration quarterly; retain approval, maintenance and custody evidence. Replace at end of vendor support or approved lifecycle. |\n| AST-1024 | Compute node Atlas R640 | Server | Platform Ops | DC-A / Rack 04 | Restricted | In service | Review configuration quarterly; retain approval, maintenance and custody evidence. Replace at end of vendor support or approved lifecycle. |\n| AST-1025 | Backup appliance Vault B12 | Storage | Continuity Team | DC-B / Rack 02 | Highly restricted | In service | Review configuration quarterly; retain approval, maintenance and custody evidence. Replace at end of vendor support or approved lifecycle. |"
+        },
+        {
+          "chunk_index": 5,
+          "token_count": 308,
+          "embedding_model": "text-embedding-3-small",
+          "embedding_version": "p4-v3",
+          "metadata": {
+            "bbox": {
+              "b": 372.4806825102736,
+              "l": 76.23154533897454,
+              "r": 765.2877053250927,
+              "t": 553.671554071027,
+              "coord_origin": "BOTTOMLEFT"
+            },
+            "parser": "docling",
+            "heading": "1. Asset inventory",
+            "page_end": 3,
+            "page_start": 3,
+            "source_type": "extracted",
+            "element_type": "table",
+            "heading_path": [
+              "1. Asset inventory"
+            ],
+            "parser_version": "docling-1.13.0",
+            "section_chunk_index": 4
+          },
+          "content": "[Section: 1. Asset inventory]\n\n| Asset ID | Asset / model | Class | Owner | Location | Data tier | Status | Review / replacement rule |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n| AST-1026 | Core switch North 48P | Network | Network Ops | DC-A / Row 2 | Internal | In service | Review configuration quarterly; retain approval, maintenance and custody evidence. Replace at end of vendor support or approved lifecycle. |\n| AST-1027 | Edge firewall Gate X9 | Security | Security Ops | DC-A / Perimeter | Restricted | Under review | Review configuration quarterly; retain approval, maintenance and custody evidence. Replace at end of vendor support or approved lifecycle. |\n| AST-1028 | Engineering laptop LTP-221 | Endpoint | Engineering | Dhaka / Office 3 | Confidential | Assigned | Review configuration quarterly; retain approval, maintenance and custody evidence. Replace at end of vendor support or approved lifecycle. |\n| AST-1029 | Finance workstation FIN-044 | Endpoint | Finance | Dhaka / Office 2 | Highly restricted | Assigned | Review configuration quarterly; retain approval, maintenance and custody evidence. Replace at end of vendor support or approved lifecycle. |\n| AST-1030 | Compute node Atlas R640 | Server | Platform Ops | DC-A / Rack 04 | Restricted | In service | Review configuration quarterly; retain approval, maintenance and custody evidence. Replace at end of vendor support or approved lifecycle. |"
+        },
+        {
+          "chunk_index": 6,
+          "token_count": 218,
+          "embedding_model": "text-embedding-3-small",
+          "embedding_version": "p4-v3",
+          "metadata": {
+            "bbox": {
+              "b": 393.1676816459195,
+              "l": 54.280793879006545,
+              "r": 787.2585232807513,
+              "t": 532.8321182150618,
+              "coord_origin": "BOTTOMLEFT"
+            },
+            "parser": "docling",
+            "heading": "2. Lifecycle control matrix",
+            "page_end": 4,
+            "page_start": 4,
+            "source_type": "extracted",
+            "element_type": "table",
+            "heading_path": [
+              "2. Lifecycle control matrix"
+            ],
+            "parser_version": "docling-1.13.0",
+            "section_chunk_index": 0
+          },
+          "content": "# 2. Lifecycle control matrix\n\n| Lifecycle event | Initiator | Required approval | Evidence to retain | Target |\n| --- | --- | --- | --- | --- |\n| Purchase request | Business owner | Budget owner + asset manager | Business justification; quote; security classification | Before purchase |\n| Receipt and tagging | Receiving officer | IT asset manager | Delivery note; serial number; condition check; tag | 2 business days |\n| Assignment | Line manager | Data owner for restricted assets | Acknowledgement; user identity; device baseline | Before handover |\n| Transfer | Current and receiving managers | Both managers + asset manager | Transfer ticket; new custodian; location update | 1 business day |\n| Repair / quarantine | Service desk | Asset owner | Fault report; isolation status; vendor record | Same day for critical assets |\n| Retirement | Asset owner | Asset manager + Records Team | Sanitization evidence; disposal certificate | 10 business days |\n| Lost / stolen | Custodian | Security Incident Manager | Incident ticket; last-known location; lock evidence | Immediately |"
+        },
+        {
+          "chunk_index": 7,
+          "token_count": 57,
+          "embedding_model": "text-embedding-3-small",
+          "embedding_version": "p4-v3",
+          "metadata": {
+            "parser": "docling",
+            "heading": "3. Definitions and notes",
+            "page_end": 4,
+            "page_start": 4,
+            "source_type": "extracted",
+            "element_type": "text",
+            "heading_path": [
+              "3. Definitions and notes"
+            ],
+            "parser_version": "docling-1.13.0",
+            "section_chunk_index": 0
+          },
+          "content": "# 3. Definitions and notes\n\nData tier: Public, Internal, Confidential, Restricted or Highly restricted. Lifecycle state: In service, Assigned, Under review, Repair, Quarantined or Retiring.\n\nNote: All identifiers, owners, locations and rules are fictional test values."
+        }
+      ]
+    },
+    "02_table_heavy_security_control_matrix.pdf": {
+      "document_id": "74e0e486-7bfe-4cf5-9a4e-f036e7823fbb",
+      "status": "ready",
+      "chunk_count": 8,
+      "ingest_secs": 22.468999999997322,
+      "parser": "docling",
+      "parser_version": "docling-1.13.0",
+      "embedding_version": "p4-v3",
+      "embedding_model": "text-embedding-3-small",
+      "element_types": {
+        "text": 1,
+        "mixed": 2,
+        "table": 5
+      },
+      "chunks": [
+        {
+          "chunk_index": 0,
+          "token_count": 59,
+          "embedding_model": "text-embedding-3-small",
+          "embedding_version": "p4-v3",
+          "metadata": {
+            "parser": "docling",
+            "heading": "Security Control Applicability and Evidence Matrix",
+            "page_end": 1,
+            "page_start": 1,
+            "source_type": "extracted",
+            "element_type": "text",
+            "heading_path": [
+              "Security Control Applicability and Evidence Matrix"
+            ],
+            "parser_version": "docling-1.13.0",
+            "section_chunk_index": 0
+          },
+          "content": "# Security Control Applicability and Evidence Matrix\n\nDocument ID: MFG-GRC-022 | Revision: 1.7 | Classification: Fictional internal test data\n\nTest purpose. Synthetic matrix designed to test multi-page tables, repeated headers, long cells, identifiers and cross-table references."
+        },
+        {
+          "chunk_index": 1,
+          "token_count": 487,
+          "embedding_model": "text-embedding-3-small",
+          "embedding_version": "p4-v3",
+          "metadata": {
+            "parser": "docling",
+            "heading": "1. Control applicability",
+            "page_end": 1,
+            "page_start": 1,
+            "source_type": "extracted",
+            "element_type": "mixed",
+            "heading_path": [
+              "1. Control applicability"
+            ],
+            "parser_version": "docling-1.13.0",
+            "section_chunk_index": 0
+          },
+          "content": "# 1. Control applicability\n\nApplicability depends on system criticality and data classification. Conditional means the control applies when its stated trigger is present.\n\n| Control ID | Family | Requirement | Applicability | Evidence | Owner | Review |\n| --- | --- | --- | --- | --- | --- | --- |\n| ID-01 | Identity | The control owner must document the requirement, verify operation, record exceptions and retain evidence sufficient to reproduce the review decision. | Critical systems | Approved ticket; configuration export; dated review record; owner identity; exception reference where applicable. | System Owner | Quarterly |\n| PR-02 | Privileged access | The control owner must document the requirement, verify operation, record exceptions and retain evidence sufficient to reproduce the review decision. | Restricted data flows | Approved ticket; configuration export; dated review record; owner identity; exception reference where applicable. | IAM Lead | At release |\n| AU-03 | Authentication | The control owner must document the requirement, verify operation, record exceptions and retain evidence sufficient to reproduce the review decision. | When trigger is met | Approved ticket; configuration export; dated review record; owner identity; exception reference where applicable. | Records Manager | Per event |\n| SE-04 | Session control | The control owner must document the requirement, verify operation, record exceptions and retain evidence sufficient to reproduce the review decision. | All systems | Approved ticket; configuration export; dated review record; owner identity; exception reference where applicable. | Security Ops | Monthly |\n| DA-05 | Data handling | The control owner must document the requirement, verify operation, record exceptions and retain evidence sufficient to reproduce the review decision. | Critical systems | Approved ticket; configuration export; dated review record; owner identity; exception reference where applicable. | System Owner | Quarterly |\n| RE-06 | Retention | The control owner must document the requirement, verify operation, record exceptions and retain evidence sufficient to reproduce the review decision. | Restricted data flows | Approved ticket; configuration export; dated review record; owner identity; exception reference where applicable. | IAM Lead | At release |\n| IN-07 | Incident response | The control owner must document the requirement, verify operation, record exceptions and retain evidence sufficient to reproduce the review decision. | When trigger is met | Approved ticket; configuration export; dated review record; owner identity; exception reference where applicable. | Records Manager | Per event |"
+        },
+        {
+          "chunk_index": 2,
+          "token_count": 283,
+          "embedding_model": "text-embedding-3-small",
+          "embedding_version": "p4-v3",
+          "metadata": {
+            "bbox": {
+              "b": 72.92267285610944,
+              "l": 40.77572951499233,
+              "r": 800.1568593543263,
+              "t": 449.87630571924,
+              "coord_origin": "BOTTOMLEFT"
+            },
+            "parser": "docling",
+            "heading": "1. Control applicability",
+            "page_end": 1,
+            "page_start": 1,
+            "source_type": "extracted",
+            "element_type": "table",
+            "heading_path": [
+              "1. Control applicability"
+            ],
+            "parser_version": "docling-1.13.0",
+            "section_chunk_index": 1
+          },
+          "content": "[Section: 1. Control applicability]\n\n| Control ID | Family | Requirement | Applicability | Evidence | Owner | Review |\n| --- | --- | --- | --- | --- | --- | --- |\n| RE-08 | Recovery | The control owner must document the requirement, verify operation, record exceptions and retain evidence sufficient to reproduce the review decision. | All systems | Approved ticket; configuration export; dated review record; owner identity; exception reference where applicable. | Security Ops | Monthly |\n| CH-09 | Change management | The control owner must document the requirement, verify operation, record exceptions and retain evidence sufficient to reproduce the review decision. | Critical systems | Approved ticket; configuration export; dated review record; owner identity; exception reference where applicable. | System Owner | Quarterly |\n| VU-10 | Vulnerability | The control owner must document the requirement, verify operation, record exceptions and retain evidence sufficient to reproduce the review decision. | Restricted data flows | Approved ticket; configuration export; dated review record; owner identity; exception reference where applicable. | IAM Lead | At release |\n| LO-11 | Logging | The control owner must document the requirement, verify operation, record exceptions and retain evidence sufficient to reproduce the review decision. | When trigger is met | Approved ticket; configuration export; dated review record; owner identity; exception reference where applicable. | Records Manager | Per event |"
+        },
+        {
+          "chunk_index": 3,
+          "token_count": 462,
+          "embedding_model": "text-embedding-3-small",
+          "embedding_version": "p4-v3",
+          "metadata": {
+            "bbox": {
+              "b": 79.1135033973643,
+              "l": 41.13979090012304,
+              "r": 800.1534418329162,
+              "t": 553.7248187202326,
+              "coord_origin": "BOTTOMLEFT"
+            },
+            "parser": "docling",
+            "heading": "1. Control applicability",
+            "page_end": 2,
+            "page_start": 2,
+            "source_type": "extracted",
+            "element_type": "table",
+            "heading_path": [
+              "1. Control applicability"
+            ],
+            "parser_version": "docling-1.13.0",
+            "section_chunk_index": 2
+          },
+          "content": "[Section: 1. Control applicability]\n\n| Control ID | Family | Requirement | Applicability | Evidence | Owner | Review |\n| --- | --- | --- | --- | --- | --- | --- |\n| TH-12 | Third parties | The control owner must document the requirement, verify operation, record exceptions and retain evidence sufficient to reproduce the review decision. | All systems | Approved ticket; configuration export; dated review record; owner identity; exception reference where applicable. | Security Ops | Monthly |\n| ID-13 | Identity | The control owner must document the requirement, verify operation, record exceptions and retain evidence sufficient to reproduce the review decision. | Critical systems | Approved ticket; configuration export; dated review record; owner identity; exception reference where applicable. | System Owner | Quarterly |\n| PR-14 | Privileged access | The control owner must document the requirement, verify operation, record exceptions and retain evidence sufficient to reproduce the review decision. | Restricted data flows | Approved ticket; configuration export; dated review record; owner identity; exception reference where applicable. | IAM Lead | At release |\n| AU-15 | Authentication | The control owner must document the requirement, verify operation, record exceptions and retain evidence sufficient to reproduce the review decision. | When trigger is met | Approved ticket; configuration export; dated review record; owner identity; exception reference where applicable. | Records Manager | Per event |\n| SE-16 | Session control | The control owner must document the requirement, verify operation, record exceptions and retain evidence sufficient to reproduce the review decision. | All systems | Approved ticket; configuration export; dated review record; owner identity; exception reference where applicable. | Security Ops | Monthly |\n| DA-17 | Data handling | The control owner must document the requirement, verify operation, record exceptions and retain evidence sufficient to reproduce the review decision. | Critical systems | Approved ticket; configuration export; dated review record; owner identity; exception reference where applicable. | System Owner | Quarterly |\n| RE-18 | Retention | The control owner must document the requirement, verify operation, record exceptions and retain evidence sufficient to reproduce the review decision. | Restricted data flows | Approved ticket; configuration export; dated review record; owner identity; exception reference where applicable. | IAM Lead | At release |"
+        },
+        {
+          "chunk_index": 4,
+          "token_count": 462,
+          "embedding_model": "text-embedding-3-small",
+          "embedding_version": "p4-v3",
+          "metadata": {
+            "bbox": {
+              "b": 79.1135033973643,
+              "l": 41.13979090012304,
+              "r": 800.1534418329162,
+              "t": 553.7248187202326,
+              "coord_origin": "BOTTOMLEFT"
+            },
+            "parser": "docling",
+            "heading": "1. Control applicability",
+            "page_end": 2,
+            "page_start": 2,
+            "source_type": "extracted",
+            "element_type": "table",
+            "heading_path": [
+              "1. Control applicability"
+            ],
+            "parser_version": "docling-1.13.0",
+            "section_chunk_index": 3
+          },
+          "content": "[Section: 1. Control applicability]\n\n| Control ID | Family | Requirement | Applicability | Evidence | Owner | Review |\n| --- | --- | --- | --- | --- | --- | --- |\n| IN-19 | Incident response | The control owner must document the requirement, verify operation, record exceptions and retain evidence sufficient to reproduce the review decision. | When trigger is met | Approved ticket; configuration export; dated review record; owner identity; exception reference where applicable. | Records Manager | Per event |\n| RE-20 | Recovery | The control owner must document the requirement, verify operation, record exceptions and retain evidence sufficient to reproduce the review decision. | All systems | Approved ticket; configuration export; dated review record; owner identity; exception reference where applicable. | Security Ops | Monthly |\n| CH-21 | Change management | The control owner must document the requirement, verify operation, record exceptions and retain evidence sufficient to reproduce the review decision. | Critical systems | Approved ticket; configuration export; dated review record; owner identity; exception reference where applicable. | System Owner | Quarterly |\n| VU-22 | Vulnerability | The control owner must document the requirement, verify operation, record exceptions and retain evidence sufficient to reproduce the review decision. | Restricted data flows | Approved ticket; configuration export; dated review record; owner identity; exception reference where applicable. | IAM Lead | At release |\n| LO-23 | Logging | The control owner must document the requirement, verify operation, record exceptions and retain evidence sufficient to reproduce the review decision. | When trigger is met | Approved ticket; configuration export; dated review record; owner identity; exception reference where applicable. | Records Manager | Per event |\n| TH-24 | Third parties | The control owner must document the requirement, verify operation, record exceptions and retain evidence sufficient to reproduce the review decision. | All systems | Approved ticket; configuration export; dated review record; owner identity; exception reference where applicable. | Security Ops | Monthly |\n| ID-25 | Identity | The control owner must document the requirement, verify operation, record exceptions and retain evidence sufficient to reproduce the review decision. | Critical systems | Approved ticket; configuration export; dated review record; owner identity; exception reference where applicable. | System Owner | Quarterly |"
+        },
+        {
+          "chunk_index": 5,
+          "token_count": 225,
+          "embedding_model": "text-embedding-3-small",
+          "embedding_version": "p4-v3",
+          "metadata": {
+            "bbox": {
+              "b": 437.9148943368285,
+              "l": 41.29118404723415,
+              "r": 800.4522918748,
+              "t": 553.494599609818,
+              "coord_origin": "BOTTOMLEFT"
+            },
+            "parser": "docling",
+            "heading": "1. Control applicability",
+            "page_end": 3,
+            "page_start": 3,
+            "source_type": "extracted",
+            "element_type": "table",
+            "heading_path": [
+              "1. Control applicability"
+            ],
+            "parser_version": "docling-1.13.0",
+            "section_chunk_index": 4
+          },
+          "content": "[Section: 1. Control applicability]\n\n| Control ID | Family | Requirement | Applicability | Evidence | Owner | Review |\n| --- | --- | --- | --- | --- | --- | --- |\n| PR-26 | Privileged access | The control owner must document the requirement, verify operation, record exceptions and retain evidence sufficient to reproduce the review decision. | Restricted data flows | Approved ticket; configuration export; dated review record; owner identity; exception reference where applicable. | IAM Lead | At release |\n| AU-27 | Authentication | The control owner must document the requirement, verify operation, record exceptions and retain evidence sufficient to reproduce the review decision. | When trigger is met | Approved ticket; configuration export; dated review record; owner identity; exception reference where applicable. | Records Manager | Per event |\n| SE-28 | Session control | The control owner must document the requirement, verify operation, record exceptions and retain evidence sufficient to reproduce the review decision. | All systems | Approved ticket; configuration export; dated review record; owner identity; exception reference where applicable. | Security Ops | Monthly |"
+        },
+        {
+          "chunk_index": 6,
+          "token_count": 133,
+          "embedding_model": "text-embedding-3-small",
+          "embedding_version": "p4-v3",
+          "metadata": {
+            "bbox": {
+              "b": 457.8827978478349,
+              "l": 95.77902785060276,
+              "r": 746.232765458306,
+              "t": 532.6443812819463,
+              "coord_origin": "BOTTOMLEFT"
+            },
+            "parser": "docling",
+            "heading": "2. Evidence quality",
+            "page_end": 4,
+            "page_start": 4,
+            "source_type": "extracted",
+            "element_type": "table",
+            "heading_path": [
+              "2. Evidence quality"
+            ],
+            "parser_version": "docling-1.13.0",
+            "section_chunk_index": 0
+          },
+          "content": "# 2. Evidence quality\n\n| Evidence grade | Definition | Acceptable examples | Insufficient by itself |\n| --- | --- | --- | --- |\n| A - Verified | Attributable, dated and complete for sampled scope. | Signed approval; immutable export; completed test report. | Undated screenshot. |\n| B - Corroborated | Credible but needs a second source. | Configuration screenshot plus asset ID; ticket plus deployment record. | Unverified spreadsheet. |\n| C - Indicative | Suggests activity but does not prove effectiveness. | Meeting note; informal email; checklist. | Policy statement without operating evidence. |"
+        },
+        {
+          "chunk_index": 7,
+          "token_count": 188,
+          "embedding_model": "text-embedding-3-small",
+          "embedding_version": "p4-v3",
+          "metadata": {
+            "parser": "docling",
+            "heading": "3. Exception register",
+            "page_end": 4,
+            "page_start": 4,
+            "source_type": "extracted",
+            "element_type": "mixed",
+            "heading_path": [
+              "3. Exception register"
+            ],
+            "parser_version": "docling-1.13.0",
+            "section_chunk_index": 0
+          },
+          "content": "# 3. Exception register\n\n| Exception ID | Control | Reason | Compensating measure | Expiry | Approver |\n| --- | --- | --- | --- | --- | --- |\n| EX-014 | AC-03 | Legacy gateway cannot support preferred MFA. | Dedicated admin network; monitored jump host; named accounts. | 2027-03-31 | Security Authority |\n| EX-021 | DP-01 | Partner endpoint supports an older transport profile during migration. | Exclude restricted data; gateway mediation; daily connection review. | 2027-01-15 | Data Owner |\n| EX-026 | VM-01 | Vendor patch is not yet available. | Network isolation; enhanced monitoring; vendor case tracking. | 2027-02-28 | Risk Owner |\n\nInterpretation note: Control IDs, frequencies and approval roles are illustrative and must not be treated as regulatory or certification requirements."
+        }
+      ]
+    },
+    "03_scanned_records_ocr_test.pdf": {
+      "document_id": "c58b1d65-b09e-4d24-b3a5-8a54b3f53447",
+      "status": "ready",
+      "chunk_count": 2,
+      "ingest_secs": 13.485000000000582,
+      "parser": "docling",
+      "parser_version": "docling-1.13.0",
+      "embedding_version": "p4-v3",
+      "embedding_model": "text-embedding-3-small",
+      "element_types": {
+        "mixed": 2
+      },
+      "chunks": [
+        {
+          "chunk_index": 0,
+          "token_count": 195,
+          "embedding_model": "text-embedding-3-small",
+          "embedding_version": "p4-v3",
+          "metadata": {
+            "parser": "docling",
+            "heading": "Access Review Record",
+            "page_end": 1,
+            "page_start": 1,
+            "source_type": "extracted",
+            "element_type": "mixed",
+            "heading_path": [
+              "Access Review Record"
+            ],
+            "parser_version": "docling-1.13.0",
+            "section_chunk_index": 0
+          },
+          "content": "# Access Review Record\n\nFORM: MFG-RC-001 REVISION: 1.2 PAGE: 1 OF 2\n\nPurpose: record the quarterly review of access assigned to selected business applications. The reviewer must confirm that each account has a current business owner and an appropriate access level.\n\nReview window: 01October 2026 to 31 December 2026. Any unexplained privileged account must be escalated to the Security Operations Manager.\n\n| RECORD ID | CONTROL /ITEM | STATUS | REVIEW NOTE |\n| --- | --- | --- | --- |\n| USR-104 | Finance reporting portal | Retain | Role matches current job assignment. |\n| USR-118 | Infrastructure console | Remove | User transferred to a non-technical team. |\n| SVC-022 | Nightly export service | Review | Service owner confirmation is overdue. |\n| ADM-009 | Directory administration | Retain | Approval record verified; next review due in March. |"
+        },
+        {
+          "chunk_index": 1,
+          "token_count": 190,
+          "embedding_model": "text-embedding-3-small",
+          "embedding_version": "p4-v3",
+          "metadata": {
+            "parser": "docling",
+            "heading": "Media Disposal and Exception Record",
+            "page_end": 2,
+            "page_start": 2,
+            "source_type": "extracted",
+            "element_type": "mixed",
+            "heading_path": [
+              "Media Disposal and Exception Record"
+            ],
+            "parser_version": "docling-1.13.0",
+            "section_chunk_index": 0
+          },
+          "content": "# Media Disposal and Exception Record\n\nFORM: MFG-RC-002 REVISION: 1.2 PAGE: 2 OF 2\n\nPurpose: document disposal or reuse of storage media. Media containing confidential or restricted information must be sanitized before leaving controlled custody.\n\nException rule: if sanitization cannot be verified, the media must remain quarantined and the Records Manager must be notified.\n\n| RECORD ID | CONTROL /ITEM | STATUS | REVIEW NOTE |\n| --- | --- | --- | --- |\n| MED-331 | Encrypted solid-state drive | Sanitized | Verification log attached to ticket REC-8821. |\n| MED-338 | Portable hard drive | Quarantined | Sanitization tool reported an incomplete operation. |\n| MED-342 | Backup cartridge | Pending | Awaiting dual-person custody verification. |\n| MED-350 | USB storage device | Destroyed | Destruction certificate recorded under REC-8894. |"
+        }
+      ]
+    }
+  },
+  "suites": [
+    {
+      "suite_id": "T1",
+      "title": "Table extraction accuracy",
+      "pdfs": "01 and 02",
+      "passed": true,
+      "checks": [
+        {
+          "name": "01: All 30 asset rows (AST-1001..AST-1030) extracted",
+          "passed": true,
+          "detail": "all 30 present"
+        },
+        {
+          "name": "01: Wrapped cell text collapsed cleanly without line break corruption",
+          "passed": true,
+          "detail": "exact wrapped rule text found"
+        },
+        {
+          "name": "01: All 7 Lifecycle control matrix rows extracted",
+          "passed": true,
+          "detail": "all 7 present"
+        },
+        {
+          "name": "02: All 28 security control rows (ID-01..SE-28) extracted",
+          "passed": true,
+          "detail": "all 28 present"
+        },
+        {
+          "name": "02: Wrapped Requirement cell text intact",
+          "passed": true,
+          "detail": "exact wrapped requirement text found"
+        },
+        {
+          "name": "02: Evidence quality grades and Exception register rows extracted",
+          "passed": true,
+          "detail": "all 6 tokens present"
+        },
+        {
+          "name": "01: Markdown pipe table structure & element_type metadata valid",
+          "passed": true,
+          "detail": "6 table/mixed chunks, 6 pipe-table blocks, 0 malformed"
+        },
+        {
+          "name": "02: Markdown pipe table structure & element_type metadata valid",
+          "passed": true,
+          "detail": "7 table/mixed chunks, 7 pipe-table blocks, 0 malformed"
+        }
+      ]
+    },
+    {
+      "suite_id": "T2",
+      "title": "Multi-page table continuity",
+      "pdfs": "01 and 02",
+      "passed": true,
+      "checks": [
+        {
+          "name": "01: Boundary continuity AST-1011 -> AST-1012",
+          "passed": true,
+          "detail": "ordered at offsets 3315 -> 3756"
+        },
+        {
+          "name": "01: Boundary continuity AST-1025 -> AST-1026",
+          "passed": true,
+          "detail": "ordered at offsets 7205 -> 7652"
+        },
+        {
+          "name": "01: Continuation chunks preserve 2-line headers & stay <= 500 tokens without mid-row splits",
+          "passed": true,
+          "detail": "continuations_checked=4, max_tokens=490, 0 broken rows"
+        },
+        {
+          "name": "02: Boundary continuity LO-11 -> TH-12",
+          "passed": true,
+          "detail": "ordered at offsets 4148 -> 4651"
+        },
+        {
+          "name": "02: Boundary continuity ID-25 -> PR-26",
+          "passed": true,
+          "detail": "ordered at offsets 9225 -> 9723"
+        },
+        {
+          "name": "02: Continuation chunks preserve 2-line headers & stay <= 500 tokens without mid-row splits",
+          "passed": true,
+          "detail": "continuations_checked=4, max_tokens=487, 0 broken rows"
+        }
+      ]
+    },
+    {
+      "suite_id": "T3",
+      "title": "Heading hierarchy",
+      "pdfs": "01 and 02",
+      "passed": true,
+      "checks": [
+        {
+          "name": "01: Expected section headings captured in metadata.heading/heading_path",
+          "passed": true,
+          "detail": "headings=['Enterprise Technology Asset Register', '1. Asset inventory', '2. Lifecycle control matrix', '3. Definitions and notes']; paths=[['Enterprise Technology Asset Register'], ['1. Asset inventory'], ['2. Lifecycle control matrix'], ['3. Definitions and notes']]"
+        },
+        {
+          "name": "01: Running footer excluded as furniture",
+          "passed": true,
+          "detail": "0 footer leaks across all chunks"
+        },
+        {
+          "name": "02: Expected section headings captured in metadata.heading/heading_path",
+          "passed": true,
+          "detail": "headings=['Security Control Applicability and Evidence Matrix', '1. Control applicability', '2. Evidence quality', '3. Exception register']; paths=[['Security Control Applicability and Evidence Matrix'], ['1. Control applicability'], ['2. Evidence quality'], ['3. Exception register']]"
+        },
+        {
+          "name": "02: Running footer excluded as furniture",
+          "passed": true,
+          "detail": "0 footer leaks across all chunks"
+        }
+      ]
+    },
+    {
+      "suite_id": "T4",
+      "title": "Page provenance",
+      "pdfs": "All three",
+      "passed": true,
+      "checks": [
+        {
+          "name": "01: All chunks have parser='docling', embedding_version='p4-v3', valid 1-based pages (1..=4)",
+          "passed": true,
+          "detail": "8 chunks verified"
+        },
+        {
+          "name": "01: 'AST-1001' mapped to page 1",
+          "passed": true,
+          "detail": "found in page range [(1, 1)]"
+        },
+        {
+          "name": "01: 'AST-1018' mapped to page 2",
+          "passed": true,
+          "detail": "found in page range [(2, 2)]"
+        },
+        {
+          "name": "01: 'AST-1028' mapped to page 3",
+          "passed": true,
+          "detail": "found in page range [(3, 3)]"
+        },
+        {
+          "name": "01: 'Purchase request' mapped to page 4",
+          "passed": true,
+          "detail": "found in page range [(4, 4)]"
+        },
+        {
+          "name": "01: 'Definitions and notes' mapped to page 4",
+          "passed": true,
+          "detail": "found in page range [(4, 4)]"
+        },
+        {
+          "name": "02: All chunks have parser='docling', embedding_version='p4-v3', valid 1-based pages (1..=4)",
+          "passed": true,
+          "detail": "8 chunks verified"
+        },
+        {
+          "name": "02: 'ID-01' mapped to page 1",
+          "passed": true,
+          "detail": "found in page range [(1, 1)]"
+        },
+        {
+          "name": "02: 'TH-12' mapped to page 2",
+          "passed": true,
+          "detail": "found in page range [(2, 2)]"
+        },
+        {
+          "name": "02: 'PR-26' mapped to page 3",
+          "passed": true,
+          "detail": "found in page range [(3, 3)]"
+        },
+        {
+          "name": "02: 'EX-021' mapped to page 4",
+          "passed": true,
+          "detail": "found in page range [(4, 4)]"
+        },
+        {
+          "name": "03: All chunks have parser='docling', embedding_version='p4-v3', valid 1-based pages (1..=2)",
+          "passed": true,
+          "detail": "2 chunks verified"
+        },
+        {
+          "name": "03: 'ADM-009' mapped to page 1",
+          "passed": true,
+          "detail": "found in page range [(1, 1)]"
+        },
+        {
+          "name": "03: 'MED-350' mapped to page 2",
+          "passed": true,
+          "detail": "found in page range [(2, 2)]"
+        }
+      ]
+    },
+    {
+      "suite_id": "T5",
+      "title": "OCR extraction",
+      "pdfs": "03",
+      "passed": false,
+      "checks": [
+        {
+          "name": "03: Image-only PDF parsed to status='ready' via OCR",
+          "passed": true,
+          "detail": "status=ready, chunks=2"
+        },
+        {
+          "name": "03: Critical OCR tokens extracted across Page 1 & Page 2",
+          "passed": false,
+          "detail": "missing OCR tokens: ['01 October 2026']"
+        }
+      ]
+    },
+    {
+      "suite_id": "T6",
+      "title": "Reading order",
+      "pdfs": "03",
+      "passed": true,
+      "checks": [
+        {
+          "name": "03: Chunk sequence preserves Page 1 -> Page 2 and header -> prose -> table order",
+          "passed": true,
+          "detail": "all 10 landmarks strictly ordered"
+        },
+        {
+          "name": "03: page_start is monotonically non-decreasing across chunk_index",
+          "passed": true,
+          "detail": "page_starts=[1, 2]"
+        }
+      ]
+    },
+    {
+      "suite_id": "T7",
+      "title": "Citation page accuracy",
+      "pdfs": "All three",
+      "passed": true,
+      "checks": [
+        {
+          "name": "01 Q1 (exp p.1): 'What is the location and status of asset AST-1003?'",
+          "passed": true,
+          "detail": "fact=True, cited=['S2:p1-1'], search_top3_match=True"
+        },
+        {
+          "name": "01 Q2 (exp p.2): 'Which location and model correspond to asset AST-1018?'",
+          "passed": true,
+          "detail": "fact=True, cited=['S1:p2-2'], search_top3_match=True"
+        },
+        {
+          "name": "01 Q3 (exp p.4): 'In the lifecycle control matrix, what is the target time and required approval for Lost / stolen assets?'",
+          "passed": true,
+          "detail": "fact=True, cited=['S1:p4-4'], search_top3_match=True"
+        },
+        {
+          "name": "02 Q4 (exp p.1): 'For control AU-03, who is the owner and what is the review frequency?'",
+          "passed": true,
+          "detail": "fact=True, cited=['S2:p1-1'], search_top3_match=True"
+        },
+        {
+          "name": "02 Q5 (exp p.2): 'For control TH-12, what is its family and owner?'",
+          "passed": true,
+          "detail": "fact=True, cited=['S1:p2-2'], search_top3_match=True"
+        },
+        {
+          "name": "02 Q6 (exp p.4): 'What is the expiry date and control for exception EX-021?'",
+          "passed": true,
+          "detail": "fact=True, cited=['S1:p4-4'], search_top3_match=True"
+        },
+        {
+          "name": "03 Q7 (exp p.1): 'What is the status and control item for record ADM-009?'",
+          "passed": true,
+          "detail": "fact=True, cited=['S1:p1-1'], search_top3_match=True"
+        },
+        {
+          "name": "03 Q8 (exp p.1): 'What is the review note for SVC-022?'",
+          "passed": true,
+          "detail": "fact=True, cited=['S1:p1-1'], search_top3_match=True"
+        },
+        {
+          "name": "03 Q9 (exp p.2): 'What destruction certificate ticket is recorded for MED-350?'",
+          "passed": true,
+          "detail": "fact=True, cited=['S1:p2-2'], search_top3_match=True"
+        },
+        {
+          "name": "03 Q10 (exp p.1): 'What is the review window start and end date in the Access Review Record?'",
+          "passed": true,
+          "detail": "fact=True, cited=['S1:p1-1'], search_top3_match=True"
+        }
+      ]
+    }
+  ],
+  "qa_logs": [
+    {
+      "pdf": "01",
+      "question": "What is the location and status of asset AST-1003?",
+      "expected_fact": "DC-A / Perimeter",
+      "expected_page": 1,
+      "search_status": 200,
+      "search_mode": "hybrid",
+      "search_top_pages": [
+        [
+          3,
+          3,
+          "1. Asset inventory"
+        ],
+        [
+          1,
+          1,
+          "1. Asset inventory"
+        ],
+        [
+          2,
+          2,
+          "1. Asset inventory"
+        ]
+      ],
+      "rag_status": 200,
+      "answer": "The location of asset AST-1003 (Edge firewall Gate X9) is DC-A / Perimeter. Its status is Under review [S2].",
+      "citations": [
+        {
+          "index": 2,
+          "source_id": "S2",
+          "document_id": "20081ae7-60ec-4d73-8328-3ad0ccb9288a",
+          "chunk_index": 1,
+          "chunk_id": "6087baa4-1e43-4547-8b66-1568d9b8ed3b",
+          "title": "01_table_heavy_asset_register",
+          "page_start": 1,
+          "page_end": 1,
+          "heading": "1. Asset inventory",
+          "heading_path": [
+            "1. Asset inventory"
+          ],
+          "embedding_version": "p4-v3"
+        }
+      ],
+      "passed": true
+    },
+    {
+      "pdf": "01",
+      "question": "Which location and model correspond to asset AST-1018?",
+      "expected_fact": "Atlas R640",
+      "expected_page": 2,
+      "search_status": 200,
+      "search_mode": "hybrid",
+      "search_top_pages": [
+        [
+          2,
+          2,
+          "1. Asset inventory"
+        ],
+        [
+          1,
+          1,
+          "1. Asset inventory"
+        ],
+        [
+          3,
+          3,
+          "1. Asset inventory"
+        ]
+      ],
+      "rag_status": 200,
+      "answer": "Asset AST-1018 corresponds to the model \"Compute node Atlas R640\" and is located at \"DC-A / Rack 04\" [S1].",
+      "citations": [
+        {
+          "index": 1,
+          "source_id": "S1",
+          "document_id": "20081ae7-60ec-4d73-8328-3ad0ccb9288a",
+          "chunk_index": 3,
+          "chunk_id": "40dcffe4-4fa1-4c7b-b62d-c19e24e2697d",
+          "title": "01_table_heavy_asset_register",
+          "page_start": 2,
+          "page_end": 2,
+          "heading": "1. Asset inventory",
+          "heading_path": [
+            "1. Asset inventory"
+          ],
+          "embedding_version": "p4-v3"
+        }
+      ],
+      "passed": true
+    },
+    {
+      "pdf": "01",
+      "question": "In the lifecycle control matrix, what is the target time and required approval for Lost / stolen assets?",
+      "expected_fact": "Immediately",
+      "expected_page": 4,
+      "search_status": 200,
+      "search_mode": "hybrid",
+      "search_top_pages": [
+        [
+          4,
+          4,
+          "2. Lifecycle control matrix"
+        ],
+        [
+          2,
+          2,
+          "1. Asset inventory"
+        ],
+        [
+          1,
+          1,
+          "1. Asset inventory"
+        ]
+      ],
+      "rag_status": 200,
+      "answer": "For Lost / stolen assets in the lifecycle control matrix, the target time is \"Immediately\" and the required approval is from the \"Security Incident Manager\" [S1].",
+      "citations": [
+        {
+          "index": 1,
+          "source_id": "S1",
+          "document_id": "20081ae7-60ec-4d73-8328-3ad0ccb9288a",
+          "chunk_index": 6,
+          "chunk_id": "fc4f131e-97ef-4547-bbdd-d6e3152879a7",
+          "title": "01_table_heavy_asset_register",
+          "page_start": 4,
+          "page_end": 4,
+          "heading": "2. Lifecycle control matrix",
+          "heading_path": [
+            "2. Lifecycle control matrix"
+          ],
+          "embedding_version": "p4-v3"
+        }
+      ],
+      "passed": true
+    },
+    {
+      "pdf": "02",
+      "question": "For control AU-03, who is the owner and what is the review frequency?",
+      "expected_fact": "Records Manager",
+      "expected_page": 1,
+      "search_status": 200,
+      "search_mode": "hybrid",
+      "search_top_pages": [
+        [
+          2,
+          2,
+          "1. Control applicability"
+        ],
+        [
+          1,
+          1,
+          "1. Control applicability"
+        ],
+        [
+          3,
+          3,
+          "1. Control applicability"
+        ]
+      ],
+      "rag_status": 200,
+      "answer": "For control AU-03 (Authentication), the owner is the Records Manager and the review frequency is Per event [S2].",
+      "citations": [
+        {
+          "index": 2,
+          "source_id": "S2",
+          "document_id": "74e0e486-7bfe-4cf5-9a4e-f036e7823fbb",
+          "chunk_index": 1,
+          "chunk_id": "c92f8f30-a139-4d9d-a228-a2699ea8cbdc",
+          "title": "02_table_heavy_security_control_matrix",
+          "page_start": 1,
+          "page_end": 1,
+          "heading": "1. Control applicability",
+          "heading_path": [
+            "1. Control applicability"
+          ],
+          "embedding_version": "p4-v3"
+        }
+      ],
+      "passed": true
+    },
+    {
+      "pdf": "02",
+      "question": "For control TH-12, what is its family and owner?",
+      "expected_fact": "Third parties",
+      "expected_page": 2,
+      "search_status": 200,
+      "search_mode": "hybrid",
+      "search_top_pages": [
+        [
+          2,
+          2,
+          "1. Control applicability"
+        ],
+        [
+          2,
+          2,
+          "1. Control applicability"
+        ],
+        [
+          1,
+          1,
+          "1. Control applicability"
+        ]
+      ],
+      "rag_status": 200,
+      "answer": "Control TH-12 belongs to the \"Third parties\" family and its owner is \"Security Ops\" [S1].",
+      "citations": [
+        {
+          "index": 1,
+          "source_id": "S1",
+          "document_id": "74e0e486-7bfe-4cf5-9a4e-f036e7823fbb",
+          "chunk_index": 3,
+          "chunk_id": "63c487d6-0c33-438d-b4d8-b0640472dd9a",
+          "title": "02_table_heavy_security_control_matrix",
+          "page_start": 2,
+          "page_end": 2,
+          "heading": "1. Control applicability",
+          "heading_path": [
+            "1. Control applicability"
+          ],
+          "embedding_version": "p4-v3"
+        }
+      ],
+      "passed": true
+    },
+    {
+      "pdf": "02",
+      "question": "What is the expiry date and control for exception EX-021?",
+      "expected_fact": "2027-01-15",
+      "expected_page": 4,
+      "search_status": 200,
+      "search_mode": "hybrid",
+      "search_top_pages": [
+        [
+          4,
+          4,
+          "3. Exception register"
+        ],
+        [
+          2,
+          2,
+          "1. Control applicability"
+        ],
+        [
+          1,
+          1,
+          "1. Control applicability"
+        ]
+      ],
+      "rag_status": 200,
+      "answer": "The expiry date for exception EX-021 is 2027-01-15, and the control associated with it is DP-01. This exception is due to a partner endpoint supporting an older transport profile during migration, with compensating measures including excluding restricted data, gateway mediation, and daily connection review [S1].",
+      "citations": [
+        {
+          "index": 1,
+          "source_id": "S1",
+          "document_id": "74e0e486-7bfe-4cf5-9a4e-f036e7823fbb",
+          "chunk_index": 7,
+          "chunk_id": "11a63830-c0dd-4a95-a0cf-0442bbf38aa7",
+          "title": "02_table_heavy_security_control_matrix",
+          "page_start": 4,
+          "page_end": 4,
+          "heading": "3. Exception register",
+          "heading_path": [
+            "3. Exception register"
+          ],
+          "embedding_version": "p4-v3"
+        }
+      ],
+      "passed": true
+    },
+    {
+      "pdf": "03",
+      "question": "What is the status and control item for record ADM-009?",
+      "expected_fact": "Directory administration",
+      "expected_page": 1,
+      "search_status": 200,
+      "search_mode": "hybrid",
+      "search_top_pages": [
+        [
+          1,
+          1,
+          "Access Review Record"
+        ],
+        [
+          2,
+          2,
+          "Media Disposal and Exception Record"
+        ]
+      ],
+      "rag_status": 200,
+      "answer": "The status for record ADM-009 is \"Retain,\" and the control item is \"Directory administration\" [S1].",
+      "citations": [
+        {
+          "index": 1,
+          "source_id": "S1",
+          "document_id": "c58b1d65-b09e-4d24-b3a5-8a54b3f53447",
+          "chunk_index": 0,
+          "chunk_id": "eb938935-53c6-4188-ac90-069198f35d0e",
+          "title": "03_scanned_records_ocr_test",
+          "page_start": 1,
+          "page_end": 1,
+          "heading": "Access Review Record",
+          "heading_path": [
+            "Access Review Record"
+          ],
+          "embedding_version": "p4-v3"
+        }
+      ],
+      "passed": true
+    },
+    {
+      "pdf": "03",
+      "question": "What is the review note for SVC-022?",
+      "expected_fact": "overdue",
+      "expected_page": 1,
+      "search_status": 200,
+      "search_mode": "hybrid",
+      "search_top_pages": [
+        [
+          1,
+          1,
+          "Access Review Record"
+        ],
+        [
+          2,
+          2,
+          "Media Disposal and Exception Record"
+        ]
+      ],
+      "rag_status": 200,
+      "answer": "The review note for SVC-022 is: \"Service owner confirmation is overdue.\" [S1]",
+      "citations": [
+        {
+          "index": 1,
+          "source_id": "S1",
+          "document_id": "c58b1d65-b09e-4d24-b3a5-8a54b3f53447",
+          "chunk_index": 0,
+          "chunk_id": "eb938935-53c6-4188-ac90-069198f35d0e",
+          "title": "03_scanned_records_ocr_test",
+          "page_start": 1,
+          "page_end": 1,
+          "heading": "Access Review Record",
+          "heading_path": [
+            "Access Review Record"
+          ],
+          "embedding_version": "p4-v3"
+        }
+      ],
+      "passed": true
+    },
+    {
+      "pdf": "03",
+      "question": "What destruction certificate ticket is recorded for MED-350?",
+      "expected_fact": "REC-8894",
+      "expected_page": 2,
+      "search_status": 200,
+      "search_mode": "hybrid",
+      "search_top_pages": [
+        [
+          2,
+          2,
+          "Media Disposal and Exception Record"
+        ],
+        [
+          1,
+          1,
+          "Access Review Record"
+        ]
+      ],
+      "rag_status": 200,
+      "answer": "The destruction certificate ticket recorded for MED-350 is REC-8894 [S1].",
+      "citations": [
+        {
+          "index": 1,
+          "source_id": "S1",
+          "document_id": "c58b1d65-b09e-4d24-b3a5-8a54b3f53447",
+          "chunk_index": 1,
+          "chunk_id": "bd4f9ba3-6edb-4c7e-9305-23e87906a633",
+          "title": "03_scanned_records_ocr_test",
+          "page_start": 2,
+          "page_end": 2,
+          "heading": "Media Disposal and Exception Record",
+          "heading_path": [
+            "Media Disposal and Exception Record"
+          ],
+          "embedding_version": "p4-v3"
+        }
+      ],
+      "passed": true
+    },
+    {
+      "pdf": "03",
+      "question": "What is the review window start and end date in the Access Review Record?",
+      "expected_fact": [
+        "October",
+        "December",
+        "2026"
+      ],
+      "expected_page": 1,
+      "search_status": 200,
+      "search_mode": "hybrid",
+      "search_top_pages": [
+        [
+          1,
+          1,
+          "Access Review Record"
+        ],
+        [
+          2,
+          2,
+          "Media Disposal and Exception Record"
+        ]
+      ],
+      "rag_status": 200,
+      "answer": "The review window start date is 01 October 2026 and the end date is 31 December 2026 in the Access Review Record [S1].",
+      "citations": [
+        {
+          "index": 1,
+          "source_id": "S1",
+          "document_id": "c58b1d65-b09e-4d24-b3a5-8a54b3f53447",
+          "chunk_index": 0,
+          "chunk_id": "eb938935-53c6-4188-ac90-069198f35d0e",
+          "title": "03_scanned_records_ocr_test",
+          "page_start": 1,
+          "page_end": 1,
+          "heading": "Access Review Record",
+          "heading_path": [
+            "Access Review Record"
+          ],
+          "embedding_version": "p4-v3"
+        }
+      ],
+      "passed": true
+    }
+  ]
+}
