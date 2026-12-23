@@ -64,6 +64,15 @@ export async function listDocuments({
   return applyPageLimit(rows, effectiveSize)
 }
 
+export function getDocument(
+  tenantId: string,
+  documentId: string,
+): Promise<DocumentResponse> {
+  return apiRequest<DocumentResponse>(
+    `/tenants/${encodeURIComponent(tenantId)}/documents/${encodeURIComponent(documentId)}`,
+  )
+}
+
 export function getDocumentStatus(
   tenantId: string,
   documentId: string,

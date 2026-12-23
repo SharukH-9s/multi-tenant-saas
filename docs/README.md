@@ -7,6 +7,7 @@ All project documentation lives under `docs/`, organized by purpose. Only the re
 ### [Architecture](architecture/)
 End-to-end backend, pipeline designs, deep-dive analyses, and future improvement backlogs.
 - [`backend.md`](architecture/backend.md) — end-to-end backend architecture (crates, layers, `AppState`, middleware, auth/cookie mode, RLS + Option B.1, DB migrations `001..017`, shutdown)
+- [`roles-and-access.md`](architecture/roles-and-access.md) — tenant RBAC roles (`Owner`/`Admin`/`Member`/`Viewer`), PostgreSQL DB roles (`postgres`/`db_owner`/`app_runtime`), workspaces, and onboarding lifecycle
 - [`ingestion.md`](architecture/ingestion.md) — document ingestion pipeline, Docling layout-aware PDF parsing, selective vision enrichment (`vision-v2`), and outbox worker
 - [`search.md`](architecture/search.md) — hybrid search architecture (pgvector HNSW + PostgreSQL GIN + RRF + Option B.1 schema routing)
 - [`rag.md`](architecture/rag.md) — RAG pipeline architecture (`rag-v4`: retrieval, context assembly, `[S#]` citations, claim audit, risk-triggered verifier, SSE streaming)

@@ -30,3 +30,19 @@ export function formatFailureCode(code: string | null | undefined): string {
   }
   return code ? (labels[code] ?? 'Document processing failed') : 'No failure'
 }
+
+export function formatNumber(value: number): string {
+  return new Intl.NumberFormat('en-US').format(value)
+}
+
+export function formatUsd(value: number): string {
+  if (value === 0) return '$0.00'
+  if (value < 0.01) return `$${value.toFixed(6)}`
+  return `$${value.toFixed(4)}`
+}
+
+export function formatDateTime(iso: string): string {
+  const date = new Date(iso)
+  if (Number.isNaN(date.getTime())) return iso
+  return date.toLocaleString()
+}

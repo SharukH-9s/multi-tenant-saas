@@ -1,10 +1,19 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { useLocation } from 'react-router-dom'
-import { useQuery, useQueryClient } from '@tanstack/react-query'
+import {
+  useInfiniteQuery,
+  useQuery,
+  useQueryClient,
+} from '@tanstack/react-query'
 import { EmptyState } from '../../components/EmptyState'
 import { ErrorBanner } from '../../components/ErrorBanner'
 import { useAuth } from '../auth/AuthContext'
-import { acceptInvitation, listPendingInvitations } from './api'
+import {
+  acceptInvitation,
+  listPendingInvitations,
+  listTenants,
+  tenantsListKey,
+} from './api'
 import { CreateTenantForm } from './CreateTenantForm'
 
 export function TenantPickerPage() {
@@ -13,11 +22,25 @@ export function TenantPickerPage() {
   const queryClient = useQueryClient()
   const [acceptingId, setAcceptingId] = useState<string | null>(null)
   const [acceptError, setAcceptError] = useState<Error | null>(null)
+
+  const tenantsQuery = useInfiniteQuery({
+    queryKey: [...tenantsListKey()],
+    queryFn: ({ pageParam }) => listTenants({ after: pageParam }),
+    initialPageParam: undefined as string | undefined,
+    getNextPageParam: (lastPage) => lastPage.nextAfter ?? undefined,
+    enabled: status === 'authenticated',
+  })
+
   const invitations = useQuery({
     queryKey: ['invitations'],
     queryFn: listPendingInvitations,
     enabled: status === 'authenticated',
   })
+
+  const tenants = useMemo(
+    () => tenantsQuery.data?.pages.flatMap((page) => page.tenants) ?? [],
+    [tenantsQuery.data],
+  )
 
   const shouldAutoSelect =
     typeof location.state === 'object' &&
@@ -49,6 +72,7 @@ export function TenantPickerPage() {
       await acceptInvitation(tenantId)
       await refreshMe()
       await queryClient.invalidateQueries({ queryKey: ['invitations'] })
+      await queryClient.invalidateQueries({ queryKey: [...tenantsListKey()] })
       selectTenant(tenantId)
     } catch (caught) {
       setAcceptError(
@@ -76,7 +100,18 @@ export function TenantPickerPage() {
         <h1 className="text-2xl font-bold text-slate-900">
           Choose a workspace
         </h1>
-        {user.memberships.length === 0 ? (
+        {tenantsQuery.isLoading ? (
+          <p role="status" className="mt-4 text-sm text-slate-600">
+            Loading workspaces…
+          </p>
+        ) : tenantsQuery.isError ? (
+          <div className="mt-4">
+            <ErrorBanner
+              error={tenantsQuery.error}
+              onRetry={() => void tenantsQuery.refetch()}
+            />
+          </div>
+        ) : tenants.length === 0 ? (
           <div className="mt-4">
             <EmptyState
               title="No workspaces yet"
@@ -84,26 +119,50 @@ export function TenantPickerPage() {
             />
           </div>
         ) : (
-          <div className="mt-4 grid gap-3 sm:grid-cols-2">
-            {user.memberships.map((membership) => (
+          <>
+            <div className="mt-4 grid gap-3 sm:grid-cols-2">
+              {tenants.map((tenant) => (
+                <button
+                  key={tenant.tenant_id}
+                  type="button"
+                  onClick={() => selectTenant(tenant.tenant_id)}
+                  className="rounded-lg border border-slate-200 bg-white p-4 text-left shadow-sm transition-colors hover:border-blue-400"
+                >
+                  <span className="block font-semibold text-slate-900">
+                    {tenant.name}
+                  </span>
+                  <span className="mt-1 block text-sm text-slate-600">
+                    {tenant.slug}
+                  </span>
+                  <div className="mt-2 flex flex-wrap gap-1.5">
+                    <span className="inline-block rounded-full bg-slate-100 px-2.5 py-0.5 text-xs font-medium text-slate-700">
+                      {tenant.role}
+                    </span>
+                    <span className="inline-block rounded-full bg-blue-50 px-2.5 py-0.5 text-xs font-medium text-blue-800">
+                      {tenant.plan}
+                    </span>
+                    {tenant.status !== 'active' ? (
+                      <span className="inline-block rounded-full bg-amber-100 px-2.5 py-0.5 text-xs font-medium text-amber-800">
+                        {tenant.status}
+                      </span>
+                    ) : null}
+                  </div>
+                </button>
+              ))}
+            </div>
+            {tenantsQuery.hasNextPage ? (
               <button
-                key={membership.tenant_id}
                 type="button"
-                onClick={() => selectTenant(membership.tenant_id)}
-                className="rounded-lg border border-slate-200 bg-white p-4 text-left shadow-sm transition-colors hover:border-blue-400"
+                disabled={tenantsQuery.isFetchingNextPage}
+                onClick={() => void tenantsQuery.fetchNextPage()}
+                className="mt-4 rounded-md border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60"
               >
-                <span className="block font-semibold text-slate-900">
-                  {membership.name}
-                </span>
-                <span className="mt-1 block text-sm text-slate-600">
-                  {membership.slug}
-                </span>
-                <span className="mt-2 inline-block rounded-full bg-slate-100 px-2.5 py-0.5 text-xs font-medium text-slate-700">
-                  {membership.role}
-                </span>
+                {tenantsQuery.isFetchingNextPage
+                  ? 'Loading…'
+                  : 'Load more workspaces'}
               </button>
-            ))}
-          </div>
+            ) : null}
+          </>
         )}
       </section>
 

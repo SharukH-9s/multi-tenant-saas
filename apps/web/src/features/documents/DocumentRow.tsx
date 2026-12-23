@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { Link } from 'react-router-dom'
 import { useQueryClient } from '@tanstack/react-query'
 import { ConfirmDialog } from '../../components/ConfirmDialog'
 import { StatusBadge } from '../../components/StatusBadge'
@@ -110,7 +111,14 @@ export function DocumentRow({
       ) : null}
       <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
         <div className="min-w-0">
-          <h3 className="font-semibold text-slate-900">{document.title}</h3>
+          <h3 className="font-semibold text-slate-900">
+            <Link
+              to={`/t/${tenantId}/documents/${document.id}`}
+              className="hover:text-blue-700 hover:underline"
+            >
+              {document.title}
+            </Link>
+          </h3>
           <p className="truncate text-sm text-slate-600">
             {document.original_filename}
           </p>

@@ -1,8 +1,9 @@
 import { useState, type FormEvent } from 'react'
+import { useQueryClient } from '@tanstack/react-query'
 import { ErrorBanner } from '../../components/ErrorBanner'
 import { validateTenantName, validateTenantSlug } from '../../lib/validation'
 import { useAuth } from '../auth/AuthContext'
-import { createTenant } from './api'
+import { createTenant, tenantsListKey } from './api'
 
 function suggestedSlug(name: string): string {
   return name
@@ -15,6 +16,7 @@ function suggestedSlug(name: string): string {
 
 export function CreateTenantForm() {
   const { refreshMe, selectTenant } = useAuth()
+  const queryClient = useQueryClient()
   const [name, setName] = useState('')
   const [slug, setSlug] = useState('')
   const [slugEdited, setSlugEdited] = useState(false)
@@ -46,6 +48,7 @@ export function CreateTenantForm() {
     try {
       const tenant = await createTenant({ name: name.trim(), slug })
       await refreshMe()
+      await queryClient.invalidateQueries({ queryKey: [...tenantsListKey()] })
       selectTenant(tenant.id)
     } catch (caught) {
       setError(

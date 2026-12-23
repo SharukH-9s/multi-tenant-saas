@@ -55,6 +55,53 @@ export interface TenantResponse {
   updated_at: string
 }
 
+export interface UserTenantResponse {
+  tenant_id: string
+  name: string
+  slug: string
+  plan: string
+  status: 'active' | 'suspended'
+  role: TenantRole
+}
+
+export interface TenantDetailResponse extends TenantResponse {
+  role: TenantRole
+}
+
+export interface PatchTenantRequest {
+  name?: string
+  slug?: string
+  status?: 'active' | 'suspended'
+}
+
+export type MemberStatus = 'active' | 'invited' | 'suspended'
+
+export interface MemberResponse {
+  user_id: string
+  email: string
+  role: TenantRole
+  status: MemberStatus
+  joined_at: string
+}
+
+export interface UpdateMemberRequest {
+  role?: TenantRole
+  status?: 'active' | 'suspended'
+}
+
+export interface MembershipResponse {
+  id: string
+  user_id: string
+  role: TenantRole
+  status: MemberStatus
+  updated_at: string
+}
+
+export interface InviteMemberRequest {
+  email: string
+  role: TenantRole
+}
+
 export interface InvitationResponse {
   tenant_id: string
   tenant_name: string
@@ -145,9 +192,20 @@ export interface RagUsageSummary {
 export interface MessageStartPayload {
   request_id: string
   model: string
-  prompt_version: 'rag-v2'
+  prompt_version: string
   retrieval_mode: 'hybrid' | 'lexical_only'
   sources: SourceCitation[]
+}
+
+export interface RagAnswerResponse {
+  request_id: string
+  model: string
+  prompt_version: string
+  retrieval_mode: 'hybrid' | 'lexical_only'
+  answer: string
+  citations: SourceCitation[]
+  usage: RagUsageSummary
+  finish_reason: FinishReason
 }
 
 export interface TokenPayload {
@@ -165,4 +223,68 @@ export type FinishReason =
 
 export interface MessageEndPayload {
   finish_reason: FinishReason
+}
+
+export type UsageScope = 'tenant' | 'self'
+
+export interface ModelUsageRow {
+  provider: string
+  model: string
+  outcome: string
+  requests: number
+  input_tokens: number
+  output_tokens: number
+  embedding_tokens: number
+  estimated_cost_usd: number
+}
+
+export interface UsageResponse {
+  scope: UsageScope
+  from: string
+  to: string
+  total_requests: number
+  total_input_tokens: number
+  total_output_tokens: number
+  total_embedding_tokens: number
+  total_estimated_cost_usd: number
+  by_model: ModelUsageRow[]
+}
+
+export type AuditAction =
+  | 'tenant.created'
+  | 'tenant.updated'
+  | 'member.invited'
+  | 'member.joined'
+  | 'member.role_changed'
+  | 'member.removed'
+  | 'document.uploaded'
+  | 'document.deleted'
+  | 'document.retried'
+  | 'quota.exceeded'
+  | 'tenant.promoted'
+  | 'tenant.promotion_rolled_back'
+
+export type AuditResourceType = 'tenant' | 'membership' | 'document' | 'quota'
+
+export interface AuditLogItem {
+  id: string
+  tenant_id: string
+  actor_user_id: string | null
+  action: AuditAction | string
+  resource_type: AuditResourceType | string
+  resource_id: string | null
+  request_id: string | null
+  source_ip: string | null
+  metadata: Record<string, unknown>
+  created_at: string
+}
+
+export interface AuditCursor {
+  after_created_at: string
+  after_id: string
+}
+
+export interface AuditLogsResponse {
+  items: AuditLogItem[]
+  next_cursor: AuditCursor | null
 }

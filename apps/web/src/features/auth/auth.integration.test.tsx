@@ -84,6 +84,12 @@ describe('Auth and Tenant Onboarding integration', () => {
           memberships: [tenantA, tenantB],
         }),
       ),
+      http.get('/api/v1/tenants', () =>
+        HttpResponse.json([
+          { ...tenantA, plan: 'pro', status: 'active' },
+          { ...tenantB, plan: 'free', status: 'active' },
+        ]),
+      ),
       http.get('/api/v1/invitations', () => HttpResponse.json([])),
       http.get('/api/v1/tenants/tenant-a/documents', () =>
         HttpResponse.json([
@@ -125,7 +131,9 @@ describe('Auth and Tenant Onboarding integration', () => {
     ).toBeTruthy()
 
     // Select Acme Corp -> enters /t/tenant-a/documents
-    await user.click(screen.getByRole('button', { name: /Acme Corp/i }))
+    await user.click(
+      await screen.findByRole('button', { name: /Acme Corp/i }),
+    )
     expect(await screen.findByText('Alpha Handbook')).toBeTruthy()
     expect(screen.getByRole('link', { name: 'Search' })).toBeTruthy()
     expect(screen.getByRole('link', { name: 'Ask' })).toBeTruthy()
@@ -137,7 +145,9 @@ describe('Auth and Tenant Onboarding integration', () => {
     ).toBeTruthy()
 
     // Switch to Beta Labs -> Tenant A's cached documents are purged immediately
-    await user.click(screen.getByRole('button', { name: /Beta Labs/i }))
+    await user.click(
+      await screen.findByRole('button', { name: /Beta Labs/i }),
+    )
     await waitFor(() => {
       expect(screen.queryByText('Alpha Handbook')).toBeNull()
     })

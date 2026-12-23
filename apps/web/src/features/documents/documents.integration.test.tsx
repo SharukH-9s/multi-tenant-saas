@@ -162,4 +162,44 @@ describe('Documents lifecycle integration', () => {
     expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull()
     expect(screen.queryByRole('button', { name: 'Delete' })).toBeNull()
   })
+
+  it('navigates to DocumentDetailPage and loads GET /documents/{id} metadata', async () => {
+    const user = userEvent.setup()
+    const doc: DocumentResponse = {
+      id: 'doc-detail-1',
+      title: 'Quarterly Report',
+      original_filename: 'q4.pdf',
+      content_hash: 'abc123sha256hash',
+      mime_type: 'application/pdf',
+      size_bytes: 4096,
+      status: 'ready',
+      chunk_count: 12,
+      uploaded_by: 'user-1',
+      failure_code: null,
+      created_at: '2026-01-01T00:00:00Z',
+      updated_at: '2026-01-02T00:00:00Z',
+    }
+
+    server.use(
+      ...authHandlers('owner'),
+      http.get('/api/v1/tenants/tenant-1/documents', () =>
+        HttpResponse.json([doc]),
+      ),
+      http.get('/api/v1/tenants/tenant-1/documents/doc-detail-1', () =>
+        HttpResponse.json(doc),
+      ),
+    )
+
+    renderApp(['/t/tenant-1/documents'])
+
+    await user.click(
+      await screen.findByRole('link', { name: 'Quarterly Report' }),
+    )
+    expect(
+      await screen.findByRole('heading', { name: 'Quarterly Report' }),
+    ).toBeTruthy()
+    expect(screen.getByText('abc123sha256hash')).toBeTruthy()
+    expect(screen.getByText('application/pdf')).toBeTruthy()
+    expect(screen.getByText('12')).toBeTruthy()
+  })
 })

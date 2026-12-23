@@ -272,4 +272,66 @@ describe('Search and RAG Ask integration', () => {
     expect(screen.getByText('Partial answer...')).toBeTruthy()
     expect(screen.getByRole('button', { name: 'Retry' })).toBeTruthy()
   })
+
+  it('sends search limit and supports Standard (verified JSON) RAG with top_k', async () => {
+    const user = userEvent.setup()
+    let capturedSearchBody: Record<string, unknown> | null = null
+    let capturedRagBody: Record<string, unknown> | null = null
+
+    server.use(
+      ...baseHandlers(),
+      http.post('/api/v1/tenants/tenant-1/search', async ({ request }) => {
+        capturedSearchBody = (await request.json()) as Record<string, unknown>
+        return HttpResponse.json({ mode: 'hybrid', results: [] })
+      }),
+      http.post('/api/v1/tenants/tenant-1/rag/ask', async ({ request }) => {
+        capturedRagBody = (await request.json()) as Record<string, unknown>
+        return HttpResponse.json({
+          request_id: 'req-std-1',
+          model: 'gpt-4o-mini',
+          prompt_version: 'rag-v4',
+          retrieval_mode: 'hybrid',
+          answer: 'MFA is mandatory for all users [S1].',
+          citations: [sourceS1],
+          usage: {
+            input_tokens: 200,
+            output_tokens: 25,
+            embedding_tokens: 10,
+            estimated_cost_usd: 0.00015,
+          },
+          finish_reason: 'stop',
+        })
+      }),
+    )
+
+    renderApp(['/t/tenant-1/search'])
+    await user.type(await screen.findByLabelText('Search query'), 'MFA')
+    const limitInput = screen.getByLabelText('Max results (1–50)')
+    await user.clear(limitInput)
+    await user.type(limitInput, '25')
+    await user.click(screen.getByRole('button', { name: 'Search' }))
+    expect(await screen.findByText('No results')).toBeTruthy()
+    expect(capturedSearchBody).toEqual({ query: 'MFA', limit: 25 })
+
+    await user.click(screen.getByRole('link', { name: 'Ask' }))
+    await user.type(
+      await screen.findByLabelText('Question'),
+      'Verify MFA rule?',
+    )
+    await user.selectOptions(
+      screen.getByLabelText('Response mode'),
+      'standard',
+    )
+    const topKInput = screen.getByLabelText('Max sources (1–20)')
+    await user.clear(topKInput)
+    await user.type(topKInput, '12')
+    await user.click(screen.getByRole('button', { name: 'Ask' }))
+
+    expect(await screen.findByText(/MFA is mandatory for all users/)).toBeTruthy()
+    expect(screen.getByRole('button', { name: '[S1]' })).toBeTruthy()
+    expect(capturedRagBody).toEqual({
+      question: 'Verify MFA rule?',
+      top_k: 12,
+    })
+  })
 })

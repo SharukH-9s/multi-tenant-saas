@@ -3,11 +3,11 @@ import { useParams } from 'react-router-dom'
 import { DocumentFilterPicker } from '../../components/DocumentFilterPicker'
 import { ErrorBanner } from '../../components/ErrorBanner'
 import { ApiError } from '../../lib/api/errors'
-import { validateQuestion } from '../../lib/validation'
+import { validateQuestion, validateRagTopK } from '../../lib/validation'
 import type { StreamErrorPayload } from '../../lib/api/types'
 import { AnswerView } from './AnswerView'
 import { SourceCardList } from './SourceCardList'
-import { useRagStream } from './useRagStream'
+import { useRagStream, type AskMode } from './useRagStream'
 
 function isStreamErrorPayload(
   value: unknown,
@@ -31,6 +31,8 @@ export function AskPage() {
 function AskWorkspace({ tenantId }: { tenantId: string }) {
   const stream = useRagStream(tenantId)
   const [question, setQuestion] = useState('')
+  const [mode, setMode] = useState<AskMode>('stream')
+  const [topKInput, setTopKInput] = useState('8')
   const [documentIds, setDocumentIds] = useState<string[]>([])
   const [validationError, setValidationError] = useState<string | null>(null)
 
@@ -41,8 +43,17 @@ function AskWorkspace({ tenantId }: { tenantId: string }) {
       setValidationError(error)
       return
     }
+    const parsedTopK = Number(topKInput)
+    const topKError = validateRagTopK(parsedTopK)
+    if (topKError) {
+      setValidationError(topKError)
+      return
+    }
     setValidationError(null)
-    void stream.ask(question.trim(), documentIds)
+    void stream.ask(question.trim(), documentIds, {
+      topK: parsedTopK,
+      mode,
+    })
   }
 
   // Strictly verified citations once complete; preview sources while streaming or interrupted before citations arrive
@@ -66,7 +77,11 @@ function AskWorkspace({ tenantId }: { tenantId: string }) {
 
   const retryQuestion = () => {
     if (stream.state.question) {
-      void stream.ask(stream.state.question, documentIds)
+      const parsedTopK = Number(topKInput)
+      void stream.ask(stream.state.question, documentIds, {
+        topK: Number.isInteger(parsedTopK) ? parsedTopK : 8,
+        mode: stream.state.mode,
+      })
     }
   }
 
@@ -104,6 +119,42 @@ function AskWorkspace({ tenantId }: { tenantId: string }) {
             <p className="mt-1 text-xs text-slate-600">
               {question.trim().length}/2000
             </p>
+          </div>
+          <div className="flex flex-wrap items-end gap-4">
+            <div>
+              <label
+                className="block text-sm font-medium text-slate-900"
+                htmlFor="rag-mode"
+              >
+                Response mode
+              </label>
+              <select
+                id="rag-mode"
+                value={mode}
+                onChange={(event) => setMode(event.target.value as AskMode)}
+                className="mt-1 rounded-md border border-slate-300 bg-white px-3 py-1.5 text-sm text-slate-900"
+              >
+                <option value="stream">Stream (live)</option>
+                <option value="standard">Standard (verified JSON)</option>
+              </select>
+            </div>
+            <div>
+              <label
+                className="block text-sm font-medium text-slate-900"
+                htmlFor="rag-top-k"
+              >
+                Max sources (1–20)
+              </label>
+              <input
+                id="rag-top-k"
+                type="number"
+                min={1}
+                max={20}
+                value={topKInput}
+                onChange={(event) => setTopKInput(event.target.value)}
+                className="mt-1 w-28 rounded-md border border-slate-300 bg-white px-3 py-1.5 text-sm text-slate-900"
+              />
+            </div>
           </div>
           <DocumentFilterPicker
             tenantId={tenantId}
@@ -271,8 +322,10 @@ function AskWorkspace({ tenantId }: { tenantId: string }) {
                 Diagnostics
               </summary>
               <p className="mt-2">
-                Model: {stream.state.model ?? 'Unknown'} · Retrieval:{' '}
-                {stream.state.retrievalMode ?? 'Unknown'}
+                Model: {stream.state.model ?? 'Unknown'} · Prompt:{' '}
+                {stream.state.promptVersion ?? 'Unknown'} · Retrieval:{' '}
+                {stream.state.retrievalMode ?? 'Unknown'} · Mode:{' '}
+                {stream.state.mode}
               </p>
               <p>
                 Input tokens: {stream.state.usage.input_tokens} · Output tokens:{' '}
