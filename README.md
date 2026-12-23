@@ -24,15 +24,16 @@ portfolio-engine/
 │   ├── common-storage/     # Object storage abstraction (S3/MinIO, local FS, in-memory)
 │   └── common-messaging/   # Ingestion event schema and Redis Streams client
 ├── apps/
-│   └── tenant-saas/        # Axum API, ingestion worker, and `promote-tenant` operator CLI (`migrations/001..016`)
+│   ├── tenant-saas/        # Axum API, ingestion worker, and `promote-tenant` operator CLI (`migrations/001..017`)
+│   └── web/                # React 19 + TypeScript + Vite SPA (auth, tenants, documents, search, streaming RAG)
 ├── tests/                  # Integration, security, relevance eval, and k6/Rust performance suites
 ├── scripts/                # Automated PostgreSQL backup & restore drill (`backup-restore-drill.{ps1,sh}`)
-├── infra/                  # Docker Compose (Postgres+pgvector, Redis, MinIO, optional OTel/Prometheus/Grafana)
+├── infra/                  # Docker Compose (Postgres+pgvector, Redis, MinIO, Docling, optional OTel/Prometheus/Grafana/app)
 └── docs/
+    ├── README.md           # Documentation index
     ├── adr/                # Architecture Decision Records (ADR-001 – ADR-010)
     ├── api/                # HTTP API references (documents, search, rag, audit)
-    ├── architecture/       # Design notes (ingestion, search)
-    ├── benchmarks/         # Measured Phase 5 search/promotion & Phase 7 hardening reports
+    ├── architecture/       # End-to-end backend, ingestion, search, RAG (`rag-v4`), and P2 backlogs
     └── runbooks/           # Operational runbooks (orphan-cleanup, ingestion-recovery, search-indexes, tenant-promotion, backup-and-restore)
 ```
 
@@ -41,8 +42,11 @@ portfolio-engine/
 ```sh
 cp .env.example .env
 
-# Start PostgreSQL, Redis and MinIO-compatible storage (bucket is created automatically)
+# Start PostgreSQL, Redis, MinIO, and the hardened Docling PDF parser sidecar
 docker compose -f infra/docker-compose.yml up -d --wait
+
+# Optional: start containerized API (:8080), worker, and web SPA (:8081)
+# docker compose -f infra/docker-compose.yml --profile app up -d --build
 
 # Start the API. With APP_ENV=development it applies migrations first,
 # using DATABASE_MIGRATION_URL (the db_owner account).
@@ -260,13 +264,20 @@ The command exits `0` on success and logs structured `ReconcileReport` counters.
 | `SWEEP_INTERVAL_SECS` | integer | `15` | How often the sweeper runs |
 | `OUTBOX_POLL_MS` / `OUTBOX_BATCH` / `OUTBOX_CLAIM_SECS` | integer | `200` / `50` / `30` | Outbox publisher polling, batch size and claim lifetime |
 | `PARSE_TIMEOUT_SECS` / `MAX_PDF_PAGES` / `MAX_EXTRACTED_CHARS` | integer | `60` / `500` / `5000000` | Parser limits |
-| `CHUNK_TARGET_TOKENS` / `CHUNK_OVERLAP_TOKENS` / `MAX_CHUNKS_PER_DOC` | integer | `500` / `75` / `2000` | Chunking |
+| `PDF_PARSER` | string | `builtin` | PDF parser backend: `builtin` (Rust `pdf-extract`) or `docling` (layout-aware Docling sidecar; `.env` uses `docling` with Compose) |
+| `DOCLING_BASE_URL` / `DOCLING_TIMEOUT_SECS` | URL / integer | `http://127.0.0.1:5001` / `180` | Docling sidecar endpoint and request timeout |
+| `DOCLING_DO_OCR` / `DOCLING_TABLE_MODE` | bool / string | `true` / `accurate` | Selective OCR and table structure mode (`fast` \| `accurate`) |
+| `VISION_PROVIDER` / `VISION_MODEL` | string | `disabled` / `LLM_MODEL` | Selective vision enrichment (`disabled` \| `openai` \| `fake` [non-prod only]) |
+| `VISION_MAX_FIGURES_PER_DOC` / `VISION_FAIL_OPEN` | integer / bool | `15` / `true` | Safety cap per PDF and fail-open policy on vision timeouts/outages |
+| `CHUNK_TARGET_TOKENS` / `CHUNK_OVERLAP_TOKENS` / `MAX_CHUNKS_PER_DOC` | integer | `500` / `75` / `2000` | Chunking (`EMBEDDING_VERSION=p4-v3`) |
 | `EMBEDDING_PROVIDER` | string | `fake` | `fake` (offline, no meaning) or `openai` (any OpenAI-compatible endpoint) |
 | `EMBEDDING_MODEL` | string | `text-embedding-3-small` | Also selects the tokenizer |
 | `EMBEDDING_DIM` | integer | `1536` | Must be 1536 (fixed by the `vector(1536)` column) |
 | `EMBEDDING_BATCH` / `EMBEDDING_TIMEOUT_SECS` | integer | `32` / `30` | Inputs per provider request, request timeout |
 | `EMBEDDING_API_KEY` | string | — | Required when `EMBEDDING_PROVIDER=openai` |
 | `EMBEDDING_BASE_URL` | URL | `https://api.openai.com/v1` | For compatible providers |
+| `LLM_PROVIDER` / `LLM_MODEL` | string | `fake` / `gpt-4o-mini` | `fake` (offline) or `openai` (OpenAI-compatible `/chat/completions`) |
+| `RAG_VERIFICATION_ENABLED` | bool | `true` (`openai`) / `false` (`fake`) | Risk-triggered grounding verification & repair pass on `/rag/ask` |
 
 ### Clean restart
 
@@ -293,6 +304,18 @@ POSTGRES_HOST_PORT=5433 docker compose -f infra/docker-compose.yml up -d --wait
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo test --workspace
+```
+
+### Frontend (`apps/web`)
+
+```sh
+cd apps/web
+npm ci
+npm run dev          # Vite dev server (proxies /api to http://127.0.0.1:8080)
+npm run lint
+npm run typecheck
+npm test             # Vitest unit tests
+npm run test:e2e     # Playwright end-to-end suite
 ```
 
 ## Docker image

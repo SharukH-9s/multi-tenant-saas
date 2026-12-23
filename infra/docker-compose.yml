@@ -12,6 +12,7 @@ services:
       - ../.env
     environment:
       DATABASE_URL: ${DOCKER_DATABASE_URL:-postgres://app_runtime:runtime_password@postgres:5432/tenant_saas}
+      DATABASE_MIGRATION_URL: ${DOCKER_DATABASE_MIGRATION_URL:-postgres://db_owner:owner_password@postgres:5432/tenant_saas}
       REDIS_URL: ${DOCKER_REDIS_URL:-redis://redis:6379}
       OBJECT_STORAGE_ENDPOINT: ${DOCKER_OBJECT_STORAGE_ENDPOINT:-http://minio:9000}
       AUTH_RATE_LIMIT_TRUSTED_PROXY_HOPS: ${DOCKER_TRUSTED_PROXY_HOPS:-1}

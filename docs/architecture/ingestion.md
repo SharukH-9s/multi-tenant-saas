@@ -1,7 +1,7 @@
 # Ingestion Architecture
 
-**Scope**: how an uploaded document becomes searchable chunks (Phase 4).
-**Decisions**: [ADR-007](../adr/ADR-007-ingestion-outbox-worker.md) and `phase4_implementation_plan.md` §2.
+**Scope**: how an uploaded document becomes searchable chunks (Phase 4 + Docling layout parsing + selective vision enrichment).
+**Decisions**: [ADR-007](../adr/ADR-007-ingestion-outbox-worker.md).
 **Operations**: [ingestion-recovery runbook](../runbooks/ingestion-recovery.md).
 
 ---
@@ -48,15 +48,26 @@ A `retry_scheduled` job is never claimable directly. Only the sweeper moves it b
 event ─► [tx A] lock document, claim job (new lease_token, attempts+1),
                 document → processing                                   commit
       ─► download object, check size_bytes and sha256 = content_hash    (no tx)
-      ─► parse + normalize      PDF: isolated worker `--internal-parse-pdf`
-                                under PARSE_TIMEOUT_SECS + pre-flight caps;
-                                txt/md: spawn_blocking                  (no tx)
-      ─► chunk                  spawn_blocking                          (no tx)
+      ─► parse + normalize      PDF: Rust pre-flight checks (encryption, cycles,
+                                page/stream caps) -> `PDF_PARSER=builtin`
+                                (isolated `--internal-parse-pdf` subprocess) or
+                                `PDF_PARSER=docling` (hardened `docling-serve`
+                                layout/TableFormer/OCR + `docling_mapper`);
+                                txt/md: `spawn_blocking`                (no tx)
+      ─► vision enrich (opt.)   `VISION_PROVIDER=openai|fake` on Docling crops:
+                                `figure_filter` (size, repeated-logo dedup,
+                                badge-strip grouping, cap) -> `VisionProvider`
+                                (`vision-v2`) with fail-open + OCR fallback;
+                                quota check + lease heartbeat + circuit breaker
+                                                                        (no tx)
+      ─► chunk                  Table- & section-aware chunker (`p4-v3`)
+                                via `spawn_blocking`                    (no tx)
       ─► embed in batches       pre-embed monthly quota + circuit breaker,
                                 token-budgeted batches, 3x transient retry,
                                 lease extended after every batch        (no tx)
       ─► [tx B] lock document (must still be processing), check lease,
-                replace chunks, insert usage_records ('ingestion_embed'),
+                replace chunks, insert usage_records
+                (`ingestion_embed`, and `ingestion_vision` if used),
                 document → ready, job → succeeded                       commit
       ─► XACK
 ```
@@ -67,7 +78,7 @@ Tx B refuses to write when the lease token changed or the document is no longer 
 
 Chunks are replaced with delete-then-insert in tx B. Together with `UNIQUE (tenant_id, document_id, chunk_index)` this makes duplicate events harmless: processing the same document twice leaves exactly one set of chunks. A document that would produce more than `MAX_CHUNKS_PER_DOC` chunks fails with `DOCUMENT_TOO_LARGE`. It is never truncated.
 
-Each chunk records `embedding_model` (tagged `fake:<model>` when the offline fake embedder is active) and `embedding_version` (`p4-v2`: parser + normalizer + chunker version), so a future re-chunk or re-embed can find stale rows. Ingestion token usage and estimated USD spend are metered in `usage_records` (`operation = 'ingestion_embed'`).
+Each chunk records `embedding_model` (tagged `fake:<model>` when the offline fake embedder is active), `embedding_version` (`p4-v3`: layout-aware parser + normalizer + table/section chunker version), and provenance metadata in `document_chunks.metadata` (`element_type`, `source_type`, `parser`, `parser_version`, `vision_model`, `figure_id`, `caption`, `bbox`), so a future re-chunk or re-embed can identify older rows. Ingestion embedding and vision token usage and estimated USD spend are metered in `usage_records` (`operation = 'ingestion_embed'` and `'ingestion_vision'`, migration `017`).
 
 ## 4. Lock order
 
@@ -101,7 +112,7 @@ Written to `documents.failure_code` and `ingestion_jobs.last_error_code`. `failu
 | Code | Kind | Meaning |
 |---|---|---|
 | `PARSE_FAILED` | permanent | Parser error or panic (corrupt or encrypted PDF, invalid UTF-8) |
-| `DOCUMENT_EMPTY` | permanent | No text after normalization. Scanned PDFs without a text layer land here (no OCR) |
+| `DOCUMENT_EMPTY` | permanent | No extractable text or vision captions after normalization (e.g., scanned PDF when `PDF_PARSER=builtin` is active without OCR) |
 | `DOCUMENT_TOO_LARGE` | permanent | Over `MAX_PDF_PAGES`, `MAX_EXTRACTED_CHARS`, `MAX_CHUNKS_PER_DOC` or `MAX_UPLOAD_BYTES` |
 | `UNSUPPORTED_FORMAT` | permanent | MIME type the parser does not handle |
 | `OBJECT_MISSING` | permanent | Stored object not found |
@@ -109,6 +120,7 @@ Written to `documents.failure_code` and `ingestion_jobs.last_error_code`. `failu
 | `EMBEDDING_REJECTED` | permanent | Provider returned a 4xx other than 401, 403 or 429 |
 | `EMBEDDING_INVALID_RESPONSE` | permanent | Wrong vector count or dimension, NaN or Inf, or an oversized body |
 | `STORAGE_UNAVAILABLE` | transient | Object storage unreachable |
+| `PARSER_UNAVAILABLE` | transient | Docling sidecar 5xx, timeout, connection error, or open circuit breaker |
 | `EMBEDDING_UNAVAILABLE` | transient | 429, 5xx, timeout, connection error, or 401/403 (a bad key is an operator fix, so it waits in retry) |
 | `DATABASE_UNAVAILABLE` | transient | PostgreSQL unreachable mid-job |
 | `PARSE_TIMEOUT` | transient | Parser exceeded `PARSE_TIMEOUT_SECS` (capped at 1 retry / 2 total attempts) |
@@ -128,5 +140,9 @@ All keys and defaults are listed in `.env.example` under `INGESTION` and `EMBEDD
 | `JOB_LEASE_SECS` | 300 | Also the "stale pending" threshold and the `XAUTOCLAIM` idle time |
 | `JOB_MAX_ATTEMPTS` | 5 | Per job. A manual retry creates a new job with fresh attempts |
 | `SWEEP_INTERVAL_SECS` | 15 | Upper bound on how late a due retry starts |
+| `PDF_PARSER` | `builtin` | `builtin` (Rust `pdf-extract` subprocess) or `docling` (hardened `docling-serve` sidecar with `TableFormer`, selective OCR, and figure crops) |
+| `DOCLING_BASE_URL` / `DOCLING_TIMEOUT_SECS` | `http://127.0.0.1:5001` / `180` | Docling sidecar URL and request timeout (`DOCLING_MAX_CONCURRENCY=2`, `DOCLING_DO_OCR=true`, `DOCLING_TABLE_MODE=accurate`) |
+| `VISION_PROVIDER` | `disabled` | `disabled`, `openai` (selective figure captioning via `vision-v2`), or `fake` (rejected when `APP_ENV=production`) |
+| `VISION_MAX_FIGURES_PER_DOC` / `VISION_FAIL_OPEN` | `15` / `true` | Safety cap per PDF and fail-open behavior (retaining text/tables + OCR fallback on vision outage) |
 | `EMBEDDING_PROVIDER` | `fake` | `fake` vectors are deterministic and have **no semantic meaning**. Use `openai` for any relevance measurement |
 | `EMBEDDING_DIM` | 1536 | Fixed by the `vector(1536)` column. Config rejects other values |

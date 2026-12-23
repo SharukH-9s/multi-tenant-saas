@@ -28,8 +28,9 @@ use tracing::{info, warn};
 
 use crate::{
     ai::{
-        embed_in_batches, format_figure_section_text, BatchEmbedOutcome, EmbeddingError, LlmError,
-        VisionCaptionRequest, VisionCaptionResult, VisionProvider, VISION_PROMPT_VERSION,
+        embed_in_batches, format_figure_ocr_fallback_text, format_figure_section_text,
+        BatchEmbedOutcome, EmbeddingError, LlmError, VisionCaptionRequest, VisionCaptionResult,
+        VisionProvider, VISION_PROMPT_VERSION,
     },
     app_state::AppState,
     domain::{
@@ -650,14 +651,42 @@ enum FigureCaptionOutcome {
         output_tokens: u64,
     },
     Decorative {
+        members: Vec<ExtractedFigure>,
         input_tokens: u64,
         output_tokens: u64,
     },
     Aborted {
+        members: Vec<ExtractedFigure>,
         code: FailureCode,
         detail: &'static str,
         retry_after: Option<Duration>,
     },
+}
+
+fn push_metric_ocr_fallbacks(members: &[ExtractedFigure], out: &mut Vec<(usize, usize, Section)>) {
+    for fig in members {
+        if !figure_filter::has_metric_embedded_text(&fig.embedded_text) {
+            continue;
+        }
+        if let Some(text) = format_figure_ocr_fallback_text(fig) {
+            out.push((
+                fig.insert_after_section,
+                fig.figure_index,
+                Section {
+                    text,
+                    page: Some(fig.page),
+                    heading: fig.heading.clone(),
+                    heading_path: fig.heading_path.clone(),
+                    heading_level: None,
+                    element_type: ElementType::Figure,
+                    source_type: SourceType::Extracted,
+                    figure_id: Some(fig.figure_id.clone()),
+                    caption: fig.caption.clone(),
+                    bbox: fig.bbox.clone(),
+                },
+            ));
+        }
+    }
 }
 
 async fn caption_figures(
@@ -677,22 +706,38 @@ async fn caption_figures(
     let provider = vision.provider_name();
     let model = vision.model().to_owned();
 
-    let report = figure_filter::select_figures(&document.figures, cfg);
+    let report = figure_filter::select_figure_groups(&document.figures, cfg);
     for (reason, count) in &report.skipped_by_reason {
         metrics::counter!("ai_vision_figures_total", "decision" => *reason)
             .increment(*count as u64);
     }
+    let selected_member_count: usize = report.groups.iter().map(|g| g.members.len()).sum();
     info!(
         total_figures = document.figures.len(),
-        selected_figures = report.selected.len(),
+        selected_groups = report.groups.len(),
+        selected_figures = selected_member_count,
         skipped_figures = report.skipped_total(),
         skipped_reasons = ?report.skipped_by_reason,
         "figure filter completed"
     );
 
-    if report.selected.is_empty() {
+    let mut captioned_sections: Vec<(usize, usize, Section)> = Vec::new();
+    let capped_metric_owned: Vec<ExtractedFigure> =
+        report.capped_metric_figures.into_iter().cloned().collect();
+    push_metric_ocr_fallbacks(&capped_metric_owned, &mut captioned_sections);
+
+    if report.groups.is_empty() {
+        if !captioned_sections.is_empty() {
+            insert_figure_sections(document, captioned_sections);
+        }
         return Ok(None);
     }
+
+    let selected_groups: Vec<Vec<ExtractedFigure>> = report
+        .groups
+        .into_iter()
+        .map(|g| g.members.into_iter().cloned().collect())
+        .collect();
 
     match check_pre_embed_quota(deps, claimed).await {
         Ok(()) => {}
@@ -701,19 +746,25 @@ async fn caption_figures(
             detail,
             retry_after,
         }) => {
-            for fig in &report.selected {
-                warn!(
-                    figure_id = %fig.figure_id,
-                    status = "caption_skipped",
-                    reason = "quota_exhausted",
-                    page = fig.page,
-                    retryable = true,
-                    "skipping vision captioning due to tenant quota"
-                );
+            for group in &selected_groups {
+                for fig in group {
+                    warn!(
+                        figure_id = %fig.figure_id,
+                        status = "caption_skipped",
+                        reason = "quota_exhausted",
+                        page = fig.page,
+                        retryable = true,
+                        "skipping vision captioning due to tenant quota"
+                    );
+                }
+                push_metric_ocr_fallbacks(group, &mut captioned_sections);
             }
             metrics::counter!("ai_vision_figures_total", "decision" => "quota_exhausted")
-                .increment(report.selected.len() as u64);
+                .increment(selected_member_count as u64);
             if cfg.vision_fail_open {
+                if !captioned_sections.is_empty() {
+                    insert_figure_sections(document, captioned_sections);
+                }
                 return Ok(None);
             }
             return Err(Stop::Failed {
@@ -725,15 +776,13 @@ async fn caption_figures(
         Err(other) => return Err(other),
     }
 
-    let selected: Vec<ExtractedFigure> = report.selected.into_iter().cloned().collect();
     let concurrency = cfg.vision_concurrency.max(1);
     let per_attempt_timeout = Duration::from_secs(cfg.vision_timeout_secs);
 
     let mut total_input_tokens = 0u64;
     let mut total_output_tokens = 0u64;
-    let mut captioned_sections: Vec<(usize, usize, Section)> = Vec::new();
 
-    for (wave_idx, wave) in selected.chunks(concurrency).enumerate() {
+    for (wave_idx, wave) in selected_groups.chunks(concurrency).enumerate() {
         if wave_idx > 0
             && matches!(
                 ingestion_repo::extend_lease(
@@ -763,21 +812,22 @@ async fn caption_figures(
             return Err(Stop::Superseded);
         }
 
-        let futs = wave.iter().map(|fig| {
+        let futs = wave.iter().map(|group_members| {
             let vision = vision.clone();
             let breaker = deps.state.vision_breaker.clone();
             let detail = cfg.vision_detail.clone();
             let max_output_tokens = cfg.vision_max_output_tokens;
-            let fig = fig.clone();
+            let members = group_members.clone();
+            let primary = members[0].clone();
             let model_label = model.clone();
 
             async move {
                 if breaker.is_open() {
                     warn!(
-                        figure_id = %fig.figure_id,
+                        figure_id = %primary.figure_id,
                         status = "caption_skipped",
                         reason = "circuit_open",
-                        page = fig.page,
+                        page = primary.page,
                         retryable = true,
                         "vision circuit breaker open; skipping figure"
                     );
@@ -789,15 +839,17 @@ async fn caption_figures(
                     )
                     .increment(1);
                     metrics::counter!("ai_vision_figures_total", "decision" => "circuit_open")
-                        .increment(1);
+                        .increment(members.len() as u64);
                     return FigureCaptionOutcome::Aborted {
+                        members,
                         code: FailureCode::ParserUnavailable,
                         detail: "vision circuit breaker open",
                         retry_after: Some(Duration::from_secs(15)),
                     };
                 }
 
-                let req = VisionCaptionRequest::from_figure(&fig, &detail, max_output_tokens);
+                let req =
+                    VisionCaptionRequest::from_figure_group(&members, &detail, max_output_tokens);
                 let fig_started = Instant::now();
                 let res =
                     caption_figure_with_retry(vision.as_ref(), &req, per_attempt_timeout).await;
@@ -828,24 +880,27 @@ async fn caption_figures(
 
                         if is_decorative {
                             info!(
-                                figure_id = %fig.figure_id,
+                                figure_id = %req.figure_id,
                                 status = "caption_skipped",
                                 reason = "decorative",
-                                page = fig.page,
+                                page = primary.page,
                                 retryable = false,
                                 "vision classified figure as decorative"
                             );
                             metrics::counter!("ai_vision_figures_total", "decision" => "decorative")
-                                .increment(1);
+                                .increment(members.len() as u64);
                             FigureCaptionOutcome::Decorative {
+                                members,
                                 input_tokens: in_tok,
                                 output_tokens: out_tok,
                             }
                         } else {
                             metrics::counter!("ai_vision_figures_total", "decision" => "captioned")
-                                .increment(1);
+                                .increment(members.len() as u64);
+                            let mut merged_fig = primary;
+                            merged_fig.figure_id = req.figure_id;
                             FigureCaptionOutcome::Captioned {
-                                figure: Box::new(fig),
+                                figure: Box::new(merged_fig),
                                 description,
                                 input_tokens: in_tok,
                                 output_tokens: out_tok,
@@ -874,16 +929,17 @@ async fn caption_figures(
                         )
                         .increment(1);
                         metrics::counter!("ai_vision_figures_total", "decision" => "caption_failed")
-                            .increment(1);
+                            .increment(members.len() as u64);
                         warn!(
-                            figure_id = %fig.figure_id,
+                            figure_id = %req.figure_id,
                             status = "caption_failed",
                             reason,
-                            page = fig.page,
+                            page = primary.page,
                             retryable,
                             "vision captioning failed for figure"
                         );
                         FigureCaptionOutcome::Aborted {
+                            members,
                             code: if retryable {
                                 FailureCode::ParserUnavailable
                             } else {
@@ -927,16 +983,19 @@ async fn caption_figures(
                     ));
                 }
                 FigureCaptionOutcome::Decorative {
+                    members,
                     input_tokens,
                     output_tokens,
                 } => {
                     total_input_tokens = total_input_tokens.saturating_add(input_tokens);
                     total_output_tokens = total_output_tokens.saturating_add(output_tokens);
+                    push_metric_ocr_fallbacks(&members, &mut captioned_sections);
                 }
                 FigureCaptionOutcome::Aborted {
                     code,
                     detail,
                     retry_after,
+                    ..
                 } if !cfg.vision_fail_open => {
                     let partial = VisionStageResult {
                         provider,
@@ -957,7 +1016,9 @@ async fn caption_figures(
                         retry_after,
                     });
                 }
-                FigureCaptionOutcome::Aborted { .. } => {}
+                FigureCaptionOutcome::Aborted { members, .. } => {
+                    push_metric_ocr_fallbacks(&members, &mut captioned_sections);
+                }
             }
         }
     }

@@ -159,13 +159,13 @@ A new upload starts in `pending`. The `tenant-saas-worker` process moves it on. 
 | Code | Retried automatically? | Typical cause |
 |---|---|---|
 | `PARSE_FAILED` | no | Corrupt or encrypted PDF |
-| `DOCUMENT_EMPTY` | no | No extractable text, for example a scanned PDF (no OCR) |
+| `DOCUMENT_EMPTY` | no | No extractable text or vision captions (e.g., a scanned PDF when `PDF_PARSER=builtin` is active without OCR) |
 | `DOCUMENT_TOO_LARGE` | no | Too many pages, characters or chunks |
 | `UNSUPPORTED_FORMAT` | no | Format the parser does not handle |
 | `OBJECT_MISSING`, `OBJECT_CORRUPT` | no | The stored file is gone or does not match its hash |
 | `EMBEDDING_REJECTED`, `EMBEDDING_INVALID_RESPONSE` | no | The embedding provider refused the request or answered badly |
 | `ATTEMPTS_EXHAUSTED` | no | Processing never finished on the final attempt |
-| `STORAGE_UNAVAILABLE`, `EMBEDDING_UNAVAILABLE`, `DATABASE_UNAVAILABLE`, `PARSE_TIMEOUT`, `INTERNAL_ERROR` | yes, while attempts remain | Temporary infrastructure problem |
+| `STORAGE_UNAVAILABLE`, `PARSER_UNAVAILABLE`, `EMBEDDING_UNAVAILABLE`, `DATABASE_UNAVAILABLE`, `PARSE_TIMEOUT`, `INTERNAL_ERROR` | yes, while attempts remain | Temporary infrastructure or Docling parser problem |
 
 A transient code on a `failed` document means every attempt hit that problem. Retrying after the outage is over usually succeeds.
 

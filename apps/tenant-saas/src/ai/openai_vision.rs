@@ -46,14 +46,35 @@ impl OpenAiVision {
     }
 
     fn build_request_body(&self, req: &VisionCaptionRequest) -> serde_json::Value {
-        let mime = sanitize_image_mime(&req.mime_type);
-        let b64 = base64::engine::general_purpose::STANDARD.encode(&req.image_bytes);
-        let data_url = format!("data:{mime};base64,{b64}");
-        let detail = match req.detail.as_str() {
-            "low" | "high" | "auto" => req.detail.as_str(),
-            _ => "auto",
-        };
+        let detail = req.effective_detail();
         let user_prompt = build_vision_user_prompt(req);
+
+        let mut content_parts = Vec::with_capacity(2 + req.extra_images.len());
+        content_parts.push(serde_json::json!({ "type": "text", "text": user_prompt }));
+
+        let push_image =
+            |parts: &mut Vec<serde_json::Value>, raw_mime: &str, bytes: &[u8], detail: &str| {
+                let mime = sanitize_image_mime(raw_mime);
+                let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+                let data_url = format!("data:{mime};base64,{b64}");
+                parts.push(serde_json::json!({
+                    "type": "image_url",
+                    "image_url": {
+                        "url": data_url,
+                        "detail": detail
+                    }
+                }));
+            };
+
+        push_image(&mut content_parts, &req.mime_type, &req.image_bytes, detail);
+        for extra in &req.extra_images {
+            push_image(
+                &mut content_parts,
+                &extra.mime_type,
+                &extra.image_bytes,
+                detail,
+            );
+        }
 
         serde_json::json!({
             "model": self.model,
@@ -61,16 +82,7 @@ impl OpenAiVision {
                 { "role": "system", "content": VISION_SYSTEM_PROMPT },
                 {
                     "role": "user",
-                    "content": [
-                        { "type": "text", "text": user_prompt },
-                        {
-                            "type": "image_url",
-                            "image_url": {
-                                "url": data_url,
-                                "detail": detail
-                            }
-                        }
-                    ]
+                    "content": content_parts
                 }
             ],
             "max_completion_tokens": req.max_output_tokens
@@ -200,8 +212,12 @@ mod tests {
             page: 4,
             heading_path: vec!["System".into(), "2. Architecture".into()],
             caption: Some("Figure 1: Service mesh".into()),
+            embedded_text: Vec::new(),
             mime_type: "image/png".into(),
             image_bytes: b"png-bytes".to_vec(),
+            extra_images: Vec::new(),
+            width_px: 300,
+            height_px: 200,
             detail: "auto".into(),
             max_output_tokens: 400,
         }
@@ -315,5 +331,36 @@ mod tests {
         let logs = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
         assert!(logs.contains("VISION_API_KEY"), "{logs}");
         assert!(!logs.contains(KEY), "{logs}");
+    }
+
+    #[tokio::test]
+    async fn multi_image_strip_request_sends_all_image_parts_with_high_detail() {
+        let base = serve(Arc::new(|_, body| {
+            let req: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let parts = req["messages"][1]["content"].as_array().unwrap();
+            assert_eq!(parts.len(), 3, "1 text + 2 image parts");
+            assert_eq!(parts[1]["type"], "image_url");
+            assert_eq!(parts[1]["image_url"]["detail"], "high");
+            assert_eq!(parts[2]["type"], "image_url");
+            assert_eq!(parts[2]["image_url"]["detail"], "high");
+            axum::Json(serde_json::json!({
+                "choices": [{
+                    "message": { "role": "assistant", "content": "Clutch 4.9/5; TechBehemoths 5.0/5" },
+                    "finish_reason": "stop"
+                }],
+                "usage": { "prompt_tokens": 500, "completion_tokens": 20 }
+            }))
+            .into_response()
+        }))
+        .await;
+
+        let mut req = sample_req();
+        req.extra_images.push(crate::ai::VisionImage {
+            mime_type: "image/png".into(),
+            image_bytes: b"png-bytes-2".to_vec(),
+        });
+        let res = client(&base).caption(&req).await.unwrap();
+        assert!(!res.is_decorative);
+        assert!(res.description.contains("TechBehemoths 5.0/5"));
     }
 }

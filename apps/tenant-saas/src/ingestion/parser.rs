@@ -95,6 +95,9 @@ pub struct ExtractedFigure {
     pub surrounding_text: String,
     pub caption: Option<String>,
     pub classification: Option<String>,
+    /// OCR/PDF text nodes Docling attached as `children` of this picture.
+    #[serde(default)]
+    pub embedded_text: Vec<String>,
     pub width_px: u32,
     pub height_px: u32,
     pub page_area_bps: u32,

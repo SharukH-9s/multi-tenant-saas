@@ -202,3 +202,17 @@ The API delete path removes chunks in the same transaction that marks the docume
 ### A6. Correction to Decision 7
 
 Decision 7 says memory exhaustion is "caught". It is not: an out-of-memory abort kills the worker process. It is still contained without special code. The job's lease expires, the sweeper requeues it, and after `max_attempts` crashes the job ends `failed` with `ATTEMPTS_EXHAUSTED`. Panics and timeouts are caught as described. The behaviour is covered in `docs/runbooks/ingestion-recovery.md` (F).
+
+---
+
+## Amendments (Layout-Aware Docling Parsing & Selective Vision Enrichment, 2026-12-23)
+
+1. **Pluggable PDF Parser Backend (`PDF_PARSER=builtin | docling`):**
+   - Rust pre-flight structural/stream/page-count checks run in-process before any PDF reaches a parser backend.
+   - `PDF_PARSER=builtin` retains the isolated `--internal-parse-pdf` `pdf-extract` subprocess for fast offline tests and fallback.
+   - `PDF_PARSER=docling` delegates to a hardened `docling-serve` sidecar (loopback-bound, capped memory/CPU, dropped capabilities), mapped via `docling_mapper` (`TableFormer` Markdown pipe tables with continuation-row merging and footnote binding, selective OCR, outline heading hierarchy, margin-furniture stripping, and single-column reading-order repair) and chunked at `EMBEDDING_VERSION = "p4-v3"`.
+   - Sidecar outages/5xx/timeouts map to transient `FailureCode::ParserUnavailable` (`PARSER_UNAVAILABLE`).
+2. **Stage 3.5 Selective Vision Enrichment (`VISION_PROVIDER=disabled | openai | fake`):**
+   - Docling-extracted figure crops pass through pure deterministic filtering (`figure_filter`: size/aspect bounds, `>= 3`-page SHA-256 repeated-logo removal, skip/allowlist + metric-badge overrides, horizontal compact strip grouping, and `VISION_MAX_FIGURES_PER_DOC` cap).
+   - Retained groups are captioned (`vision-v2`, with strict metric/unit abstention and OCR cross-check hints) under AI quota enforcement, circuit breaker protection, lease heartbeats, and `VISION_FAIL_OPEN=true` with OCR fallback.
+   - Vision token usage and estimated USD spend are metered in `usage_records` (`operation = 'ingestion_vision'`, migration `017_vision_usage_operation.sql`), alongside rich provenance metadata in `document_chunks.metadata` (`element_type`, `source_type`, `parser`, `parser_version`, `vision_model`, `figure_id`, `caption`, `bbox`).

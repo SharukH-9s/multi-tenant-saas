@@ -61,7 +61,13 @@ impl VisionProvider for FakeVision {
             ),
         };
         let is_decorative = is_decorative_response(&description);
-        let input_tokens = (req.image_bytes.len() / 32).max(40) as u64;
+        let total_bytes = req.image_bytes.len()
+            + req
+                .extra_images
+                .iter()
+                .map(|i| i.image_bytes.len())
+                .sum::<usize>();
+        let input_tokens = (total_bytes / 32).max(40) as u64;
         let output_tokens = description.split_whitespace().count().max(1) as u64;
         Ok(VisionCaptionResult {
             description,
@@ -86,8 +92,12 @@ mod tests {
             page: 7,
             heading_path: vec!["Spec".into(), "3. Metrics".into()],
             caption: Some("P99 Latency Chart".into()),
+            embedded_text: Vec::new(),
             mime_type: "image/png".into(),
             image_bytes: vec![0; 640],
+            extra_images: Vec::new(),
+            width_px: 300,
+            height_px: 200,
             detail: "auto".into(),
             max_output_tokens: 400,
         };

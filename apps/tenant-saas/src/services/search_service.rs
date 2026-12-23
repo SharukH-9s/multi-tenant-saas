@@ -47,6 +47,8 @@ pub struct SearchHit {
     pub page_end: Option<u32>,
     pub heading: Option<String>,
     pub heading_path: Vec<String>,
+    pub element_type: Option<String>,
+    pub source_type: Option<String>,
     pub embedding_version: String,
     pub score: f64,
     pub vector_rank: Option<usize>,
@@ -194,6 +196,16 @@ pub async fn search_with_options(
                     .and_then(|v| v.as_str())
                     .map(str::to_owned),
                 heading_path: meta_string_vec(&r.metadata, "heading_path"),
+                element_type: r
+                    .metadata
+                    .get("element_type")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned),
+                source_type: r
+                    .metadata
+                    .get("source_type")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned),
                 embedding_version: r.embedding_version,
                 score: f.score,
                 vector_rank: f.vector_rank,

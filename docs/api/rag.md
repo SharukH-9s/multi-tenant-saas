@@ -36,12 +36,13 @@ Unknown fields are rejected (`422 VALIDATION_ERROR`).
 {
   "request_id": "0f2e1d5c-8a47-4a62-9d72-4a2b3f7e819a",
   "model": "gpt-4o-mini",
-  "prompt_version": "rag-v1",
+  "prompt_version": "rag-v4",
   "retrieval_mode": "hybrid",
-  "answer": "Employees may roll over up to 10 days of annual leave per year [1].",
+  "answer": "Employees may roll over up to 10 days of annual leave per year [S1].",
   "citations": [
     {
       "index": 1,
+      "source_id": "S1",
       "document_id": "8d1b0b9e-0c2f-4a53-9e8e-5a3f1a7d2c11",
       "chunk_index": 0,
       "chunk_id": "2f6f3c0e-6f0e-4a8b-bd0e-3f4a0c7f9d10",
@@ -49,7 +50,8 @@ Unknown fields are rejected (`422 VALIDATION_ERROR`).
       "page_start": 12,
       "page_end": 12,
       "heading": "Leave Policy",
-      "embedding_version": "p4-v1"
+      "heading_path": ["HR Manual", "Leave Policy"],
+      "embedding_version": "p4-v3"
     }
   ],
   "usage": {
@@ -70,12 +72,13 @@ When hybrid retrieval yields zero matching chunks, the service returns `200 OK` 
 - `citations`: `[]`
 - `usage.input_tokens = 0`, `usage.output_tokens = 0`
 
-### Citation Verification Rules
+### Citation & Grounding Verification Rules
 
-- Citations are verified deterministically from inline `[N]` / `[N, M]` markers in `answer` against the DB-retrieved sources.
-- Out-of-range markers (e.g., `[99]`) are silently dropped.
+- Citations are verified deterministically from inline `[S1]` / `[S1, S2]` markers in `answer` against the DB-retrieved sources (`<source id="S1" ...>`). Bare numeric markers like `[11]` are ignored so document section numbers never collide with citation IDs.
+- Out-of-range markers (e.g., `[S99]`, `[S0]`) are stripped from `answer` (non-streaming) and dropped from `citations`.
 - If the answer contains no valid markers, `citations` is `[]` (citations are never fabricated).
 - Stable citation identity is `(document_id, chunk_index)`. Responses never include raw chunk text or storage `object_key`.
+- **Claim audit & risk-triggered verification (`/rag/ask`):** Deterministic numeric claim checking runs on every answer; when `RAG_VERIFICATION_ENABLED=true` and `assess_grounding_risk` detects high-risk patterns (unsupported numeric claims, multi-section rate/tax calculations, cross-structure mappings, visual numeric claims, or uncited high-rank sources on multi-section synthesis), an independent grounding verifier pass audits and optionally repairs the draft (summing token usage and failing open to the original draft on error).
 
 ---
 
@@ -91,20 +94,20 @@ Retrieval and pre-flight gates (auth, validation, stream concurrency slot, circu
 
 Events are emitted in strict order:
 
-1. `event: message_start` — sent once at stream start; includes a metadata-only `sources` preview (never contains chunk text or `object_key`) so clients can render `[N]` hover cards while tokens arrive:
+1. `event: message_start` — sent once at stream start; includes a metadata-only `sources` preview (never contains chunk text or `object_key`) so clients can render `[S1]` hover cards while tokens arrive:
    ```text
    event: message_start
-   data: {"request_id":"...","model":"gpt-4o-mini","prompt_version":"rag-v1","retrieval_mode":"hybrid","sources":[{"index":1,"document_id":"...","chunk_index":0,"chunk_id":"...","title":"Employee Handbook","page_start":12,"page_end":12,"heading":"Leave Policy","embedding_version":"p4-v1"}]}
+   data: {"request_id":"...","model":"gpt-4o-mini","prompt_version":"rag-v4","retrieval_mode":"hybrid","sources":[{"index":1,"source_id":"S1","document_id":"...","chunk_index":0,"chunk_id":"...","title":"Employee Handbook","page_start":12,"page_end":12,"heading":"Leave Policy","heading_path":["HR Manual","Leave Policy"],"embedding_version":"p4-v3"}]}
    ```
 2. `event: token` — zero or more incremental text deltas:
    ```text
    event: token
    data: {"text":"Employees may roll over "}
    ```
-3. `event: citation` — one event per DB-verified inline `[N]` citation referenced in the completed answer (emitted in first-appearance order; hallucinated indices dropped):
+3. `event: citation` — one event per DB-verified inline `[S#]` citation referenced in the completed answer (emitted in first-appearance order; hallucinated indices dropped):
    ```text
    event: citation
-   data: {"index":1,"document_id":"...","chunk_index":0,"chunk_id":"...","title":"Employee Handbook","page_start":12,"page_end":12,"heading":"Leave Policy","embedding_version":"p4-v1"}
+   data: {"index":1,"source_id":"S1","document_id":"...","chunk_index":0,"chunk_id":"...","title":"Employee Handbook","page_start":12,"page_end":12,"heading":"Leave Policy","heading_path":["HR Manual","Leave Policy"],"embedding_version":"p4-v3"}
    ```
 4. `event: usage` — token counts and estimated USD cost:
    ```text
@@ -129,7 +132,7 @@ Events are emitted in strict order:
 
 `GET /api/v1/tenants/{tenant_id}/usage`
 
-Aggregates append-only `usage_records` for the tenant over `[from, to]`.
+Aggregates append-only `usage_records` for the tenant over `[from, to]` (covering `rag_ask`, `rag_stream`, `ingestion_embed`, and `ingestion_vision` operations).
 
 ### RBAC Matrix
 

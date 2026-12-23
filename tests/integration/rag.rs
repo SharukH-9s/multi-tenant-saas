@@ -677,3 +677,131 @@ Report lost devices and accidental disclosures immediately to the designated sec
         r#"section="IT COMPANY RULE BOOK > 9. Software Development and Code Management""#
     ));
 }
+
+#[tokio::test]
+async fn grounding_verifier_repairs_draft_sums_usage_and_fails_open_on_error() {
+    let Some(base) = TestApp::spawn().await else {
+        return;
+    };
+    let llm = ScriptedLlm::with_complete([
+        // Request 1: draft makes ungrounded numeric claim (triggers claim_audit_warnings + rate calc),
+        // verifier returns a repaired, grounded answer.
+        CompleteStep::Ok {
+            text: "Combined total with 5% VAT is 793,800 [S1].".into(),
+            finish_reason: "stop".into(),
+            usage: Some(LlmUsage {
+                input_tokens: 200,
+                output_tokens: 20,
+            }),
+        },
+        CompleteStep::Ok {
+            text: "Base cost is 485,000 [S1]; VAT on optional items is not specified [S1].".into(),
+            finish_reason: "stop".into(),
+            usage: Some(LlmUsage {
+                input_tokens: 260,
+                output_tokens: 25,
+            }),
+        },
+        // Request 2: verifier returns VERIFIED -> original draft returned verbatim.
+        CompleteStep::Ok {
+            text: "Base cost is 485,000 and 5% VAT applies to the base cost [S1].".into(),
+            finish_reason: "stop".into(),
+            usage: Some(LlmUsage {
+                input_tokens: 200,
+                output_tokens: 18,
+            }),
+        },
+        CompleteStep::Ok {
+            text: "VERIFIED".into(),
+            finish_reason: "stop".into(),
+            usage: Some(LlmUsage {
+                input_tokens: 240,
+                output_tokens: 2,
+            }),
+        },
+        // Request 3: verifier fails transiently (initial + 1 retry) -> fails open to original draft.
+        CompleteStep::Ok {
+            text: "Unverified draft 999,999 [S1].".into(),
+            finish_reason: "stop".into(),
+            usage: Some(LlmUsage {
+                input_tokens: 180,
+                output_tokens: 12,
+            }),
+        },
+        CompleteStep::Transient(Some(Duration::from_millis(5))),
+        CompleteStep::Transient(Some(Duration::from_millis(5))),
+    ]);
+
+    let mut cfg = (*base.state.config).clone();
+    cfg.rag.verification_enabled = true;
+    let mut state = base.state.clone().with_llm(llm.clone());
+    state.config = Arc::new(cfg);
+    let app = base.with_state(state);
+
+    let session = app.create_session().await;
+    let tenant_id = app
+        .seed_membership(session.user_id, "owner", "active")
+        .await;
+    let doc_id = ingest_doc(
+        &app,
+        tenant_id,
+        &session.access_token,
+        "pricing.md",
+        "Pricing Spec",
+        b"# 1. Base Pricing\n\nBase cost is 485,000. 5% VAT applies at invoicing.\n\n# 2. Optional Services\n\nMonthly maintenance is 8,000.\n",
+    )
+    .await;
+
+    // 1. Repaired answer returned + tokens summed across generator + verifier.
+    let (s1, b1) = app
+        .request(
+            Method::POST,
+            &ask_path(tenant_id),
+            Some(json!({
+                "question": "Calculate the combined total including base cost, optional services, and 5% VAT.",
+                "document_ids": [doc_id]
+            })),
+            Some(&session.access_token),
+        )
+        .await;
+    assert_eq!(s1, StatusCode::OK, "{b1}");
+    assert!(b1["answer"].as_str().unwrap().contains("not specified"));
+    assert_eq!(b1["usage"]["input_tokens"], 460);
+    assert_eq!(b1["usage"]["output_tokens"], 45);
+    assert_eq!(llm.call_count(), 2);
+
+    // 2. VERIFIED returns original draft with combined usage.
+    let (s2, b2) = app
+        .request(
+            Method::POST,
+            &ask_path(tenant_id),
+            Some(json!({
+                "question": "Calculate the total including 5% VAT.",
+                "document_ids": [doc_id]
+            })),
+            Some(&session.access_token),
+        )
+        .await;
+    assert_eq!(s2, StatusCode::OK, "{b2}");
+    assert!(b2["answer"]
+        .as_str()
+        .unwrap()
+        .contains("Base cost is 485,000 and 5% VAT applies"));
+    assert_eq!(b2["usage"]["input_tokens"], 440);
+    assert_eq!(b2["usage"]["output_tokens"], 20);
+
+    // 3. Verifier failure fails open to original draft (never returns 503).
+    let (s3, b3) = app
+        .request(
+            Method::POST,
+            &ask_path(tenant_id),
+            Some(json!({
+                "question": "Calculate total with 5% VAT.",
+                "document_ids": [doc_id]
+            })),
+            Some(&session.access_token),
+        )
+        .await;
+    assert_eq!(s3, StatusCode::OK, "{b3}");
+    assert_eq!(b3["answer"], "Unverified draft 999,999 [S1].");
+}

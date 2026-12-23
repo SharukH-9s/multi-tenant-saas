@@ -1,2 +1,7 @@
-# Exclude documentation, ADRs, and PDF test fixtures/reports from the code knowledge graph
+# Exclude documentation, ADRs, test corpora/fixtures, and build outputs from the code knowledge graph
 docs/
+tests/eval/search/corpus/
+tests/real_e2e/
+apps/tenant-saas/tests/fixtures/
+apps/web/dist/
+apps/web/test-results/

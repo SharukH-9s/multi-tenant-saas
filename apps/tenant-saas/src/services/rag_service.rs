@@ -34,10 +34,11 @@ use crate::{
     domain::{
         audit::AuditRequestMeta,
         rag::{
-            assemble_context, build_prompts, estimate_cost_usd,
-            extract_verified_citations_detailed, format_cost_numeric, AssembledContext,
-            ContextChunk, RagOperation, RagOutcome, RagQuery, SourceCitation, NO_CONTEXT_ANSWER,
-            PROMPT_VERSION,
+            assemble_context, assess_grounding_risk, build_prompts, build_verification_prompts,
+            estimate_cost_usd, extract_verified_citations_detailed, format_cost_numeric,
+            parse_verification_outcome, verify_claim_grounding, AssembledContext,
+            ClaimVerificationReport, ContextChunk, RagOperation, RagOutcome, RagQuery,
+            SourceCitation, VerificationOutcome, NO_CONTEXT_ANSWER, PROMPT_VERSION,
         },
         search::SearchQuery,
     },
@@ -250,16 +251,50 @@ pub async fn ask(
 
     // 5. Verify citations against retrieved sources (never fabricate) and strip
     //    any out-of-range `[S#]` markers from the returned non-streaming answer.
-    let extracted = extract_verified_citations_detailed(&completion.text, &assembled.sources);
+    let mut extracted = extract_verified_citations_detailed(&completion.text, &assembled.sources);
+    let mut claim_report = verify_claim_grounding(
+        &query.question,
+        &extracted.sanitized_answer,
+        &assembled.sources,
+    );
+    let mut llm_usage = completion
+        .usage
+        .unwrap_or_else(|| estimate_fallback_usage(state, &llm_req, &completion.text));
+    let mut finish_reason = completion.finish_reason;
+
+    // 5b. Risk-triggered independent grounding verification & repair pass.
+    maybe_verify_answer(
+        state,
+        ctx,
+        &request_id,
+        &query.question,
+        &assembled,
+        timeout,
+        &mut extracted,
+        &mut claim_report,
+        &mut llm_usage,
+        &mut finish_reason,
+    )
+    .await;
+
     record_citation_metrics(
         RagOperation::Ask,
         assembled.sources.len(),
         extracted.verified.len(),
         extracted.dropped_count,
+        &claim_report,
     );
-    let llm_usage = completion
-        .usage
-        .unwrap_or_else(|| estimate_fallback_usage(state, &llm_req, &completion.text));
+    if claim_report.uncited_numeric_claims > 0 || claim_report.unsupported_numeric_claims > 0 {
+        tracing::warn!(
+            target: "rag",
+            tenant_id = %ctx.tenant_id(),
+            request_id = %request_id,
+            total_numeric_claims = claim_report.total_numeric_claims,
+            uncited_numeric_claims = claim_report.uncited_numeric_claims,
+            unsupported_numeric_claims = claim_report.unsupported_numeric_claims,
+            "claim-level verification detected ungrounded or uncited numeric/contractual claims"
+        );
+    }
     let cost = estimate_cost_usd(
         llm_usage.input_tokens,
         llm_usage.output_tokens,
@@ -310,8 +345,123 @@ pub async fn ask(
         answer: extracted.sanitized_answer,
         citations: extracted.verified,
         usage,
-        finish_reason: completion.finish_reason,
+        finish_reason,
     })
+}
+
+/// Runs the risk-triggered independent grounding verification & repair pass when
+/// enabled and deterministic risk signals fire; fails open to the original draft.
+#[allow(clippy::too_many_arguments)]
+async fn maybe_verify_answer(
+    state: &AppState,
+    ctx: &RequestContext,
+    request_id: &str,
+    question: &str,
+    assembled: &AssembledContext,
+    timeout: Duration,
+    extracted: &mut crate::domain::rag::CitationExtraction,
+    claim_report: &mut ClaimVerificationReport,
+    llm_usage: &mut crate::ai::llm::LlmUsage,
+    finish_reason: &mut String,
+) {
+    let cfg = &state.config.rag;
+    if !cfg.verification_enabled || state.llm_breaker.is_open() {
+        return;
+    }
+    let risk = assess_grounding_risk(
+        question,
+        &extracted.sanitized_answer,
+        &assembled.sources,
+        &extracted.verified,
+        claim_report,
+    );
+    if !risk.needs_verification {
+        return;
+    }
+
+    let (v_sys, v_user) = build_verification_prompts(
+        question,
+        &extracted.sanitized_answer,
+        assembled,
+        &risk,
+        claim_report,
+    );
+    let verify_req = LlmRequest {
+        system_prompt: v_sys,
+        user_prompt: v_user,
+        max_output_tokens: cfg.max_output_tokens,
+        temperature: cfg.temperature.map(|t| t.min(0.1)),
+    };
+    let v_comp = match complete_with_retry(state.llm.as_ref(), &verify_req, timeout).await {
+        Ok(c) => {
+            state.llm_breaker.record_success();
+            c
+        }
+        Err(err) => {
+            if is_breaker_failure(&err) {
+                state.llm_breaker.record_failure();
+            }
+            metrics::counter!("rag_grounding_verification_total", "outcome" => "failed_open")
+                .increment(1);
+            tracing::warn!(
+                target: "rag",
+                tenant_id = %ctx.tenant_id(),
+                request_id = %request_id,
+                error = %err,
+                "grounding verification pass failed; returning original draft"
+            );
+            return;
+        }
+    };
+
+    let v_usage = v_comp
+        .usage
+        .unwrap_or_else(|| estimate_fallback_usage(state, &verify_req, &v_comp.text));
+    llm_usage.input_tokens = llm_usage.input_tokens.saturating_add(v_usage.input_tokens);
+    llm_usage.output_tokens = llm_usage
+        .output_tokens
+        .saturating_add(v_usage.output_tokens);
+
+    match parse_verification_outcome(&v_comp.text) {
+        VerificationOutcome::Verified => {
+            metrics::counter!("rag_grounding_verification_total", "outcome" => "verified")
+                .increment(1);
+        }
+        VerificationOutcome::Revised(revised_text) if !revised_text.is_empty() => {
+            let rev_extracted =
+                extract_verified_citations_detailed(&revised_text, &assembled.sources);
+            let keeps_grounding =
+                extracted.verified.is_empty() || !rev_extracted.verified.is_empty();
+            if keeps_grounding {
+                *claim_report = verify_claim_grounding(
+                    question,
+                    &rev_extracted.sanitized_answer,
+                    &assembled.sources,
+                );
+                *extracted = rev_extracted;
+                *finish_reason = v_comp.finish_reason;
+                metrics::counter!("rag_grounding_verification_total", "outcome" => "revised")
+                    .increment(1);
+                tracing::info!(
+                    target: "rag",
+                    tenant_id = %ctx.tenant_id(),
+                    request_id = %request_id,
+                    reasons = ?risk.reasons,
+                    "grounding verifier revised draft answer"
+                );
+            } else {
+                metrics::counter!(
+                    "rag_grounding_verification_total",
+                    "outcome" => "rejected_uncited"
+                )
+                .increment(1);
+            }
+        }
+        VerificationOutcome::Revised(_) => {
+            metrics::counter!("rag_grounding_verification_total", "outcome" => "failed_open")
+                .increment(1);
+        }
+    }
 }
 
 // ── Streaming RAG (`POST /rag/ask/stream`) ────────────────────────────────────
@@ -726,12 +876,29 @@ async fn run_stream_producer(args: StreamProducerArgs) {
     // 5. Stream succeeded: emit verified citations, usage, and message_end.
     state.llm_breaker.record_success();
     let extracted = extract_verified_citations_detailed(&accumulated, &assembled.sources);
+    let claim_report = verify_claim_grounding(
+        &query.question,
+        &extracted.sanitized_answer,
+        &assembled.sources,
+    );
     record_citation_metrics(
         RagOperation::Stream,
         assembled.sources.len(),
         extracted.verified.len(),
         extracted.dropped_count,
+        &claim_report,
     );
+    if claim_report.uncited_numeric_claims > 0 || claim_report.unsupported_numeric_claims > 0 {
+        tracing::warn!(
+            target: "rag",
+            tenant_id = %tenant_ctx.tenant_id(),
+            request_id = %request_id,
+            total_numeric_claims = claim_report.total_numeric_claims,
+            uncited_numeric_claims = claim_report.uncited_numeric_claims,
+            unsupported_numeric_claims = claim_report.unsupported_numeric_claims,
+            "claim-level verification detected ungrounded or uncited numeric/contractual claims"
+        );
+    }
     for citation in &extracted.verified {
         if tx.send(Ok(sse_json("citation", citation))).await.is_err() {
             finish_cancelled(
@@ -867,6 +1034,8 @@ async fn retrieve_and_assemble(
             page_end: h.page_end,
             heading: h.heading,
             heading_path: h.heading_path,
+            element_type: h.element_type,
+            source_type: h.source_type,
             embedding_version: h.embedding_version,
         })
         .collect();
@@ -1248,6 +1417,7 @@ fn record_citation_metrics(
     source_count: usize,
     verified_count: usize,
     dropped_count: usize,
+    claim_report: &ClaimVerificationReport,
 ) {
     let op = operation.as_str();
     if verified_count > 0 {
@@ -1260,6 +1430,14 @@ fn record_citation_metrics(
     }
     if source_count > 0 && verified_count == 0 {
         metrics::counter!("rag_uncited_answers_total", "operation" => op).increment(1);
+    }
+    if claim_report.uncited_numeric_claims > 0 {
+        metrics::counter!("rag_claim_verification_uncited_total", "operation" => op)
+            .increment(claim_report.uncited_numeric_claims as u64);
+    }
+    if claim_report.unsupported_numeric_claims > 0 {
+        metrics::counter!("rag_claim_verification_unsupported_total", "operation" => op)
+            .increment(claim_report.unsupported_numeric_claims as u64);
     }
 }
 

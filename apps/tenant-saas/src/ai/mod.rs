@@ -24,9 +24,9 @@ pub use llm::{
     LlmCompletion, LlmError, LlmProvider, LlmRequest, LlmStreamEvent, LlmTokenStream, LlmUsage,
 };
 pub use vision::{
-    build_vision_user_prompt, format_figure_section_text, is_decorative_response,
-    VisionCaptionRequest, VisionCaptionResult, VisionProvider, VISION_PROMPT_VERSION,
-    VISION_SYSTEM_PROMPT,
+    build_vision_user_prompt, format_figure_ocr_fallback_text, format_figure_section_text,
+    is_decorative_response, VisionCaptionRequest, VisionCaptionResult, VisionImage, VisionProvider,
+    VISION_PROMPT_VERSION, VISION_SYSTEM_PROMPT,
 };
 
 /// Builds the embedder selected by `IngestionConfig` (`fake` or `openai`).

@@ -57,3 +57,17 @@ Migration `011_usage_records.sql` adds `usage_records` with PostgreSQL RLS (`ENA
 | Single configured provider (no cross-vendor failover) | Preserves tenant DPA/residency policy (§14.6); prolonged provider outages return `503` | Multi-vendor DPA approval exists and an opt-in fallback policy is configured per tenant |
 | Stateless single-turn `/rag/ask` | Fast, zero conversation-state tables or query-rewriting LLM hop | Product adds multi-turn chat threads (`conversations` / `messages`) |
 | Env-configured `estimated_cost_usd` | No live vendor pricing dependency; explicitly telemetry rather than invoice truth | Per-tenant billing/quotas launch in Phase 7 |
+
+---
+
+## Amendments (`rag-v4`: Provenance, `[S#]` Citations & Risk-Triggered Grounding Verification, 2026-12-23)
+
+1. **Collision-Free `[S#]` Citations & Rich `<source>` Provenance:**
+   - Replaced bare `[N]` markers with `[S1]` / `[S1, S2]` (`source_id`) so numbered document sections (e.g., `[11]`) never collide with source citations.
+   - `citations` and SSE `message_start.sources` include `source_id`, `heading_path`, and `embedding_version` (`p4-v3`). `<source>` XML blocks carry `page`, hierarchical `section`, `type` (`element_type`), and `source` (`source_type`, e.g. `vision_generated`).
+   - Non-streaming responses return `sanitized_answer` with out-of-range `[S#]` markers stripped.
+2. **Domain-Agnostic Claim Audit & Risk-Triggered Grounding Verification (`RAG_VERIFICATION_ENABLED`):**
+   - `verify_claim_grounding` audits numeric claims against cited `[S#]` sources, user-supplied `question` quantities, and derived arithmetic chains.
+   - When `RAG_VERIFICATION_ENABLED=true` (default when `LLM_PROVIDER=openai`) and `assess_grounding_risk` detects high-risk patterns (unsupported numeric claims, multi-section rate/tax calculations, cross-structure mappings, prominent visual/undefined-metric numeric claims, or uncited `S1..=S3` sources on multi-section synthesis queries), `maybe_verify_answer` runs an independent verifier pass (`VERIFIER_SYSTEM_PROMPT`), summing generator + verifier token usage and failing open to the original draft on error.
+3. **Vision Metering & Monthly AI Quotas (Phase 7 + Migration `017`):**
+   - `usage_records.operation` includes `'rag_ask'`, `'rag_stream'`, `'ingestion_embed'`, and `'ingestion_vision'` (migration `017`), enforcing per-plan monthly token/USD ceilings before LLM, embedding, and vision calls.

@@ -247,7 +247,7 @@ impl Default for IngestionConfig {
             vision_base_url: None,
             vision_api_version: None,
             vision_timeout_secs: 45,
-            vision_max_output_tokens: 400,
+            vision_max_output_tokens: 600,
             vision_max_figures_per_doc: 15,
             vision_max_image_bytes: 4_194_304,
             vision_concurrency: 3,
@@ -551,6 +551,9 @@ pub struct RagConfig {
     pub max_top_k: usize,
     pub max_context_tokens: usize,
     pub max_output_tokens: u32,
+    /// Enables risk-triggered grounding verification & repair on non-streaming
+    /// RAG answers (defaults to `true` when `LLM_PROVIDER=openai`, `false` for `fake`).
+    pub verification_enabled: bool,
     /// `None` omits `temperature` from the LLM request (required by models that
     /// only accept their built-in default, e.g. GPT-5+/GPT-6+/reasoning models).
     pub temperature: Option<f32>,
@@ -577,6 +580,7 @@ impl fmt::Debug for RagConfig {
             .field("max_top_k", &self.max_top_k)
             .field("max_context_tokens", &self.max_context_tokens)
             .field("max_output_tokens", &self.max_output_tokens)
+            .field("verification_enabled", &self.verification_enabled)
             .field("temperature", &self.temperature)
             .field("llm_timeout_secs", &self.llm_timeout_secs)
             .field("stream_ttft_timeout_secs", &self.stream_ttft_timeout_secs)
@@ -602,7 +606,8 @@ impl Default for RagConfig {
             default_top_k: 8,
             max_top_k: 20,
             max_context_tokens: 3000,
-            max_output_tokens: 800,
+            max_output_tokens: 1500,
+            verification_enabled: false,
             temperature: Some(0.1),
             llm_timeout_secs: 25,
             stream_ttft_timeout_secs: 15,
@@ -1197,7 +1202,7 @@ impl AppConfig {
                 vision_base_url: get_env("VISION_BASE_URL").filter(|s| !s.trim().is_empty()),
                 vision_api_version: get_env("VISION_API_VERSION").filter(|s| !s.trim().is_empty()),
                 vision_timeout_secs: number(&get_env, "VISION_TIMEOUT_SECS", 45u64)?,
-                vision_max_output_tokens: number(&get_env, "VISION_MAX_OUTPUT_TOKENS", 400u32)?,
+                vision_max_output_tokens: number(&get_env, "VISION_MAX_OUTPUT_TOKENS", 600u32)?,
                 vision_max_figures_per_doc: number(
                     &get_env,
                     "VISION_MAX_FIGURES_PER_DOC",
@@ -1257,6 +1262,7 @@ impl AppConfig {
                 let default_in = if provider == "openai" { 0.15 } else { 0.0 };
                 let default_out = if provider == "openai" { 0.60 } else { 0.0 };
                 let default_emb = if provider == "openai" { 0.02 } else { 0.0 };
+                let default_verify = provider == "openai";
                 RagConfig {
                     provider,
                     base_url: get_env("LLM_BASE_URL").filter(|s| !s.trim().is_empty()),
@@ -1267,7 +1273,12 @@ impl AppConfig {
                     default_top_k: number(&get_env, "RAG_DEFAULT_TOP_K", 8usize)?,
                     max_top_k: number(&get_env, "RAG_MAX_TOP_K", 20usize)?,
                     max_context_tokens: number(&get_env, "RAG_MAX_CONTEXT_TOKENS", 3000usize)?,
-                    max_output_tokens: number(&get_env, "RAG_MAX_OUTPUT_TOKENS", 800u32)?,
+                    max_output_tokens: number(&get_env, "RAG_MAX_OUTPUT_TOKENS", 1500u32)?,
+                    verification_enabled: boolean(
+                        &get_env,
+                        "RAG_VERIFICATION_ENABLED",
+                        default_verify,
+                    )?,
                     temperature: match get_env("RAG_TEMPERATURE") {
                         None => Some(0.1f32),
                         Some(raw) => {

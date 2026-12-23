@@ -1,6 +1,6 @@
 # Hybrid Search & Option B.1 Routing Architecture
 
-> **Source of truth:** [ADR-008](../adr/ADR-008-hybrid-search.md), [API Contract](../api/search.md), [Benchmark Report](../benchmarks/phase5-search.md).
+> **Source of truth:** [ADR-008](../adr/ADR-008-hybrid-search.md), [API Contract](../api/search.md).
 
 ## 1. End-to-End Request Flow
 

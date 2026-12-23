@@ -158,6 +158,7 @@ impl TestApp {
             "RAG_MAX_STREAMS_PER_TENANT" => {
                 options.rag_max_streams_per_tenant.map(|s| s.to_string())
             }
+            "RAG_VERIFICATION_ENABLED" => Some("false".into()),
             "QUOTA_FREE_MAX_DOCUMENTS" => options.quota_free_max_documents.map(|v| v.to_string()),
             "QUOTA_FREE_MAX_STORAGE_BYTES" => {
                 options.quota_free_max_storage_bytes.map(|v| v.to_string())

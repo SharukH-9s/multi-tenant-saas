@@ -5,11 +5,13 @@ All project documentation lives under `docs/`, organized by purpose. Only the re
 ## Categories
 
 ### [Architecture](architecture/)
-System design, deep-dive analyses, and post-phase reviews.
-- [`multi_tenant_ai_saas_system_design.md`](architecture/multi_tenant_ai_saas_system_design.md) — master system design specification
-- [`ingestion.md`](architecture/ingestion.md) — document ingestion pipeline & outbox worker
-- [`search.md`](architecture/search.md) — hybrid search architecture (FTS + pgvector + RRF)
-- [`dedicated-schema-redesign-analysis.md`](architecture/dedicated-schema-redesign-analysis.md) — historical analysis for dedicated-schema tenant promotion
+End-to-end backend, pipeline designs, deep-dive analyses, and future improvement backlogs.
+- [`backend.md`](architecture/backend.md) — end-to-end backend architecture (crates, layers, `AppState`, middleware, auth/cookie mode, RLS + Option B.1, DB migrations `001..017`, shutdown)
+- [`ingestion.md`](architecture/ingestion.md) — document ingestion pipeline, Docling layout-aware PDF parsing, selective vision enrichment (`vision-v2`), and outbox worker
+- [`search.md`](architecture/search.md) — hybrid search architecture (pgvector HNSW + PostgreSQL GIN + RRF + Option B.1 schema routing)
+- [`rag.md`](architecture/rag.md) — RAG pipeline architecture (`rag-v4`: retrieval, context assembly, `[S#]` citations, claim audit, risk-triggered verifier, SSE streaming)
+- [`multi_tenant_ai_saas_system_design.md`](architecture/multi_tenant_ai_saas_system_design.md) — original Phase 1–7 master system design specification
+- [`dedicated-schema-redesign-analysis.md`](architecture/dedicated-schema-redesign-analysis.md) — analysis for dedicated-schema tenant promotion
 - [`hnsw-recall-analysis-and-option-b.md`](architecture/hnsw-recall-analysis-and-option-b.md) — HNSW recall analysis & Option B trade-offs
 - [`phase1-4-hardening-review.md`](architecture/phase1-4-hardening-review.md) — Phases 1–4 hardening review
 - [`phase1-4-p2-future-improvements.md`](architecture/phase1-4-p2-future-improvements.md) — deferred P2 improvements (Phases 1–4)
@@ -42,31 +44,3 @@ Operational procedures, recovery guides, and maintenance tasks.
 - [`orphan-cleanup.md`](runbooks/orphan-cleanup.md)
 - [`search-indexes.md`](runbooks/search-indexes.md)
 - [`tenant-promotion.md`](runbooks/tenant-promotion.md)
-
-### [Benchmarks & Evaluations](benchmarks/)
-Performance baselines and RAG/citation evaluation reports.
-- [`phase5-search.md`](benchmarks/phase5-search.md)
-- [`phase7-hardening.md`](benchmarks/phase7-hardening.md)
-- [`rag_evaluation_questions_1_30_and_citation_analysis.md`](benchmarks/rag_evaluation_questions_1_30_and_citation_analysis.md)
-- [`rag_evaluation_questions_1_30_post_p1.md`](benchmarks/rag_evaluation_questions_1_30_post_p1.md)
-
-### [Plans & Implementation Notes](plans/)
-Historical phase plans, audit plans, and per-task implementation notes kept for traceability.
-- [`frontend_implementation_plan.md`](plans/frontend_implementation_plan.md) — proposed React/Vite frontend scope, milestones, API integration, security, and acceptance criteria
-- [`implementation_plan.md`](plans/implementation_plan.md)
-- [`phase1_4_audit_and_upgrade_plan.md`](plans/phase1_4_audit_and_upgrade_plan.md)
-- [`phase1_implementation_plan.md`](plans/phase1_implementation_plan.md)
-- [`phase2_implementation_plan.md`](plans/phase2_implementation_plan.md)
-- [`phase2_task6_plan.md`](plans/phase2_task6_plan.md)
-- [`phase2_task7_plan.md`](plans/phase2_task7_plan.md)
-- [`phase2_task8_plan.md`](plans/phase2_task8_plan.md)
-- [`phase2_task9_plan.md`](plans/phase2_task9_plan.md)
-- [`phase3_implementation_plan.md`](plans/phase3_implementation_plan.md)
-- [`phase4_implementation_plan.md`](plans/phase4_implementation_plan.md)
-- [`phase5_implementation_plan.md`](plans/phase5_implementation_plan.md)
-- [`phase-6-implementation_plan.md`](plans/phase-6-implementation_plan.md)
-- [`phase7_implementation_plan.md`](plans/phase7_implementation_plan.md)
-- [`phase-7-implementation-details.md`](plans/phase-7-implementation-details.md)
-- [`task-10-11-implementation-details.md`](plans/task-10-11-implementation-details.md)
-- [`task-12-implementation-details.md`](plans/task-12-implementation-details.md)
-- [`task-13-implementation-details.md`](plans/task-13-implementation-details.md)

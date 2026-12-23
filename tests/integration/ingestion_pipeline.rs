@@ -1505,6 +1505,7 @@ fn sample_figure(
         surrounding_text: "Network architecture and gateway routing.".into(),
         caption: caption.map(str::to_owned),
         classification: None,
+        embedded_text: Vec::new(),
         width_px: w,
         height_px: h,
         page_area_bps: 800,
@@ -1718,7 +1719,7 @@ async fn vision_captioning_persists_figure_chunks_usage_and_is_searchable() {
     assert_eq!(op, "ingestion_vision");
     assert_eq!(provider, "fake");
     assert_eq!(model, "gpt-4.1-mini");
-    assert_eq!(prompt_ver, "vision-v1");
+    assert_eq!(prompt_ver, tenant_saas::ai::VISION_PROMPT_VERSION);
     assert_eq!(outcome_str, "succeeded");
     assert!(in_tok > 0);
     assert!(out_tok > 0);

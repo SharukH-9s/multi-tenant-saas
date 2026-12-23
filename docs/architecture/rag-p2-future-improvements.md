@@ -1,8 +1,7 @@
 # RAG Future Improvements (P2 Backlog)
 
 > **Status:** Deferred (not required after P1)  
-> **Baseline:** `EMBEDDING_VERSION = "p4-v2"` | `PROMPT_VERSION = "rag-v2"`  
-> **Reference evaluation:** [rag_evaluation_questions_1_30_post_p1.md](../benchmarks/rag_evaluation_questions_1_30_post_p1.md)
+> **Baseline:** `EMBEDDING_VERSION = "p4-v3"` | `PROMPT_VERSION = "rag-v4"`
 
 After P1 (section-preserving chunking, hierarchical `heading_path` metadata, `[S1]` collision-free source IDs, and `rag-v2` claim-level prompting), the Q1–Q30 evaluation achieved **100% citation mapping**, **100% citation precision (43/43)**, **0 dropped citations**, **100% Recall@8**, and **90.7% Recall@5** while lowering latency by 9.0% and cost by 39.5%.
 
@@ -47,28 +46,24 @@ Unlike bi-encoder embeddings (which encode query and chunk independently) and le
 
 ---
 
-## 2. Optional Claim-Level Semantic Verifier
+## 2. Optional Claim-Level Semantic Verifier *(Implemented in `rag-v4`)*
 
-**Trigger criteria:** Only enable if unsupported claim rate exceeds `2%` on production/multi-document evaluations despite `rag-v2` prompting.
-
-- Config-gated (`RAG_VERIFY_CLAIMS=false` by default).
-- Evaluates `(claim, cited_source_texts)` outside any DB transaction, classifying each claim as `explicit | inferred | unsupported | contradicted`.
-- For SSE (`ask_stream`), emit as a post-stream event rather than buffering tokens so TTFT stays unaffected.
-- Must be benchmarked on a labeled ground-truth set tracking both **false rejection rate** (target ≤ 5%) and **false acceptance rate** (target ≤ 2%) before enabling by default.
+> **Status:** Implemented as deterministic claim auditing (`verify_claim_grounding`) + risk-triggered grounding verification & repair (`assess_grounding_risk` / `maybe_verify_answer`, gated by `RAG_VERIFICATION_ENABLED`) in [domain/rag.rs](../../apps/tenant-saas/src/domain/rag.rs) and [rag_service.rs](../../apps/tenant-saas/src/services/rag_service.rs).
+- Evaluates only on `/rag/ask` when deterministic risk signals fire (avoiding extra latency on simple single-section lookups) and fails open on provider errors. SSE (`ask_stream`) remains single-pass to preserve minimal TTFT.
 
 ---
 
-## 3. `p4-v1` → `p4-v2` Re-Ingestion Backfill CLI
+## 3. `p4-v1` → `p4-v3` Re-Ingestion Backfill CLI
 
-Legacy `"p4-v1"` chunks continue to work safely (hydrating `heading_path: []` and falling back to `heading` in `<source section="...">`), but existing documents uploaded before P1 will not gain section-preserving chunk boundaries until re-ingested.
+Legacy `"p4-v1"` and `"p4-v2"` chunks continue to work safely (hydrating `heading_path: []` and falling back to `heading` in `<source section="...">`), but documents uploaded before layout-aware parsing (`p4-v3`) will not gain Docling table/figure extraction or section-preserving boundaries until re-ingested.
 
-- Add an operator CLI (or admin batch job) that queries live documents with `embedding_version <> 'p4-v2'` and enqueues standard `ingestion_jobs` through the existing outbox pipeline so tenants migrate incrementally without downtime.
+- Add an operator CLI (or admin batch job) that queries live documents with `embedding_version <> 'p4-v3'` and enqueues standard `ingestion_jobs` through the existing outbox pipeline so tenants migrate incrementally without downtime.
 
 ---
 
 ## 4. Distinguish LLM Content-Filter Blocks from Provider Outages
 
-> **Source:** Category 3 real-world E2E testing ([03-search-and-rag-quality.md](../benchmarks/real-e2e-reports/03-search-and-rag-quality.md#L320-L323))
+> **Source:** Category 3 real-world E2E testing (Azure AI Foundry Prompt Shield behavior)
 
 - **Relevant files:** [openai_llm.rs](../../apps/tenant-saas/src/ai/openai_llm.rs), [common-errors/src/lib.rs](../../crates/common-errors/src/lib.rs)
 - **Current behavior:** When an upstream provider (such as Azure AI Foundry Prompt Shield) blocks a prompt or retrieved document containing prompt-injection / policy-violating text with `HTTP 400`, `openai_llm.rs` maps it to the generic `503 SERVICE_UNAVAILABLE` error.
@@ -78,7 +73,7 @@ Legacy `"p4-v1"` chunks continue to work safely (hydrating `heading_path: []` an
 
 ## 5. Carry Plain-Text (`.txt`) Document Title/Banner Context into Sections
 
-> **Source:** Category 3 real-world E2E testing ([03-search-and-rag-quality.md](../benchmarks/real-e2e-reports/03-search-and-rag-quality.md#L324-L326))
+> **Source:** Category 3 real-world E2E testing (plain-text document banner folding)
 
 - **Relevant files:** [parser.rs](../../apps/tenant-saas/src/ingestion/parser.rs), [chunker.rs](../../apps/tenant-saas/src/ingestion/chunker.rs)
 - **Current behavior:** Unlike Markdown (where a top-level `# Title` automatically folds into the `heading_path` of child sections), plain `.txt` files that open with a short unheaded title banner (e.g., `NORTHSTAR RELEASE NOTES — VERSION 4.8.2` followed by `===` and `1. Highlights`) emit the banner as an unheaded `chunk 0`, so subsequent section chunks do not inherit the document/version context.
