@@ -29,6 +29,7 @@ fn api_v1(state: &AppState) -> Router<AppState> {
         .merge(handlers::documents::router(state))
         .merge(handlers::search::router())
         .merge(handlers::rag::router())
+        .merge(handlers::conversations::router())
         .merge(handlers::usage::router())
         .merge(handlers::audit::router());
 

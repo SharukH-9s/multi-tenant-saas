@@ -3,6 +3,7 @@
 pub mod audit_service;
 pub mod auth_service;
 pub mod circuit_breaker;
+pub mod conversation_service;
 pub mod document_service;
 pub mod embedding_cache;
 pub mod ingestion_service;

@@ -7,6 +7,7 @@
 
 pub mod audit_repo;
 pub mod chunk_repo;
+pub mod conversation_repo;
 pub mod db_error;
 pub mod document_repo;
 pub mod ingestion_repo;

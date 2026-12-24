@@ -76,6 +76,33 @@ async function installMockBackend(page: Page) {
     ],
   ])
   let askCount = 0
+  const convsByTenant = new Map<
+    string,
+    Array<{
+      id: string
+      title: string
+      has_summary: boolean
+      summary_up_to_seq: number
+      next_seq: number
+      created_at: string
+      updated_at: string
+    }>
+  >()
+  const msgsByConv = new Map<
+    string,
+    Array<{
+      id: string
+      seq: number
+      role: 'user' | 'assistant'
+      content: string
+      citations: Array<Record<string, unknown>>
+      retrieval_mode: 'hybrid' | 'lexical_only' | null
+      model: string | null
+      finish_reason: string | null
+      usage: Record<string, unknown> | null
+      created_at: string
+    }>
+  >()
 
   await page.route('**/api/v1/**', async (route) => {
     const req = route.request()
@@ -449,9 +476,102 @@ async function installMockBackend(page: Page) {
       return
     }
 
+    const convListMatch = path.match(/^\/api\/v1\/tenants\/([^/]+)\/conversations$/)
+    if (convListMatch && method === 'GET') {
+      const tenantId = convListMatch[1]!
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          items: convsByTenant.get(tenantId) ?? [],
+          next_cursor: null,
+        }),
+      })
+      return
+    }
+    if (convListMatch && method === 'POST') {
+      const tenantId = convListMatch[1]!
+      const body = (req.postDataJSON() ?? {}) as { title?: string }
+      const list = convsByTenant.get(tenantId) ?? []
+      const id = `conv-e2e-${list.length + 1}`
+      const now = new Date().toISOString()
+      const created = {
+        id,
+        title: body.title ?? 'New chat',
+        has_summary: false,
+        summary_up_to_seq: 0,
+        next_seq: 0,
+        created_at: now,
+        updated_at: now,
+      }
+      list.unshift(created)
+      convsByTenant.set(tenantId, list)
+      msgsByConv.set(id, [])
+      await route.fulfill({
+        status: 201,
+        contentType: 'application/json',
+        body: JSON.stringify(created),
+      })
+      return
+    }
+
+    const convDetailMatch = path.match(
+      /^\/api\/v1\/tenants\/([^/]+)\/conversations\/([^/]+)$/,
+    )
+    if (convDetailMatch && method === 'GET') {
+      const [, tenantId, convId] = convDetailMatch
+      const list = convsByTenant.get(tenantId!) ?? []
+      const conv = list.find((c) => c.id === convId)
+      if (!conv) {
+        await route.fulfill({ status: 404, body: '' })
+        return
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          conversation: conv,
+          messages: msgsByConv.get(conv.id) ?? [],
+        }),
+      })
+      return
+    }
+    if (convDetailMatch && method === 'PATCH') {
+      const [, tenantId, convId] = convDetailMatch
+      const list = convsByTenant.get(tenantId!) ?? []
+      const conv = list.find((c) => c.id === convId)
+      if (!conv) {
+        await route.fulfill({ status: 404, body: '' })
+        return
+      }
+      const body = req.postDataJSON() as { title: string }
+      conv.title = body.title
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify(conv),
+      })
+      return
+    }
+    if (convDetailMatch && method === 'DELETE') {
+      const [, tenantId, convId] = convDetailMatch
+      const list = convsByTenant.get(tenantId!) ?? []
+      convsByTenant.set(
+        tenantId!,
+        list.filter((c) => c.id !== convId),
+      )
+      msgsByConv.delete(convId!)
+      await route.fulfill({ status: 204, body: '' })
+      return
+    }
+
     const ragMatch = path.match(/^\/api\/v1\/tenants\/([^/]+)\/rag\/ask\/stream$/)
     if (ragMatch && method === 'POST') {
       askCount += 1
+      const reqBody = (req.postDataJSON() ?? {}) as {
+        question?: string
+        conversation_id?: string
+      }
       const source = {
         index: 1,
         source_id: 'S1',
@@ -465,16 +585,57 @@ async function installMockBackend(page: Page) {
         heading_path: ['Search', 'Retrieval'],
         embedding_version: 'v1',
       }
-      if (askCount === 1) {
+      if (askCount <= 2) {
+        const answerText =
+          askCount === 1
+            ? 'Hybrid search uses RRF [S1].'
+            : 'Follow-up RRF detail confirmed [S1].'
+        if (reqBody.conversation_id) {
+          const msgs = msgsByConv.get(reqBody.conversation_id) ?? []
+          const now = new Date().toISOString()
+          msgs.push(
+            {
+              id: `msg-u-${askCount}`,
+              seq: msgs.length + 1,
+              role: 'user',
+              content: reqBody.question ?? '',
+              citations: [],
+              retrieval_mode: null,
+              model: null,
+              finish_reason: null,
+              usage: null,
+              created_at: now,
+            },
+            {
+              id: `msg-a-${askCount}`,
+              seq: msgs.length + 2,
+              role: 'assistant',
+              content: answerText,
+              citations: [source],
+              retrieval_mode: 'hybrid',
+              model: 'fake-llm',
+              finish_reason: 'stop',
+              usage: {
+                input_tokens: 40,
+                output_tokens: 12,
+                embedding_tokens: 5,
+                estimated_cost_usd: 0.00001,
+              },
+              created_at: now,
+            },
+          )
+          msgsByConv.set(reqBody.conversation_id, msgs)
+        }
         const body =
           `event: message_start\ndata: ${JSON.stringify({
-            request_id: 'req-e2e-rag-1',
+            request_id: `req-e2e-rag-${askCount}`,
+            conversation_id: reqBody.conversation_id,
             model: 'fake-llm',
-            prompt_version: 'rag-v2',
+            prompt_version: 'rag-v5',
             retrieval_mode: 'hybrid',
             sources: [source],
           })}\n\n` +
-          `event: token\ndata: ${JSON.stringify({ text: 'Hybrid search uses RRF [S1].' })}\n\n` +
+          `event: token\ndata: ${JSON.stringify({ text: answerText })}\n\n` +
           `event: citation\ndata: ${JSON.stringify(source)}\n\n` +
           `event: usage\ndata: ${JSON.stringify({
             input_tokens: 40,
@@ -491,7 +652,7 @@ async function installMockBackend(page: Page) {
         })
         return
       }
-      // Second Ask call stays open briefly so Cancel / Stop generating can be exercised
+      // Third Ask call stays open briefly so Cancel / Stop generating can be exercised
       await new Promise((resolve) => setTimeout(resolve, 4000))
       await route.abort()
       return
@@ -602,7 +763,7 @@ test('full core journey: auth, reload hygiene, upload/poll/duplicate, search, as
       page.getByRole('link', { name: 'Engineering Notes' }),
     ).toHaveAttribute('href', /\/documents\?highlight=/)
 
-    // 4. Navigate to Ask via AppShell -> verify streaming + [S1] citation + source card + axe
+    // 4. Navigate to Ask via AppShell -> verify multi-turn streaming + [S1] citation + reload persistence + axe
     await page.getByRole('link', { name: 'Ask' }).click()
     await expect(
       page.getByRole('heading', { name: 'Ask', exact: true }),
@@ -611,17 +772,36 @@ test('full core journey: auth, reload hygiene, upload/poll/duplicate, search, as
 
     await page.getByLabel('Question').fill('How does hybrid search fuse ranks?')
     await page.getByRole('button', { name: 'Ask' }).click()
+    await expect(page.getByText('Hybrid search uses RRF')).toBeVisible()
     await expect(page.getByRole('button', { name: '[S1]' })).toBeVisible()
+    await page.getByText('Sources (1)').click()
     await expect(page.getByText('Search › Retrieval')).toBeVisible()
+    await expect(page).toHaveURL(/\?c=/)
     await assertNoSeriousA11yViolations(page)
 
-    // Test Stop generating cancellation in mocked mode
+    // Follow-up turn in the same conversation
+    await page.getByLabel('Question').fill('Tell me more about RRF?')
+    await page.getByRole('button', { name: 'Ask' }).click()
+    await expect(page.getByText('Follow-up RRF detail confirmed')).toBeVisible()
+
+    // Reload preserves ?c=<id> conversation thread
     if (!LIVE_API) {
-      await page.getByRole('button', { name: 'New question' }).click()
+      await page.reload()
+      await expect(page.getByText('Hybrid search uses RRF')).toBeVisible()
+      await expect(page.getByText('Follow-up RRF detail confirmed')).toBeVisible()
+    }
+
+    // Test Stop generating cancellation in mocked mode + sidebar delete
+    if (!LIVE_API) {
+      await page.getByRole('button', { name: '+ New chat' }).click()
       await page.getByLabel('Question').fill('Cancel this stream')
       await page.getByRole('button', { name: 'Ask' }).click()
       await page.getByRole('button', { name: 'Stop generating' }).click()
       await expect(page.getByText('Generation stopped.')).toBeVisible()
+
+      await page.getByRole('button', { name: 'Delete Cancel this stream' }).click()
+      await page.getByRole('button', { name: 'Delete', exact: true }).click()
+      await expect(page.getByRole('button', { name: 'Delete Cancel this stream' })).toHaveCount(0)
     }
 
     // 5. Visit Document Detail, Usage, Members, Audit Logs, Settings + axe checks

@@ -55,6 +55,12 @@ const initialState: RagStreamState = {
 export interface AskOptions {
   topK?: number
   mode?: AskMode
+  conversationId?: string
+}
+
+export interface AskOutcome {
+  phase: StreamPhase
+  completed: boolean
 }
 
 export function useRagStream(tenantId: string) {
@@ -87,7 +93,7 @@ export function useRagStream(tenantId: string) {
       question: string,
       documentIds: string[],
       options: AskOptions = {},
-    ) => {
+    ): Promise<AskOutcome> => {
       const mode: AskMode = options.mode ?? 'stream'
       activeController.current?.abort()
       const controller = new AbortController()
@@ -103,15 +109,19 @@ export function useRagStream(tenantId: string) {
         question,
         ...(options.topK !== undefined ? { top_k: options.topK } : {}),
         ...(documentIds.length ? { document_ids: documentIds } : {}),
+        ...(options.conversationId !== undefined
+          ? { conversation_id: options.conversationId }
+          : {}),
       }
 
       if (mode === 'standard') {
         try {
           const result = await askRag(tenantId, body, controller.signal)
+          const phase: StreamPhase =
+            result.finish_reason === 'no_context' ? 'no_context' : 'complete'
           setState((current) => ({
             ...current,
-            phase:
-              result.finish_reason === 'no_context' ? 'no_context' : 'complete',
+            phase,
             answerText: result.answer,
             verifiedCitations: result.citations,
             retrievalMode: result.retrieval_mode,
@@ -120,15 +130,18 @@ export function useRagStream(tenantId: string) {
             usage: result.usage,
             finishReason: result.finish_reason,
           }))
+          return { phase, completed: true }
         } catch (caught) {
           if (controller.signal.aborted) {
             setState((current) => ({ ...current, phase: 'cancelled' }))
+            return { phase: 'cancelled', completed: false }
           } else if (caught instanceof ApiError) {
             setState((current) => ({
               ...current,
               phase: 'error',
               error: caught,
             }))
+            return { phase: 'error', completed: false }
           } else {
             setState((current) => ({
               ...current,
@@ -138,16 +151,17 @@ export function useRagStream(tenantId: string) {
                   ? caught
                   : new Error('Request failed'),
             }))
+            return { phase: 'error', completed: false }
           }
         } finally {
           if (activeController.current === controller) {
             activeController.current = null
           }
         }
-        return
       }
 
       const verified: SourceCitation[] = []
+      let finalPhase: StreamPhase = 'complete'
       try {
         await streamRagAsk(
           tenantId,
@@ -176,60 +190,57 @@ export function useRagStream(tenantId: string) {
               }))
             },
             onUsage: (usage) => setState((current) => ({ ...current, usage })),
-            onStreamError: (payload) =>
+            onStreamError: (payload) => {
+              finalPhase = 'error'
               setState((current) => ({
                 ...current,
                 phase: 'error',
                 error: payload,
                 finishReason: 'error',
-              })),
-            onEnd: (payload) =>
-              setState((current) => {
-                if (payload.finish_reason === 'no_context') {
-                  return {
-                    ...current,
-                    phase: 'no_context',
-                    finishReason: payload.finish_reason,
-                  }
-                }
-                if (payload.finish_reason === 'shutdown') {
-                  return {
-                    ...current,
-                    phase: 'interrupted',
-                    finishReason: payload.finish_reason,
-                  }
-                }
-                if (payload.finish_reason === 'error') {
-                  return {
-                    ...current,
-                    phase: 'error',
-                    finishReason: payload.finish_reason,
-                  }
-                }
-                return {
-                  ...current,
-                  phase: 'complete',
-                  finishReason: payload.finish_reason,
-                }
-              }),
-            onMalformed: (message) =>
+              }))
+            },
+            onEnd: (payload) => {
+              if (payload.finish_reason === 'no_context') {
+                finalPhase = 'no_context'
+              } else if (payload.finish_reason === 'shutdown') {
+                finalPhase = 'interrupted'
+              } else if (payload.finish_reason === 'error') {
+                finalPhase = 'error'
+              } else {
+                finalPhase = 'complete'
+              }
+              setState((current) => ({
+                ...current,
+                phase: finalPhase,
+                finishReason: payload.finish_reason,
+              }))
+            },
+            onMalformed: (message) => {
+              finalPhase = 'interrupted'
               setState((current) => ({
                 ...current,
                 phase: 'interrupted',
                 error: new Error(message),
-              })),
+              }))
+            },
           },
           controller.signal,
         )
+        return {
+          phase: finalPhase,
+          completed: finalPhase === 'complete' || finalPhase === 'no_context',
+        }
       } catch (caught) {
         if (controller.signal.aborted) {
           setState((current) => ({ ...current, phase: 'cancelled' }))
+          return { phase: 'cancelled', completed: false }
         } else if (caught instanceof ApiError) {
           setState((current) => ({
             ...current,
             phase: 'error',
             error: caught,
           }))
+          return { phase: 'error', completed: false }
         } else {
           setState((current) => ({
             ...current,
@@ -239,6 +250,7 @@ export function useRagStream(tenantId: string) {
                 ? caught
                 : new Error('Stream interrupted'),
           }))
+          return { phase: 'interrupted', completed: false }
         }
       } finally {
         if (activeController.current === controller) {

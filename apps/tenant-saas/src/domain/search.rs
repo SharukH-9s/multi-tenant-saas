@@ -3,7 +3,7 @@
 //! ADR-008 S8: fusion runs in Rust so ties and ordering are deterministic and
 //! unit-testable without a database.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use common_config::SearchConfig;
 use common_errors::AppError;
@@ -76,6 +76,7 @@ impl SearchQuery {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Candidate {
     pub chunk_id: Uuid,
+    pub document_id: Uuid,
     pub rank: usize,
 }
 
@@ -83,15 +84,17 @@ pub struct Candidate {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Fused {
     pub chunk_id: Uuid,
+    pub document_id: Uuid,
     pub score: f64,
     pub vector_rank: Option<usize>,
     pub lexical_rank: Option<usize>,
 }
 
 impl Fused {
-    fn empty(chunk_id: Uuid) -> Self {
+    fn empty(chunk_id: Uuid, document_id: Uuid) -> Self {
         Self {
             chunk_id,
+            document_id,
             score: 0.0,
             vector_rank: None,
             lexical_rank: None,
@@ -107,22 +110,23 @@ impl Fused {
     }
 }
 
-/// Reciprocal Rank Fusion: `score = sum(1 / (k + rank))` over the branches a
-/// chunk appears in. Order: score desc, best single rank asc, chunk_id asc.
+/// Reciprocal Rank Fusion over all candidates without truncation:
+/// `score = sum(1 / (k + rank))` over the branches a chunk appears in.
+/// Order: score desc, best single rank asc, chunk_id asc.
 /// If a chunk repeats inside one list, its best rank is used once.
-pub fn rrf(vector: &[Candidate], lexical: &[Candidate], k: u32, limit: usize) -> Vec<Fused> {
+pub fn rrf_all(vector: &[Candidate], lexical: &[Candidate], k: u32) -> Vec<Fused> {
     let mut by_chunk: HashMap<Uuid, Fused> = HashMap::new();
 
     for c in vector {
         let e = by_chunk
             .entry(c.chunk_id)
-            .or_insert_with(|| Fused::empty(c.chunk_id));
+            .or_insert_with(|| Fused::empty(c.chunk_id, c.document_id));
         e.vector_rank = Some(e.vector_rank.map_or(c.rank, |r| r.min(c.rank)));
     }
     for c in lexical {
         let e = by_chunk
             .entry(c.chunk_id)
-            .or_insert_with(|| Fused::empty(c.chunk_id));
+            .or_insert_with(|| Fused::empty(c.chunk_id, c.document_id));
         e.lexical_rank = Some(e.lexical_rank.map_or(c.rank, |r| r.min(c.rank)));
     }
 
@@ -145,7 +149,103 @@ pub fn rrf(vector: &[Candidate], lexical: &[Candidate], k: u32, limit: usize) ->
             .then(a.best_rank().cmp(&b.best_rank()))
             .then(a.chunk_id.cmp(&b.chunk_id))
     });
+    out
+}
+
+/// Reciprocal Rank Fusion truncated to `limit`.
+pub fn rrf(vector: &[Candidate], lexical: &[Candidate], k: u32, limit: usize) -> Vec<Fused> {
+    let mut out = rrf_all(vector, lexical, k);
     out.truncate(limit);
+    out
+}
+
+/// Pure post-RRF balanced multi-document selection:
+///
+/// 1. Single filtered document (`filter_doc_ids == Some(ids)` with `ids.len() == 1`):
+///    no per-document cap; returns top `limit` in pure RRF order.
+/// 2. Multiple filtered documents (`filter_doc_ids == Some(ids)` with `ids.len() >= 2`):
+///    round-robin interleaving across documents ordered by each document's best RRF
+///    rank (tie-broken by `document_id`), ensuring fair representation inside `limit`
+///    and `RAG_MAX_CONTEXT_TOKENS`.
+/// 3. Unfiltered workspace search (`filter_doc_ids` is `None` or empty):
+///    when 2+ distinct documents appear in `fused`, applies a soft per-document cap
+///    of `ceil(limit / 2)` in Pass 1 and backfills remaining slots from skipped
+///    candidates in RRF order in Pass 2.
+pub fn select_balanced_fused(
+    mut fused: Vec<Fused>,
+    limit: usize,
+    filter_doc_ids: Option<&[Uuid]>,
+) -> Vec<Fused> {
+    if limit == 0 || fused.is_empty() {
+        return Vec::new();
+    }
+
+    let filter_len = filter_doc_ids.map_or(0, <[Uuid]>::len);
+    if filter_len == 1 {
+        fused.truncate(limit);
+        return fused;
+    }
+
+    if filter_len >= 2 {
+        let mut buckets: HashMap<Uuid, VecDeque<Fused>> = HashMap::new();
+        let mut first_pos: HashMap<Uuid, usize> = HashMap::new();
+
+        for (idx, item) in fused.into_iter().enumerate() {
+            first_pos.entry(item.document_id).or_insert(idx);
+            buckets.entry(item.document_id).or_default().push_back(item);
+        }
+
+        let mut doc_order: Vec<Uuid> = buckets.keys().copied().collect();
+        doc_order.sort_by(|a, b| first_pos[a].cmp(&first_pos[b]).then_with(|| a.cmp(b)));
+
+        let mut out = Vec::with_capacity(limit);
+        while out.len() < limit {
+            let mut progressed = false;
+            for doc_id in &doc_order {
+                if out.len() >= limit {
+                    break;
+                }
+                if let Some(item) = buckets.get_mut(doc_id).and_then(VecDeque::pop_front) {
+                    out.push(item);
+                    progressed = true;
+                }
+            }
+            if !progressed {
+                break;
+            }
+        }
+        return out;
+    }
+
+    // Unfiltered search: apply soft cap ceil(limit / 2) only when 2+ documents appear.
+    let distinct_docs: HashSet<Uuid> = fused.iter().map(|f| f.document_id).collect();
+    if distinct_docs.len() <= 1 {
+        fused.truncate(limit);
+        return fused;
+    }
+
+    let cap = limit.div_ceil(2);
+    let mut counts: HashMap<Uuid, usize> = HashMap::with_capacity(distinct_docs.len());
+    let mut out = Vec::with_capacity(limit);
+    let mut skipped = Vec::new();
+
+    for item in fused {
+        let count = counts.entry(item.document_id).or_insert(0);
+        if out.len() < limit && *count < cap {
+            *count += 1;
+            out.push(item);
+        } else {
+            skipped.push(item);
+        }
+    }
+
+    for item in skipped {
+        if out.len() >= limit {
+            break;
+        }
+        out.push(item);
+    }
+
     out
 }
 
@@ -264,6 +364,7 @@ mod tests {
             .enumerate()
             .map(|(i, n)| Candidate {
                 chunk_id: id(*n),
+                document_id: id(100),
                 rank: i + 1,
             })
             .collect()
@@ -332,10 +433,12 @@ mod tests {
         let dup = vec![
             Candidate {
                 chunk_id: id(1),
+                document_id: id(100),
                 rank: 3,
             },
             Candidate {
                 chunk_id: id(1),
+                document_id: id(100),
                 rank: 1,
             },
         ];
@@ -343,6 +446,101 @@ mod tests {
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].vector_rank, Some(1));
         assert!((out[0].score - 1.0 / 61.0).abs() < 1e-12);
+    }
+
+    fn fused_item(chunk: u128, doc: u128, score: f64) -> Fused {
+        Fused {
+            chunk_id: id(chunk),
+            document_id: id(doc),
+            score,
+            vector_rank: Some(1),
+            lexical_rank: None,
+        }
+    }
+
+    #[test]
+    fn balanced_selection_single_filtered_doc_has_no_cap() {
+        let fused: Vec<Fused> = (1..=8)
+            .map(|i| fused_item(i, 10, 1.0 / (i as f64)))
+            .collect();
+        let selected = select_balanced_fused(fused, 8, Some(&[id(10)]));
+        let chunk_ids: Vec<Uuid> = selected.iter().map(|f| f.chunk_id).collect();
+        assert_eq!(chunk_ids, (1..=8).map(id).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn balanced_selection_multi_filtered_docs_round_robins_and_handles_exhaustion() {
+        // Doc 10 holds ranks 1..=7; Doc 20 holds ranks 8..=10.
+        let mut fused = Vec::new();
+        for i in 1..=7u128 {
+            fused.push(fused_item(i, 10, 1.0 - (i as f64) * 0.01));
+        }
+        for i in 8..=10u128 {
+            fused.push(fused_item(i, 20, 0.5 - (i as f64) * 0.01));
+        }
+        let filter = [id(10), id(20)];
+        let selected = select_balanced_fused(fused, 8, Some(&filter));
+        let pairs: Vec<(u128, u128)> = selected
+            .iter()
+            .map(|f| (f.chunk_id.as_u128(), f.document_id.as_u128()))
+            .collect();
+        // Doc 10 has 7 items, Doc 20 has 3 items: [A1, B1, A2, B2, A3, B3, A4, A5]
+        assert_eq!(
+            pairs,
+            vec![
+                (1, 10),
+                (8, 20),
+                (2, 10),
+                (9, 20),
+                (3, 10),
+                (10, 20),
+                (4, 10),
+                (5, 10),
+            ]
+        );
+    }
+
+    #[test]
+    fn balanced_selection_unfiltered_soft_caps_and_backfills() {
+        // Case A: Doc 10 has 6 high-ranked chunks, Doc 20 has 5 -> cap ceil(8/2)=4 gives 4 + 4.
+        let mut fused = Vec::new();
+        for i in 1..=6u128 {
+            fused.push(fused_item(i, 10, 1.0 - (i as f64) * 0.01));
+        }
+        for i in 11..=15u128 {
+            fused.push(fused_item(i, 20, 0.5 - (i as f64) * 0.01));
+        }
+        let selected = select_balanced_fused(fused, 8, None);
+        let doc10_count = selected.iter().filter(|f| f.document_id == id(10)).count();
+        let doc20_count = selected.iter().filter(|f| f.document_id == id(20)).count();
+        assert_eq!(selected.len(), 8);
+        assert_eq!(doc10_count, 4);
+        assert_eq!(doc20_count, 4);
+
+        // Case B: Doc 10 has 7 chunks, Doc 20 has only 2 chunks -> Pass 1 admits 4+2=6,
+        // Pass 2 backfills 2 remaining chunks from Doc 10 to fill limit=8.
+        let mut sparse = Vec::new();
+        for i in 1..=7u128 {
+            sparse.push(fused_item(i, 10, 1.0 - (i as f64) * 0.01));
+        }
+        for i in 101..=102u128 {
+            sparse.push(fused_item(i, 20, 0.4 - (i as f64) * 0.001));
+        }
+        let backfilled = select_balanced_fused(sparse, 8, Some(&[]));
+        assert_eq!(backfilled.len(), 8);
+        assert_eq!(
+            backfilled
+                .iter()
+                .filter(|f| f.document_id == id(20))
+                .count(),
+            2
+        );
+
+        // Case C: Only 1 distinct document in candidate pool -> no cap applied.
+        let single_pool: Vec<Fused> = (1..=8)
+            .map(|i| fused_item(i, 10, 1.0 - (i as f64) * 0.01))
+            .collect();
+        assert_eq!(select_balanced_fused(single_pool, 8, None).len(), 8);
     }
 
     #[test]

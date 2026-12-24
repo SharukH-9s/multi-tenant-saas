@@ -4,9 +4,11 @@ import type { SourceCitation } from '../../lib/api/types'
 export function SourceCardList({
   tenantId,
   sources,
+  idPrefix = '',
 }: {
   tenantId: string
   sources: SourceCitation[]
+  idPrefix?: string
 }) {
   if (sources.length === 0) return null
   return (
@@ -24,7 +26,7 @@ export function SourceCardList({
               : `pp. ${source.page_start}–${source.page_end}`
         return (
           <article
-            id={`source-${source.source_id}`}
+            id={`${idPrefix}source-${source.source_id}`}
             key={source.chunk_id}
             className="rounded-lg border border-slate-200 bg-slate-50 p-3"
           >

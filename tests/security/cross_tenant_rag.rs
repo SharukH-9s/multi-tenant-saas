@@ -477,3 +477,126 @@ async fn rag_logs_never_leak_question_chunk_content_or_answer() {
         "raw LLM answer must NEVER appear in logs"
     );
 }
+
+#[tokio::test]
+async fn conversations_enforce_dual_tenant_and_user_rls_isolation() {
+    let Some(app) = TestApp::spawn().await else {
+        return;
+    };
+
+    // Seed User A (owner) and User B (admin) in the SAME Tenant 1, plus User C in Tenant 2.
+    let session_a = app.create_session().await;
+    let session_b = app.create_session().await;
+    let session_c = app.create_session().await;
+
+    let tenant_1 = app
+        .seed_membership(session_a.user_id, "owner", "active")
+        .await;
+    // Add User B to Tenant 1 using the scoped test helper.
+    app.add_member(tenant_1, session_b.user_id, "admin", "active")
+        .await;
+
+    let tenant_2 = app
+        .seed_membership(session_c.user_id, "owner", "active")
+        .await;
+
+    // User A creates a private conversation in Tenant 1.
+    let (st, created) = app
+        .request(
+            Method::POST,
+            &format!("/api/v1/tenants/{tenant_1}/conversations"),
+            Some(json!({ "title": "Private strategy thread" })),
+            Some(&session_a.access_token),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+    let conv_id: Uuid = created["id"].as_str().unwrap().parse().unwrap();
+
+    // 1. Cross-user isolation within the SAME Tenant 1: User B gets 404 on GET/PATCH/DELETE/ask/ask_stream,
+    //    and sees empty list on GET /conversations.
+    let (st, list_b) = app
+        .request(
+            Method::GET,
+            &format!("/api/v1/tenants/{tenant_1}/conversations"),
+            None,
+            Some(&session_b.access_token),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(list_b["items"].as_array().unwrap().is_empty());
+
+    for (method, path, body) in [
+        (
+            Method::GET,
+            format!("/api/v1/tenants/{tenant_1}/conversations/{conv_id}"),
+            None,
+        ),
+        (
+            Method::PATCH,
+            format!("/api/v1/tenants/{tenant_1}/conversations/{conv_id}"),
+            Some(json!({ "title": "Hijacked" })),
+        ),
+        (
+            Method::DELETE,
+            format!("/api/v1/tenants/{tenant_1}/conversations/{conv_id}"),
+            None,
+        ),
+        (
+            Method::POST,
+            format!("/api/v1/tenants/{tenant_1}/rag/ask"),
+            Some(json!({ "question": "Read thread", "conversation_id": conv_id })),
+        ),
+    ] {
+        let (st, _) = app
+            .request(method, &path, body, Some(&session_b.access_token))
+            .await;
+        assert_eq!(
+            st,
+            StatusCode::NOT_FOUND,
+            "same-tenant User B must get 404 for {path}"
+        );
+    }
+
+    let resp_stream = app
+        .request_response(
+            Method::POST,
+            &format!("/api/v1/tenants/{tenant_1}/rag/ask/stream"),
+            Some(json!({ "question": "Stream foreign thread", "conversation_id": conv_id })),
+            Some(&session_b.access_token),
+        )
+        .await;
+    assert_eq!(resp_stream.status(), StatusCode::NOT_FOUND);
+
+    // 2. Cross-tenant isolation: User C in Tenant 2 gets 404 for User A's conversation.
+    let (st, _) = app
+        .request(
+            Method::GET,
+            &format!("/api/v1/tenants/{tenant_2}/conversations/{conv_id}"),
+            None,
+            Some(&session_c.access_token),
+        )
+        .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    // 3. Raw SQL RLS check on app_runtime: no GUC -> 0 rows; Tenant 1 + User B GUC -> 0 rows.
+    let no_guc: Vec<(Uuid,)> = sqlx::query_as("SELECT id FROM conversations WHERE id = $1")
+        .bind(conv_id)
+        .fetch_all(&app.runtime_pool)
+        .await
+        .unwrap();
+    assert!(no_guc.is_empty());
+
+    let ctx_b =
+        TenantContext::from_verified_membership(tenant_1, session_b.user_id, TenantRole::Admin);
+    let mut tx_b = begin_tenant_tx(&app.runtime_pool, &ctx_b).await.unwrap();
+    let rls_b: Vec<(Uuid,)> = sqlx::query_as("SELECT id FROM conversations WHERE id = $1")
+        .bind(conv_id)
+        .fetch_all(&mut *tx_b)
+        .await
+        .unwrap();
+    assert!(
+        rls_b.is_empty(),
+        "PostgreSQL RLS must conceal User A's conversation from User B"
+    );
+    tx_b.rollback().await.unwrap();
+}

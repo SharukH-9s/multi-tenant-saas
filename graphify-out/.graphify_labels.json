@@ -31,8 +31,6 @@
   "71": "Outbox Publisher Integration Tests",
   "72": "Tenant Access Resolver Middleware",
   "73": "Streaming Upload Hash & Validator",
-  "81": "Per-Tenant Rate Limiting & Fallback",
-  "85": "Argon2id Password Hashing Service",
   "86": "Redis Streams Ingestion Consumer",
   "87": "Redis Streams Messaging Client",
   "91": "Search HTTP Contract Tests",

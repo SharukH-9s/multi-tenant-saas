@@ -1,5 +1,6 @@
 mod audit;
 mod auth;
+mod conversations;
 mod dedicated_schema;
 mod documents;
 mod embedding_cache;

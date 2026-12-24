@@ -7,6 +7,7 @@
 
 pub mod audit;
 pub mod chunk;
+pub mod conversation;
 pub mod document;
 pub mod ingestion;
 pub mod quota;

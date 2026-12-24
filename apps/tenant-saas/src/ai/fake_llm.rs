@@ -20,19 +20,72 @@ impl FakeLlm {
         }
     }
 
+    fn extract_tag<'a>(prompt: &'a str, tag: &str) -> Option<&'a str> {
+        let open = format!("<{tag}>");
+        let close = format!("</{tag}>");
+        let start = prompt.find(&open)? + open.len();
+        let rest = &prompt[start..];
+        let end = rest.find(&close)?;
+        Some(rest[..end].trim())
+    }
+
     fn build_answer(req: &LlmRequest) -> (String, LlmUsage) {
-        let has_s1 = req.user_prompt.contains(r#"<source id="S1""#);
-        let has_s2 = req.user_prompt.contains(r#"<source id="S2""#);
-        let text = match (has_s1, has_s2) {
-            (true, true) => {
-                "Based on the authorized documents, the relevant details are supported by [S1] and [S2]."
-                    .to_owned()
+        let text = if let Some(follow_up) =
+            Self::extract_tag(&req.user_prompt, "follow_up_question")
+        {
+            let last_user_turn = Self::extract_tag(&req.user_prompt, "conversation_history")
+                .and_then(|hist| {
+                    hist.rsplit("<turn role=\"user\">")
+                        .next()
+                        .and_then(|part| part.split("</turn>").next())
+                        .map(str::trim)
+                })
+                .filter(|s| !s.is_empty());
+            match last_user_turn {
+                Some(prev) => format!("{follow_up} {prev}"),
+                None => follow_up.to_owned(),
             }
-            (true, false) => {
-                "Based on the authorized documents, the relevant details are supported by [S1]."
-                    .to_owned()
+        } else if let Some(newly_evicted) =
+            Self::extract_tag(&req.user_prompt, "newly_evicted_messages")
+        {
+            let prev_summary = Self::extract_tag(&req.user_prompt, "previous_summary")
+                .unwrap_or("None")
+                .trim();
+            let cleaned = newly_evicted
+                .replace("<turn role=\"user\">", "User: ")
+                .replace("<turn role=\"assistant\">", "Assistant: ")
+                .replace("</turn>", " ");
+            let condensed_evicted: Vec<&str> = cleaned
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .take(8)
+                .collect();
+            format!(
+                "1. Entities & Documents Referenced: Preserved from prior summary ({prev_summary}); new turns: {}\n\
+                 2. User Requirements & Constraints: Retained from conversation history.\n\
+                 3. Decisions & Conclusions Made: {}\n\
+                 4. Key Numerical Details & Dates: Preserved verbatim.\n\
+                 5. Unresolved Questions: None.\n\
+                 6. Earlier Topics & References: {}",
+                condensed_evicted.join(" | "),
+                condensed_evicted.join(" | "),
+                prev_summary
+            )
+        } else {
+            let has_s1 = req.user_prompt.contains(r#"<source id="S1""#);
+            let has_s2 = req.user_prompt.contains(r#"<source id="S2""#);
+            match (has_s1, has_s2) {
+                (true, true) => {
+                    "Based on the authorized documents, the relevant details are supported by [S1] and [S2]."
+                        .to_owned()
+                }
+                (true, false) => {
+                    "Based on the authorized documents, the relevant details are supported by [S1]."
+                        .to_owned()
+                }
+                _ => "No supporting sources were provided to answer this question.".to_owned(),
             }
-            _ => "No supporting sources were provided to answer this question.".to_owned(),
         };
 
         let input_tokens = (req.system_prompt.split_whitespace().count()
@@ -128,5 +181,30 @@ mod tests {
         }
         assert!(saw_done);
         assert_eq!(collected, done.text);
+    }
+
+    #[tokio::test]
+    async fn fake_llm_handles_rewrite_and_cumulative_summary_prompts() {
+        let llm = FakeLlm::new("gpt-4o-mini");
+
+        let rw_req = LlmRequest {
+            system_prompt: "rewrite".into(),
+            user_prompt: "<conversation_history><turn role=\"user\">Annual leave policy</turn></conversation_history><follow_up_question>What about contractors?</follow_up_question>".into(),
+            max_output_tokens: 100,
+            temperature: Some(0.1),
+        };
+        let rw = llm.complete(&rw_req).await.unwrap();
+        assert!(rw.text.contains("What about contractors?"));
+        assert!(rw.text.contains("Annual leave policy"));
+
+        let sum_req = LlmRequest {
+            system_prompt: "summarize".into(),
+            user_prompt: "<previous_summary>Base cost 485,000 BDT</previous_summary><newly_evicted_messages><turn role=\"user\">Maintenance is 8,000</turn></newly_evicted_messages>".into(),
+            max_output_tokens: 200,
+            temperature: Some(0.1),
+        };
+        let sum = llm.complete(&sum_req).await.unwrap();
+        assert!(sum.text.contains("Base cost 485,000 BDT"));
+        assert!(sum.text.contains("Maintenance is 8,000"));
     }
 }

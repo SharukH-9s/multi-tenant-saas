@@ -34,17 +34,18 @@ use crate::{
     domain::{
         audit::AuditRequestMeta,
         rag::{
-            assemble_context, assess_grounding_risk, build_prompts, build_verification_prompts,
-            estimate_cost_usd, extract_verified_citations_detailed, format_cost_numeric,
-            parse_verification_outcome, verify_claim_grounding, AssembledContext,
-            ClaimVerificationReport, ContextChunk, RagOperation, RagOutcome, RagQuery,
-            SourceCitation, VerificationOutcome, NO_CONTEXT_ANSWER, PROMPT_VERSION,
+            assemble_context, assess_grounding_risk, build_prompts_with_memory,
+            build_verification_prompts, estimate_cost_usd, extract_verified_citations_detailed,
+            format_cost_numeric, parse_verification_outcome, verify_claim_grounding,
+            AssembledContext, ClaimVerificationReport, ContextChunk, RagOperation, RagOutcome,
+            RagQuery, SourceCitation, VerificationOutcome, NO_CONTEXT_ANSWER, PROMPT_VERSION,
         },
         search::SearchQuery,
     },
     repositories::usage_repo::{self, NewUsageRecord},
     services::{
         audit_service, check_monthly_ai_quota_in_tx,
+        conversation_service::{self, MemorySnapshot},
         search_service::{self, SearchMode, SearchOptions},
         stream_slots::TenantStreamPermit,
     },
@@ -67,6 +68,8 @@ pub struct RagUsageSummary {
 #[derive(Debug, Clone, Serialize)]
 pub struct RagAnswer {
     pub request_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub conversation_id: Option<Uuid>,
     pub model: String,
     pub prompt_version: &'static str,
     pub retrieval_mode: &'static str,
@@ -93,6 +96,8 @@ impl Stream for RagSseStream {
 #[derive(Serialize)]
 struct MessageStartPayload<'a> {
     request_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    conversation_id: Option<Uuid>,
     model: &'a str,
     prompt_version: &'static str,
     retrieval_mode: &'static str,
@@ -130,10 +135,18 @@ pub async fn ask(
     let started = Instant::now();
     let cfg = &state.config.rag;
     let tenant_ctx: TenantContext = (**ctx).clone();
+    let (memory_snapshot, quota_checked, retrieval_question) =
+        prepare_retrieval_with_memory(state, ctx, &tenant_ctx, &query, &request_id).await?;
 
     // 1. Micro-scoped retrieval (commits & releases DB connection immediately).
-    let (retrieval_mode, embedding_tokens, assembled) =
-        retrieve_and_assemble(state, ctx, &query).await?;
+    let (retrieval_mode, embedding_tokens, assembled) = retrieve_and_assemble(
+        state,
+        ctx,
+        &retrieval_question,
+        query.top_k,
+        query.document_ids.as_deref(),
+    )
+    .await?;
 
     // 2. Zero-context short-circuit: never call the LLM when no chunks match.
     if assembled.sources.is_empty() {
@@ -157,6 +170,22 @@ pub async fn ask(
             },
         )
         .await;
+        if let Some(ref snap) = memory_snapshot {
+            conversation_service::persist_turn_and_maybe_summarize(
+                state,
+                &tenant_ctx,
+                &request_id,
+                snap,
+                &query.question,
+                NO_CONTEXT_ANSWER,
+                &[],
+                retrieval_mode,
+                state.llm.model(),
+                "no_context",
+                &usage,
+            )
+            .await;
+        }
         log_rag_completed(
             ctx.tenant_id(),
             &request_id,
@@ -173,6 +202,7 @@ pub async fn ask(
         );
         return Ok(RagAnswer {
             request_id,
+            conversation_id: query.conversation_id,
             model: state.llm.model().to_owned(),
             prompt_version: PROMPT_VERSION,
             retrieval_mode: retrieval_mode.as_str(),
@@ -184,7 +214,9 @@ pub async fn ask(
     }
 
     // 2b. Monthly AI token & USD quota gate (short read tx before LLM call).
-    enforce_ai_quota(state, ctx, &request_id).await?;
+    if !quota_checked {
+        enforce_ai_quota(state, ctx, &request_id).await?;
+    }
 
     // 3. Circuit breaker gate before external LLM call.
     if state.llm_breaker.is_open() {
@@ -206,7 +238,11 @@ pub async fn ask(
     }
 
     // 4. Build prompt & call LLM (zero DB connections held; 1 retry on transient error).
-    let (system_prompt, user_prompt) = build_prompts(&query.question, &assembled);
+    let (system_prompt, user_prompt) = build_prompts_with_memory(
+        &query.question,
+        &assembled,
+        memory_snapshot.as_ref().map(|s| &s.assembled),
+    );
     let llm_req = LlmRequest {
         system_prompt,
         user_prompt,
@@ -322,6 +358,25 @@ pub async fn ask(
     )
     .await;
 
+    if let Some(ref snap) = memory_snapshot {
+        if matches!(finish_reason.as_str(), "stop" | "length" | "no_context") {
+            conversation_service::persist_turn_and_maybe_summarize(
+                state,
+                &tenant_ctx,
+                &request_id,
+                snap,
+                &query.question,
+                &extracted.sanitized_answer,
+                &extracted.verified,
+                retrieval_mode,
+                state.llm.model(),
+                &finish_reason,
+                &usage,
+            )
+            .await;
+        }
+    }
+
     log_rag_completed(
         ctx.tenant_id(),
         &request_id,
@@ -339,6 +394,7 @@ pub async fn ask(
 
     Ok(RagAnswer {
         request_id,
+        conversation_id: query.conversation_id,
         model: state.llm.model().to_owned(),
         prompt_version: PROMPT_VERSION,
         retrieval_mode: retrieval_mode.as_str(),
@@ -507,16 +563,26 @@ pub async fn ask_stream(
         })?;
     metrics::gauge!("rag_active_streams").set(state.tenant_stream_slots.total_active() as f64);
 
-    // 2. Micro-scoped retrieval BEFORE starting HTTP 200 SSE headers so DB/auth
-    //    errors return proper HTTP error status codes.
-    let (retrieval_mode, embedding_tokens, assembled) =
-        retrieve_and_assemble(state, ctx, &query).await?;
+    // 2. Load bounded conversation memory & condense follow-ups BEFORE HTTP 200 SSE headers.
+    let tenant_ctx: TenantContext = (**ctx).clone();
+    let (memory_snapshot, quota_checked, retrieval_question) =
+        prepare_retrieval_with_memory(state, ctx, &tenant_ctx, &query, &request_id).await?;
+
+    // 2b. Micro-scoped retrieval BEFORE starting HTTP 200 SSE headers so DB/auth
+    //     errors return proper HTTP error status codes.
+    let (retrieval_mode, embedding_tokens, assembled) = retrieve_and_assemble(
+        state,
+        ctx,
+        &retrieval_question,
+        query.top_k,
+        query.document_ids.as_deref(),
+    )
+    .await?;
 
     // 3. Enforce monthly AI quota and circuit breaker pre-stream (HTTP 429 / 503
     //    JSON envelope before HTTP 200 SSE headers are sent; `no_context` still
     //    short-circuits with 0 LLM tokens).
-    let tenant_ctx: TenantContext = (**ctx).clone();
-    if !assembled.sources.is_empty() {
+    if !quota_checked && !assembled.sources.is_empty() {
         enforce_ai_quota(state, ctx, &request_id).await?;
     }
     if !assembled.sources.is_empty() && state.llm_breaker.is_open() {
@@ -543,6 +609,7 @@ pub async fn ask_stream(
         state: state_owned,
         tenant_ctx,
         query,
+        memory_snapshot,
         request_id,
         retrieval_mode,
         embedding_tokens,
@@ -560,6 +627,7 @@ struct StreamProducerArgs {
     state: AppState,
     tenant_ctx: TenantContext,
     query: RagQuery,
+    memory_snapshot: Option<MemorySnapshot>,
     request_id: String,
     retrieval_mode: SearchMode,
     embedding_tokens: u64,
@@ -575,6 +643,7 @@ async fn run_stream_producer(args: StreamProducerArgs) {
         state,
         tenant_ctx,
         query,
+        memory_snapshot,
         request_id,
         retrieval_mode,
         embedding_tokens,
@@ -592,6 +661,7 @@ async fn run_stream_producer(args: StreamProducerArgs) {
         "message_start",
         &MessageStartPayload {
             request_id: &request_id,
+            conversation_id: query.conversation_id,
             model: &model,
             prompt_version: PROMPT_VERSION,
             retrieval_mode: retrieval_mode.as_str(),
@@ -636,6 +706,22 @@ async fn run_stream_producer(args: StreamProducerArgs) {
             },
         )
         .await;
+        if let Some(ref snap) = memory_snapshot {
+            conversation_service::persist_turn_and_maybe_summarize(
+                &state,
+                &tenant_ctx,
+                &request_id,
+                snap,
+                &query.question,
+                NO_CONTEXT_ANSWER,
+                &[],
+                retrieval_mode,
+                &model,
+                "no_context",
+                &usage,
+            )
+            .await;
+        }
         log_rag_completed(
             tenant_ctx.tenant_id(),
             &request_id,
@@ -654,7 +740,11 @@ async fn run_stream_producer(args: StreamProducerArgs) {
     }
 
     // 3. Build prompts & open upstream LLM stream (with 1 pre-stream retry).
-    let (system_prompt, user_prompt) = build_prompts(&query.question, &assembled);
+    let (system_prompt, user_prompt) = build_prompts_with_memory(
+        &query.question,
+        &assembled,
+        memory_snapshot.as_ref().map(|s| &s.assembled),
+    );
     let llm_req = LlmRequest {
         system_prompt,
         user_prompt,
@@ -957,6 +1047,25 @@ async fn run_stream_producer(args: StreamProducerArgs) {
     )
     .await;
 
+    if let Some(ref snap) = memory_snapshot {
+        if matches!(finish_reason.as_str(), "stop" | "length" | "no_context") {
+            conversation_service::persist_turn_and_maybe_summarize(
+                &state,
+                &tenant_ctx,
+                &request_id,
+                snap,
+                &query.question,
+                &extracted.sanitized_answer,
+                &extracted.verified,
+                retrieval_mode,
+                &model,
+                &finish_reason,
+                &usage,
+            )
+            .await;
+        }
+    }
+
     log_rag_completed(
         tenant_ctx.tenant_id(),
         &request_id,
@@ -974,6 +1083,39 @@ async fn run_stream_producer(args: StreamProducerArgs) {
 }
 
 // ── Shared helpers ────────────────────────────────────────────────────────────
+
+/// Loads bounded conversation memory (returning 404 before any retrieval/SSE
+/// headers if missing or foreign), enforces quota when prior turns trigger
+/// follow-up condensation, and returns `(memory_snapshot, quota_checked, retrieval_query)`.
+async fn prepare_retrieval_with_memory(
+    state: &AppState,
+    ctx: &RequestContext,
+    tenant_ctx: &TenantContext,
+    query: &RagQuery,
+    request_id: &str,
+) -> Result<(Option<MemorySnapshot>, bool, String), AppError> {
+    let memory_snapshot = match query.conversation_id {
+        Some(conv_id) => {
+            Some(conversation_service::load_memory_snapshot(state, ctx, conv_id).await?)
+        }
+        None => None,
+    };
+    match memory_snapshot.as_ref() {
+        Some(snap) if !snap.assembled.is_empty() => {
+            enforce_ai_quota(state, ctx, request_id).await?;
+            let condensed = conversation_service::condense_followup_query(
+                state,
+                tenant_ctx,
+                request_id,
+                &snap.assembled,
+                &query.question,
+            )
+            .await;
+            Ok((memory_snapshot, true, condensed))
+        }
+        _ => Ok((memory_snapshot, false, query.question.clone())),
+    }
+}
 
 /// Checks the tenant's current UTC calendar-month AI token & USD quotas in a
 /// short read-only transaction (commits before any LLM I/O).
@@ -1005,12 +1147,14 @@ async fn enforce_ai_quota(
 async fn retrieve_and_assemble(
     state: &AppState,
     ctx: &RequestContext,
-    query: &RagQuery,
+    search_text: &str,
+    top_k: usize,
+    document_ids: Option<&[Uuid]>,
 ) -> Result<(SearchMode, u64, AssembledContext), AppError> {
     let search_q = SearchQuery {
-        text: query.question.clone(),
-        limit: query.top_k,
-        document_ids: query.document_ids.clone(),
+        text: search_text.to_owned(),
+        limit: top_k,
+        document_ids: document_ids.map(<[Uuid]>::to_vec),
     };
     let outcome = search_service::search_with_options(
         state,
@@ -1053,7 +1197,7 @@ async fn retrieve_and_assemble(
 
 /// Calls `llm.complete` with at most 1 retry on `LlmError::Transient` within
 /// the total `timeout` budget.
-async fn complete_with_retry(
+pub(crate) async fn complete_with_retry(
     llm: &dyn LlmProvider,
     req: &LlmRequest,
     timeout: Duration,
@@ -1136,7 +1280,7 @@ async fn open_stream_with_retry(
     unreachable!("loop always returns within 2 attempts")
 }
 
-fn is_breaker_failure(err: &LlmError) -> bool {
+pub(crate) fn is_breaker_failure(err: &LlmError) -> bool {
     matches!(err, LlmError::Transient { .. })
 }
 
@@ -1149,7 +1293,11 @@ fn zero_llm_usage(embedding_tokens: u64, cfg: &common_config::RagConfig) -> RagU
     }
 }
 
-fn estimate_fallback_usage(state: &AppState, req: &LlmRequest, output_text: &str) -> LlmUsage {
+pub(crate) fn estimate_fallback_usage(
+    state: &AppState,
+    req: &LlmRequest,
+    output_text: &str,
+) -> LlmUsage {
     let bpe = state.rag_tokenizer.as_ref();
     let input_tokens = (bpe.encode_ordinary(&req.system_prompt).len()
         + bpe.encode_ordinary(&req.user_prompt).len()) as u64;
@@ -1288,19 +1436,23 @@ async fn finish_cancelled(
     );
 }
 
-struct UsageWrite<'a> {
-    request_id: &'a str,
-    operation: RagOperation,
-    outcome: RagOutcome,
-    usage: &'a RagUsageSummary,
-    duration_ms: u64,
+pub(crate) struct UsageWrite<'a> {
+    pub request_id: &'a str,
+    pub operation: RagOperation,
+    pub outcome: RagOutcome,
+    pub usage: &'a RagUsageSummary,
+    pub duration_ms: u64,
 }
 
 /// Persists one append-only `usage_records` row in its own micro-scoped
 /// `begin_tenant_tx`. On failure, emits a structured `error!` log with safe
 /// numeric/ID fields only (ADR-009 R6, T1 mitigation) so usage remains
 /// alertable/recoverable without breaking a completed user response.
-async fn record_usage_best_effort(state: &AppState, ctx: &TenantContext, w: &UsageWrite<'_>) {
+pub(crate) async fn record_usage_best_effort(
+    state: &AppState,
+    ctx: &TenantContext,
+    w: &UsageWrite<'_>,
+) {
     let provider = state.llm.provider_name().to_owned();
     let model = state.llm.model().to_owned();
     let op = w.operation.as_str();
