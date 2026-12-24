@@ -9,8 +9,13 @@ import { LoginPage } from '../features/auth/LoginPage'
 import { RegisterPage } from '../features/auth/RegisterPage'
 import { TenantPickerPage } from '../features/tenants/TenantPickerPage'
 import { DocumentsPage } from '../features/documents/DocumentsPage'
+import { DocumentDetailPage } from '../features/documents/DocumentDetailPage'
 import { SearchPage } from '../features/search/SearchPage'
 import { AskPage } from '../features/ask/AskPage'
+import { UsagePage } from '../features/usage/UsagePage'
+import { MembersPage } from '../features/members/MembersPage'
+import { AuditLogsPage } from '../features/audit/AuditLogsPage'
+import { SettingsPage } from '../features/settings/SettingsPage'
 import { AppLayout } from './AppLayout'
 import { NotFoundPage } from './NotFoundPage'
 
@@ -87,10 +92,18 @@ export const appRoutes = [
             element: <DocumentsPage />,
           },
           {
+            path: '/t/:tenantId/documents/:documentId',
+            element: <DocumentDetailPage />,
+          },
+          {
             path: '/t/:tenantId/search',
             element: <SearchPage />,
           },
           { path: '/t/:tenantId/ask', element: <AskPage /> },
+          { path: '/t/:tenantId/usage', element: <UsagePage /> },
+          { path: '/t/:tenantId/members', element: <MembersPage /> },
+          { path: '/t/:tenantId/audit-logs', element: <AuditLogsPage /> },
+          { path: '/t/:tenantId/settings', element: <SettingsPage /> },
         ],
       },
       {

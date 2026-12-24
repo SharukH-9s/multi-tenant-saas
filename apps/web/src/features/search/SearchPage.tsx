@@ -3,7 +3,7 @@ import { useParams } from 'react-router-dom'
 import { DocumentFilterPicker } from '../../components/DocumentFilterPicker'
 import { EmptyState } from '../../components/EmptyState'
 import { ErrorBanner } from '../../components/ErrorBanner'
-import { validateSearchQuery } from '../../lib/validation'
+import { validateSearchLimit, validateSearchQuery } from '../../lib/validation'
 import type { SearchResponse } from '../../lib/api/types'
 import { searchDocuments } from './api'
 import { SearchResultCard } from './SearchResultCard'
@@ -16,6 +16,7 @@ export function SearchPage() {
 
 function SearchWorkspace({ tenantId }: { tenantId: string }) {
   const [query, setQuery] = useState('')
+  const [limitInput, setLimitInput] = useState('10')
   const [documentIds, setDocumentIds] = useState<string[]>([])
   const [pending, setPending] = useState(false)
   const [error, setError] = useState<Error | null>(null)
@@ -28,11 +29,18 @@ function SearchWorkspace({ tenantId }: { tenantId: string }) {
       setError(new Error(validationError))
       return
     }
+    const parsedLimit = Number(limitInput)
+    const limitError = validateSearchLimit(parsedLimit)
+    if (limitError) {
+      setError(new Error(limitError))
+      return
+    }
     setPending(true)
     setError(null)
     try {
       const result = await searchDocuments(tenantId, {
         query: query.trim(),
+        limit: parsedLimit,
         document_ids: documentIds.length ? documentIds : undefined,
       })
       setResponse(result)
@@ -71,6 +79,23 @@ function SearchWorkspace({ tenantId }: { tenantId: string }) {
           <p className="mt-1 text-xs text-slate-600">
             {query.trim().length}/1000
           </p>
+        </div>
+        <div className="max-w-xs">
+          <label
+            className="block text-sm font-medium text-slate-900"
+            htmlFor="search-limit"
+          >
+            Max results (1–50)
+          </label>
+          <input
+            id="search-limit"
+            type="number"
+            min={1}
+            max={50}
+            value={limitInput}
+            onChange={(event) => setLimitInput(event.target.value)}
+            className="mt-1 w-28 rounded-md border border-slate-300 bg-white px-3 py-1.5 text-sm text-slate-900"
+          />
         </div>
         <DocumentFilterPicker
           tenantId={tenantId}

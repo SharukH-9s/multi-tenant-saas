@@ -3,10 +3,14 @@ import { streamRagAsk } from '../../lib/api/sse'
 import { ApiError } from '../../lib/api/errors'
 import type {
   FinishReason,
+  RagAskRequest,
   RagUsageSummary,
   SourceCitation,
   StreamErrorPayload,
 } from '../../lib/api/types'
+import { askRag } from './api'
+
+export type AskMode = 'stream' | 'standard'
 
 export type StreamPhase =
   | 'idle'
@@ -20,12 +24,14 @@ export type StreamPhase =
 
 export interface RagStreamState {
   phase: StreamPhase
+  mode: AskMode
   question: string
   answerText: string
   previewSources: SourceCitation[]
   verifiedCitations: SourceCitation[]
   retrievalMode: 'hybrid' | 'lexical_only' | null
   model: string | null
+  promptVersion: string | null
   usage: RagUsageSummary | null
   finishReason: FinishReason | null
   error: ApiError | StreamErrorPayload | Error | null
@@ -33,15 +39,22 @@ export interface RagStreamState {
 
 const initialState: RagStreamState = {
   phase: 'idle',
+  mode: 'stream',
   question: '',
   answerText: '',
   previewSources: [],
   verifiedCitations: [],
   retrievalMode: null,
   model: null,
+  promptVersion: null,
   usage: null,
   finishReason: null,
   error: null,
+}
+
+export interface AskOptions {
+  topK?: number
+  mode?: AskMode
 }
 
 export function useRagStream(tenantId: string) {
@@ -58,7 +71,7 @@ export function useRagStream(tenantId: string) {
     activeController.current?.abort()
   }, [])
 
-  // Abort active stream and clear state on tenant change or unmount
+  // Abort active request and clear state on tenant change or unmount
   useEffect(() => {
     activeController.current?.abort()
     activeController.current = null
@@ -70,24 +83,75 @@ export function useRagStream(tenantId: string) {
   }, [tenantId])
 
   const ask = useCallback(
-    async (question: string, documentIds: string[]) => {
+    async (
+      question: string,
+      documentIds: string[],
+      options: AskOptions = {},
+    ) => {
+      const mode: AskMode = options.mode ?? 'stream'
       activeController.current?.abort()
       const controller = new AbortController()
       activeController.current = controller
       setState({
         ...initialState,
         phase: 'connecting',
+        mode,
         question,
       })
+
+      const body: RagAskRequest = {
+        question,
+        ...(options.topK !== undefined ? { top_k: options.topK } : {}),
+        ...(documentIds.length ? { document_ids: documentIds } : {}),
+      }
+
+      if (mode === 'standard') {
+        try {
+          const result = await askRag(tenantId, body, controller.signal)
+          setState((current) => ({
+            ...current,
+            phase:
+              result.finish_reason === 'no_context' ? 'no_context' : 'complete',
+            answerText: result.answer,
+            verifiedCitations: result.citations,
+            retrievalMode: result.retrieval_mode,
+            model: result.model,
+            promptVersion: result.prompt_version,
+            usage: result.usage,
+            finishReason: result.finish_reason,
+          }))
+        } catch (caught) {
+          if (controller.signal.aborted) {
+            setState((current) => ({ ...current, phase: 'cancelled' }))
+          } else if (caught instanceof ApiError) {
+            setState((current) => ({
+              ...current,
+              phase: 'error',
+              error: caught,
+            }))
+          } else {
+            setState((current) => ({
+              ...current,
+              phase: 'error',
+              error:
+                caught instanceof Error
+                  ? caught
+                  : new Error('Request failed'),
+            }))
+          }
+        } finally {
+          if (activeController.current === controller) {
+            activeController.current = null
+          }
+        }
+        return
+      }
 
       const verified: SourceCitation[] = []
       try {
         await streamRagAsk(
           tenantId,
-          {
-            question,
-            document_ids: documentIds.length ? documentIds : undefined,
-          },
+          body,
           {
             onStart: (payload) =>
               setState((current) => ({
@@ -96,6 +160,7 @@ export function useRagStream(tenantId: string) {
                 previewSources: payload.sources,
                 retrievalMode: payload.retrieval_mode,
                 model: payload.model,
+                promptVersion: payload.prompt_version,
               })),
             onToken: (text) =>
               setState((current) => ({

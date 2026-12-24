@@ -61,3 +61,42 @@ export function validateQuestion(question: string): string | null {
     return 'Question must be between 1 and 2000 characters.'
   return null
 }
+
+export function validateSearchLimit(limit: number): string | null {
+  if (!Number.isInteger(limit) || limit < 1 || limit > 50) {
+    return 'Result limit must be a whole number between 1 and 50.'
+  }
+  return null
+}
+
+export function validateRagTopK(topK: number): string | null {
+  if (!Number.isInteger(topK) || topK < 1 || topK > 20) {
+    return 'Max sources (top_k) must be a whole number between 1 and 20.'
+  }
+  return null
+}
+
+export function validateDateRange(from?: string, to?: string): string | null {
+  if (!from || !to) return null
+  const fromMs = Date.parse(from)
+  const toMs = Date.parse(to)
+  if (Number.isNaN(fromMs) || Number.isNaN(toMs)) {
+    return 'Enter valid start and end dates.'
+  }
+  if (fromMs > toMs) {
+    return 'Start date must be on or before end date.'
+  }
+  return null
+}
+
+const UUID_REGEX =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
+export function validateOptionalUuid(value: string): string | null {
+  const trimmed = value.trim()
+  if (trimmed.length === 0) return null
+  if (!UUID_REGEX.test(trimmed)) {
+    return 'Enter a valid UUID (e.g. 550e8400-e29b-41d4-a716-446655440000).'
+  }
+  return null
+}

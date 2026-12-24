@@ -1,5 +1,10 @@
 import { Link, Outlet } from 'react-router-dom'
 import type { MembershipSummary } from '../lib/api/types'
+import {
+  canManageMembers,
+  canViewAuditLogs,
+  canViewUsage,
+} from '../lib/permissions'
 
 export interface AppShellProps {
   authenticated: boolean
@@ -34,6 +39,34 @@ export function AppShell({
           label: 'Ask',
           to: `/t/${activeTenant.tenant_id}/ask`,
         },
+        ...(canViewUsage(activeTenant.role)
+          ? [
+              {
+                label: 'Usage',
+                to: `/t/${activeTenant.tenant_id}/usage`,
+              },
+            ]
+          : []),
+        ...(canManageMembers(activeTenant.role)
+          ? [
+              {
+                label: 'Members',
+                to: `/t/${activeTenant.tenant_id}/members`,
+              },
+            ]
+          : []),
+        ...(canViewAuditLogs(activeTenant.role)
+          ? [
+              {
+                label: 'Audit Logs',
+                to: `/t/${activeTenant.tenant_id}/audit-logs`,
+              },
+            ]
+          : []),
+        {
+          label: 'Settings',
+          to: `/t/${activeTenant.tenant_id}/settings`,
+        },
       ]
     : []
 
@@ -61,7 +94,9 @@ export function AppShell({
                 className="flex flex-wrap items-center gap-1 text-sm"
               >
                 {tenantLinks.map((item) => {
-                  const isCurrent = activePath === item.to
+                  const isCurrent =
+                    activePath === item.to ||
+                    activePath.startsWith(`${item.to}/`)
                   return (
                     <Link
                       key={item.to}

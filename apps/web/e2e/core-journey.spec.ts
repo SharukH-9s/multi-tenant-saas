@@ -160,6 +160,21 @@ async function installMockBackend(page: Page) {
       return
     }
 
+    if (path === '/api/v1/tenants' && method === 'GET') {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify(
+          memberships.map((m) => ({
+            ...m,
+            plan: 'free',
+            status: 'active',
+          })),
+        ),
+      })
+      return
+    }
+
     if (path === '/api/v1/tenants' && method === 'POST') {
       const body = req.postDataJSON() as { name: string; slug: string }
       const tenant = {
@@ -182,6 +197,149 @@ async function installMockBackend(page: Page) {
         status: 201,
         contentType: 'application/json',
         body: JSON.stringify(tenant),
+      })
+      return
+    }
+
+    const tenantDetailMatch = path.match(/^\/api\/v1\/tenants\/([^/]+)$/)
+    if (tenantDetailMatch && method === 'GET') {
+      const tenantId = tenantDetailMatch[1]!
+      const membership = memberships.find((m) => m.tenant_id === tenantId)
+      if (!membership) {
+        await route.fulfill({ status: 404, body: '' })
+        return
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          id: membership.tenant_id,
+          name: membership.name,
+          slug: membership.slug,
+          plan: 'free',
+          status: 'active',
+          role: membership.role,
+          created_at: '2026-01-01T00:00:00Z',
+          updated_at: '2026-01-01T00:00:00Z',
+        }),
+      })
+      return
+    }
+
+    if (tenantDetailMatch && method === 'PATCH') {
+      const tenantId = tenantDetailMatch[1]!
+      const membership = memberships.find((m) => m.tenant_id === tenantId)
+      const body = req.postDataJSON() as { name?: string; slug?: string }
+      if (membership) {
+        if (body.name) membership.name = body.name
+        if (body.slug) membership.slug = body.slug
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          id: tenantId,
+          name: membership?.name ?? 'Updated',
+          slug: membership?.slug ?? 'updated',
+          plan: 'free',
+          status: 'active',
+          created_at: '2026-01-01T00:00:00Z',
+          updated_at: '2026-01-03T00:00:00Z',
+        }),
+      })
+      return
+    }
+
+    const membersMatch = path.match(/^\/api\/v1\/tenants\/([^/]+)\/members$/)
+    if (membersMatch && method === 'GET') {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify([
+          {
+            user_id: 'user-e2e',
+            email: 'e2e@example.com',
+            role: 'owner',
+            status: 'active',
+            joined_at: '2026-01-01T00:00:00Z',
+          },
+        ]),
+      })
+      return
+    }
+
+    const usageMatch = path.match(/^\/api\/v1\/tenants\/([^/]+)\/usage$/)
+    if (usageMatch && method === 'GET') {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          scope: 'tenant',
+          from: '2026-01-01T00:00:00Z',
+          to: '2026-01-31T00:00:00Z',
+          total_requests: 2,
+          total_input_tokens: 120,
+          total_output_tokens: 30,
+          total_embedding_tokens: 10,
+          total_estimated_cost_usd: 0.00004,
+          by_model: [
+            {
+              provider: 'openai',
+              model: 'gpt-4o-mini',
+              outcome: 'succeeded',
+              requests: 2,
+              input_tokens: 120,
+              output_tokens: 30,
+              embedding_tokens: 10,
+              estimated_cost_usd: 0.00004,
+            },
+          ],
+        }),
+      })
+      return
+    }
+
+    const auditMatch = path.match(/^\/api\/v1\/tenants\/([^/]+)\/audit-logs$/)
+    if (auditMatch && method === 'GET') {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          items: [
+            {
+              id: 'audit-e2e-1',
+              tenant_id: auditMatch[1]!,
+              actor_user_id: 'user-e2e',
+              action: 'document.uploaded',
+              resource_type: 'document',
+              resource_id: 'doc-uploaded-1',
+              request_id: 'req-audit-1',
+              source_ip: '127.0.0.1',
+              metadata: { mime_type: 'text/plain', deduplicated: false },
+              created_at: '2026-01-02T00:00:00Z',
+            },
+          ],
+          next_cursor: null,
+        }),
+      })
+      return
+    }
+
+    const docDetailMatch = path.match(
+      /^\/api\/v1\/tenants\/([^/]+)\/documents\/([^/]+)$/,
+    )
+    if (docDetailMatch && method === 'GET') {
+      const [, tenantId, docId] = docDetailMatch
+      const docs = docsByTenant.get(tenantId!) ?? []
+      const doc = docs.find((d) => d.id === docId)
+      if (!doc) {
+        await route.fulfill({ status: 404, body: '' })
+        return
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify(doc),
       })
       return
     }
@@ -466,13 +624,48 @@ test('full core journey: auth, reload hygiene, upload/poll/duplicate, search, as
       await expect(page.getByText('Generation stopped.')).toBeVisible()
     }
 
-    // 5. Role & tenant isolation + Sign out
+    // 5. Visit Document Detail, Usage, Members, Audit Logs, Settings + axe checks
+    await page.getByRole('link', { name: 'Documents' }).click()
+    await page.getByRole('link', { name: 'Engineering Notes' }).click()
+    await expect(
+      page.getByRole('heading', { name: 'Engineering Notes' }),
+    ).toBeVisible()
+    await assertNoSeriousA11yViolations(page)
+
+    await page.getByRole('link', { name: 'Usage' }).click()
+    await expect(
+      page.getByRole('heading', { name: 'AI Usage' }),
+    ).toBeVisible()
+    await assertNoSeriousA11yViolations(page)
+
+    await page.getByRole('link', { name: 'Members' }).click()
+    await expect(
+      page.getByRole('heading', { name: 'Members', exact: true }),
+    ).toBeVisible()
+    await assertNoSeriousA11yViolations(page)
+
+    await page.getByRole('link', { name: 'Audit Logs' }).click()
+    await expect(
+      page.getByRole('heading', { name: 'Audit logs' }),
+    ).toBeVisible()
+    await assertNoSeriousA11yViolations(page)
+
+    await page.getByRole('link', { name: 'Settings' }).click()
+    await expect(
+      page.getByRole('heading', { name: 'Workspace settings' }),
+    ).toBeVisible()
+    await assertNoSeriousA11yViolations(page)
+
+    // 6. Role & tenant isolation + Sign out
     if (!LIVE_API) {
       await page.getByLabel('Switch workspace').selectOption('tenant-viewer')
       await expect(page.getByText('Viewer Reference Manual')).toBeVisible()
       await expect(page.getByText('Engineering Notes')).toHaveCount(0)
       await expect(page.getByText('Upload document')).toHaveCount(0)
       await expect(page.getByRole('button', { name: 'Delete' })).toHaveCount(0)
+      await expect(page.getByRole('link', { name: 'Usage' })).toHaveCount(0)
+      await expect(page.getByRole('link', { name: 'Members' })).toHaveCount(0)
+      await expect(page.getByRole('link', { name: 'Audit Logs' })).toHaveCount(0)
     }
 
     await page.getByRole('button', { name: 'Sign out' }).click()

@@ -2,6 +2,7 @@ import type { DocumentStatus } from '../../lib/api/types'
 export {
   applyPageLimit,
   deleteDocument,
+  getDocument,
   getDocumentStatus,
   listDocuments,
   retryDocument,
@@ -12,6 +13,10 @@ export {
 
 export function documentsListPrefix(tenantId: string) {
   return ['tenant', tenantId, 'documents', 'list'] as const
+}
+
+export function documentDetailKey(tenantId: string, documentId: string) {
+  return ['tenant', tenantId, 'documents', 'detail', documentId] as const
 }
 
 export function pageKey(tenantId: string, status?: DocumentStatus) {
