@@ -551,6 +551,10 @@ pub struct RagConfig {
     pub max_top_k: usize,
     pub max_context_tokens: usize,
     pub max_output_tokens: u32,
+    pub history_max_tokens: usize,
+    pub min_recent_messages: usize,
+    pub summary_max_tokens: u32,
+    pub rewrite_max_tokens: u32,
     /// Enables risk-triggered grounding verification & repair on non-streaming
     /// RAG answers (defaults to `true` when `LLM_PROVIDER=openai`, `false` for `fake`).
     pub verification_enabled: bool,
@@ -580,6 +584,10 @@ impl fmt::Debug for RagConfig {
             .field("max_top_k", &self.max_top_k)
             .field("max_context_tokens", &self.max_context_tokens)
             .field("max_output_tokens", &self.max_output_tokens)
+            .field("history_max_tokens", &self.history_max_tokens)
+            .field("min_recent_messages", &self.min_recent_messages)
+            .field("summary_max_tokens", &self.summary_max_tokens)
+            .field("rewrite_max_tokens", &self.rewrite_max_tokens)
             .field("verification_enabled", &self.verification_enabled)
             .field("temperature", &self.temperature)
             .field("llm_timeout_secs", &self.llm_timeout_secs)
@@ -607,6 +615,10 @@ impl Default for RagConfig {
             max_top_k: 20,
             max_context_tokens: 3000,
             max_output_tokens: 1500,
+            history_max_tokens: 3000,
+            min_recent_messages: 6,
+            summary_max_tokens: 500,
+            rewrite_max_tokens: 150,
             verification_enabled: false,
             temperature: Some(0.1),
             llm_timeout_secs: 25,
@@ -680,6 +692,30 @@ impl RagConfig {
             return Err(ConfigError::Validation(
                 "rag.max_output_tokens".into(),
                 "must be between 32 and 8192".into(),
+            ));
+        }
+        if !(500..=32_000).contains(&self.history_max_tokens) {
+            return Err(ConfigError::Validation(
+                "rag.history_max_tokens".into(),
+                "must be between 500 and 32000".into(),
+            ));
+        }
+        if !(2..=40).contains(&self.min_recent_messages) {
+            return Err(ConfigError::Validation(
+                "rag.min_recent_messages".into(),
+                "must be between 2 and 40".into(),
+            ));
+        }
+        if !(150..=2000).contains(&self.summary_max_tokens) {
+            return Err(ConfigError::Validation(
+                "rag.summary_max_tokens".into(),
+                "must be between 150 and 2000".into(),
+            ));
+        }
+        if !(50..=500).contains(&self.rewrite_max_tokens) {
+            return Err(ConfigError::Validation(
+                "rag.rewrite_max_tokens".into(),
+                "must be between 50 and 500".into(),
             ));
         }
         if let Some(t) = self.temperature {
@@ -1274,6 +1310,10 @@ impl AppConfig {
                     max_top_k: number(&get_env, "RAG_MAX_TOP_K", 20usize)?,
                     max_context_tokens: number(&get_env, "RAG_MAX_CONTEXT_TOKENS", 3000usize)?,
                     max_output_tokens: number(&get_env, "RAG_MAX_OUTPUT_TOKENS", 1500u32)?,
+                    history_max_tokens: number(&get_env, "RAG_HISTORY_MAX_TOKENS", 3000usize)?,
+                    min_recent_messages: number(&get_env, "RAG_MIN_RECENT_MESSAGES", 6usize)?,
+                    summary_max_tokens: number(&get_env, "RAG_SUMMARY_MAX_TOKENS", 500u32)?,
+                    rewrite_max_tokens: number(&get_env, "RAG_REWRITE_MAX_TOKENS", 150u32)?,
                     verification_enabled: boolean(
                         &get_env,
                         "RAG_VERIFICATION_ENABLED",
@@ -2385,6 +2425,30 @@ mod tests {
         env.insert("RAG_MAX_CONTEXT_TOKENS", "100");
         assert!(
             matches!(load(&env), Err(ConfigError::Validation(f, _)) if f == "rag.max_context_tokens")
+        );
+
+        let mut env = mock_env();
+        env.insert("RAG_HISTORY_MAX_TOKENS", "400");
+        assert!(
+            matches!(load(&env), Err(ConfigError::Validation(f, _)) if f == "rag.history_max_tokens")
+        );
+
+        let mut env = mock_env();
+        env.insert("RAG_MIN_RECENT_MESSAGES", "1");
+        assert!(
+            matches!(load(&env), Err(ConfigError::Validation(f, _)) if f == "rag.min_recent_messages")
+        );
+
+        let mut env = mock_env();
+        env.insert("RAG_SUMMARY_MAX_TOKENS", "100");
+        assert!(
+            matches!(load(&env), Err(ConfigError::Validation(f, _)) if f == "rag.summary_max_tokens")
+        );
+
+        let mut env = mock_env();
+        env.insert("RAG_REWRITE_MAX_TOKENS", "40");
+        assert!(
+            matches!(load(&env), Err(ConfigError::Validation(f, _)) if f == "rag.rewrite_max_tokens")
         );
     }
 

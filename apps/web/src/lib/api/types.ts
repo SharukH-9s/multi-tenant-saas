@@ -166,6 +166,7 @@ export interface RagAskRequest {
   question: string
   top_k?: number
   document_ids?: string[]
+  conversation_id?: string
 }
 
 export interface SourceCitation {
@@ -191,6 +192,7 @@ export interface RagUsageSummary {
 
 export interface MessageStartPayload {
   request_id: string
+  conversation_id?: string
   model: string
   prompt_version: string
   retrieval_mode: 'hybrid' | 'lexical_only'
@@ -199,6 +201,7 @@ export interface MessageStartPayload {
 
 export interface RagAnswerResponse {
   request_id: string
+  conversation_id?: string
   model: string
   prompt_version: string
   retrieval_mode: 'hybrid' | 'lexical_only'
@@ -223,6 +226,52 @@ export type FinishReason =
 
 export interface MessageEndPayload {
   finish_reason: FinishReason
+}
+
+export interface ConversationSummary {
+  id: string
+  title: string
+  has_summary: boolean
+  summary_up_to_seq: number
+  next_seq: number
+  created_at: string
+  updated_at: string
+}
+
+export interface ConversationCursor {
+  after_updated_at: string
+  after_id: string
+}
+
+export interface ConversationListResponse {
+  items: ConversationSummary[]
+  next_cursor: ConversationCursor | null
+}
+
+export interface ConversationMessage {
+  id: string
+  seq: number
+  role: 'user' | 'assistant'
+  content: string
+  citations: SourceCitation[]
+  retrieval_mode: 'hybrid' | 'lexical_only' | null
+  model: string | null
+  finish_reason: FinishReason | 'cancelled' | null
+  usage: RagUsageSummary | null
+  created_at: string
+}
+
+export interface ConversationDetailResponse {
+  conversation: ConversationSummary
+  messages: ConversationMessage[]
+}
+
+export interface CreateConversationRequest {
+  title?: string
+}
+
+export interface RenameConversationRequest {
+  title: string
 }
 
 export type UsageScope = 'tenant' | 'self'

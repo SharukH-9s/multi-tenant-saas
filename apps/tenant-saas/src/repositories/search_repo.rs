@@ -85,17 +85,17 @@ pub async fn vector_candidates(
     let persist = target.is_shared();
     let limit = n.max(0);
     let vec_lit = vector_literal(query_vec);
-    let rows: Vec<(Uuid,)> = match doc_filter {
+    let rows: Vec<(Uuid, Uuid)> = match doc_filter {
         None => {
             let sql = format!(
                 "WITH nearest AS MATERIALIZED ( \
-                     SELECT id, embedding <=> $2::vector AS distance \
+                     SELECT id, document_id, embedding <=> $2::vector AS distance \
                        FROM {chunk_table} \
                       WHERE tenant_id = $1 \
                       ORDER BY embedding <=> $2::vector \
                       LIMIT $3 \
                  ) \
-                 SELECT id FROM nearest ORDER BY distance, id"
+                 SELECT id, document_id FROM nearest ORDER BY distance, id"
             );
             sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str()))
                 .persistent(persist)
@@ -109,14 +109,14 @@ pub async fn vector_candidates(
         Some(ids) => {
             let sql = format!(
                 "WITH nearest AS MATERIALIZED ( \
-                     SELECT id, embedding <=> $2::vector AS distance \
+                     SELECT id, document_id, embedding <=> $2::vector AS distance \
                        FROM {chunk_table} \
                       WHERE tenant_id = $1 \
                         AND document_id = ANY($3) \
                       ORDER BY embedding <=> $2::vector \
                       LIMIT $4 \
                  ) \
-                 SELECT id FROM nearest ORDER BY distance, id"
+                 SELECT id, document_id FROM nearest ORDER BY distance, id"
             );
             sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str()))
                 .persistent(persist)
@@ -186,20 +186,35 @@ pub async fn lexical_candidates_parsed(
         return Ok(Vec::new());
     }
 
-    // Static SQL across all schemas (shared + dedicated): zero SQLx statement
-    // cache churn regardless of how many dedicated whale schemas exist.
-    let rows: Vec<(Uuid,)> =
-        sqlx::query_as("SELECT id FROM public.lexical_search_chunks($1, $2, $3, $4, $5, $6, $7)")
-            .bind(target.schema())
-            .bind(tenant_id)
-            .bind(&parsed.pos_or)
-            .bind(&parsed.pos_and)
-            .bind(parsed.neg.as_deref())
-            .bind(doc_filter)
-            .bind(limit)
-            .fetch_all(&mut **tx)
-            .await
-            .map_err(map_db_error)?;
+    // Join the <= 30 ranked UUIDs from public.lexical_search_chunks against
+    // {chunk_table} on (tenant_id, id) to attach document_id in one roundtrip
+    // while keeping dynamic schema routing off SQLx's prepared-statement cache
+    // for dedicated schemas.
+    let chunk_table = target.table();
+    let persist = target.is_shared();
+    let sql = format!(
+        "WITH ranked AS ( \
+             SELECT u AS id, ord \
+               FROM public.lexical_search_chunks($1, $2, $3, $4, $5, $6, $7) \
+                    WITH ORDINALITY AS x(u, ord) \
+         ) \
+         SELECT r.id, c.document_id \
+           FROM ranked r \
+           JOIN {chunk_table} c ON c.tenant_id = $2 AND c.id = r.id \
+          ORDER BY r.ord"
+    );
+    let rows: Vec<(Uuid, Uuid)> = sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str()))
+        .persistent(persist)
+        .bind(target.schema())
+        .bind(tenant_id)
+        .bind(&parsed.pos_or)
+        .bind(&parsed.pos_and)
+        .bind(parsed.neg.as_deref())
+        .bind(doc_filter)
+        .bind(limit)
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(map_db_error)?;
 
     Ok(to_candidates(rows))
 }
@@ -275,11 +290,12 @@ pub async fn hydrate_parsed(
     }
 }
 
-fn to_candidates(rows: Vec<(Uuid,)>) -> Vec<Candidate> {
+fn to_candidates(rows: Vec<(Uuid, Uuid)>) -> Vec<Candidate> {
     rows.into_iter()
         .enumerate()
-        .map(|(i, (chunk_id,))| Candidate {
+        .map(|(i, (chunk_id, document_id))| Candidate {
             chunk_id,
+            document_id,
             rank: i + 1,
         })
         .collect()

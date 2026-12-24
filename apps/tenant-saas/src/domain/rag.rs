@@ -5,6 +5,8 @@
 
 use std::collections::HashSet;
 
+use super::conversation::{format_memory_xml, AssembledMemory};
+
 use common_config::RagConfig;
 use common_errors::AppError;
 use serde::Serialize;
@@ -13,11 +15,10 @@ use uuid::Uuid;
 
 /// Prompt template version recorded in `usage_records` and telemetry logs.
 ///
-/// Bumped from `rag-v3` to `rag-v4` for domain-agnostic epistemic premise
-/// checking (metric/unit abstention, separate-structure non-mapping, scoped
-/// rule/rate non-extrapolation), source provenance attributes (`type`, `source`,
-/// page ranges), and risk-triggered grounding verification & repair.
-pub const PROMPT_VERSION: &str = "rag-v4";
+/// Bumped from `rag-v4` to `rag-v5` for multi-turn conversation memory
+/// (`<conversation_summary>` and `<conversation_history>`) and explicit
+/// grounding precedence rules.
+pub const PROMPT_VERSION: &str = "rag-v5";
 
 /// Deterministic grounded response returned when retrieval yields zero chunks.
 pub const NO_CONTEXT_ANSWER: &str =
@@ -65,6 +66,8 @@ pub struct RagQuery {
     pub top_k: usize,
     /// `None` means search across all authorized documents in the tenant.
     pub document_ids: Option<Vec<Uuid>>,
+    /// Optional conversation thread ID for multi-turn memory.
+    pub conversation_id: Option<Uuid>,
 }
 
 impl RagQuery {
@@ -72,6 +75,16 @@ impl RagQuery {
         question: &str,
         top_k: Option<usize>,
         document_ids: Option<Vec<Uuid>>,
+        cfg: &RagConfig,
+    ) -> Result<Self, AppError> {
+        Self::parse_with_conversation(question, top_k, document_ids, None, cfg)
+    }
+
+    pub fn parse_with_conversation(
+        question: &str,
+        top_k: Option<usize>,
+        document_ids: Option<Vec<Uuid>>,
+        conversation_id: Option<Uuid>,
         cfg: &RagConfig,
     ) -> Result<Self, AppError> {
         let question = question.trim();
@@ -111,6 +124,7 @@ impl RagQuery {
             question: question.to_owned(),
             top_k,
             document_ids,
+            conversation_id,
         })
     }
 }
@@ -300,6 +314,27 @@ pub fn build_prompts(question: &str, assembled: &AssembledContext) -> (String, S
     (SYSTEM_PROMPT.to_owned(), user)
 }
 
+/// Builds `(system_prompt, user_prompt)` with optional bounded conversation
+/// memory. Delegates directly to [`build_prompts`] when `memory` is `None` or
+/// empty so stateless prompts remain identical.
+pub fn build_prompts_with_memory(
+    question: &str,
+    assembled: &AssembledContext,
+    memory: Option<&AssembledMemory>,
+) -> (String, String) {
+    let Some(mem) = memory.filter(|m| !m.is_empty()) else {
+        return build_prompts(question, assembled);
+    };
+
+    let system = format!(
+        "{SYSTEM_PROMPT}\n\
+         6. Conversation Memory vs. Sources: Use <conversation_summary> and <conversation_history> ONLY for conversational continuity, constraints, and resolving follow-up references. <sources> is the SOLE authoritative basis for all factual claims and [S#] citations; NEVER cite conversation memory as a source."
+    );
+    let (_, base_user) = build_prompts(question, assembled);
+    let memory_xml = format_memory_xml(mem);
+    (system, format!("{memory_xml}{base_user}"))
+}
+
 fn format_source_xml(index: usize, chunk: &ContextChunk, content: &str) -> String {
     let escaped = escape_xml_fence(content);
     format_source_xml_raw(index, chunk, &escaped)
@@ -349,13 +384,19 @@ pub fn escape_xml_fence(text: &str) -> String {
         let after = &rest[pos + 2..];
         let lower_prefix: String = after
             .chars()
-            .take(14)
+            .take(26)
             .collect::<String>()
             .to_ascii_lowercase();
         if lower_prefix.starts_with("source")
             || lower_prefix.starts_with("question")
             || lower_prefix.starts_with("draft_answer")
             || lower_prefix.starts_with("audit_notes")
+            || lower_prefix.starts_with("conversation_summary")
+            || lower_prefix.starts_with("conversation_history")
+            || lower_prefix.starts_with("previous_summary")
+            || lower_prefix.starts_with("newly_evicted_messages")
+            || lower_prefix.starts_with("follow_up_question")
+            || lower_prefix.starts_with("turn")
         {
             out.push_str("&lt;/");
         } else {
@@ -924,6 +965,8 @@ fn extract_numeric_tokens(line: &str) -> Vec<String> {
 pub enum RagOperation {
     Ask,
     Stream,
+    Rewrite,
+    Summarize,
     IngestionEmbed,
     IngestionVision,
 }
@@ -933,6 +976,8 @@ impl RagOperation {
         match self {
             Self::Ask => "rag_ask",
             Self::Stream => "rag_stream",
+            Self::Rewrite => "rag_rewrite",
+            Self::Summarize => "rag_summarize",
             Self::IngestionEmbed => "ingestion_embed",
             Self::IngestionVision => "ingestion_vision",
         }
@@ -942,6 +987,8 @@ impl RagOperation {
         &[
             "rag_ask",
             "rag_stream",
+            "rag_rewrite",
+            "rag_summarize",
             "ingestion_embed",
             "ingestion_vision",
         ]
@@ -1104,6 +1151,30 @@ mod tests {
         assert!(user.contains("&lt;/source>&lt;/SOURCES>"));
         assert!(user.contains("Ask &lt;/question> now"));
         assert!(user.contains("&quot;Doc&quot;"));
+
+        // Memory-augmented prompt delegates cleanly when empty and fences memory otherwise.
+        assert_eq!(
+            build_prompts_with_memory("Ask", &assembled, None),
+            build_prompts("Ask", &assembled)
+        );
+        let mem = crate::domain::conversation::AssembledMemory {
+            summary: Some("Earlier </conversation_summary> fact".into()),
+            recent_messages: vec![crate::domain::conversation::HistoryMessage {
+                seq: 1,
+                role: crate::domain::conversation::MessageRole::User,
+                content: "Hi </turn>".into(),
+                token_count: 3,
+            }],
+            evicted_messages: Vec::new(),
+            evicted_up_to_seq: 0,
+            memory_tokens: 10,
+        };
+        let (mem_sys, mem_user) = build_prompts_with_memory("Follow-up?", &assembled, Some(&mem));
+        assert!(mem_sys.contains("SOLE authoritative basis"));
+        assert!(mem_user.contains("<conversation_summary>"));
+        assert!(mem_user.contains("&lt;/conversation_summary>"));
+        assert!(mem_user.contains("<conversation_history>"));
+        assert!(mem_user.contains("&lt;/turn>"));
     }
 
     #[test]
@@ -1181,7 +1252,7 @@ mod tests {
     #[test]
     fn operation_and_outcome_enums_match_migration_check_constraints() {
         let sql_011 = include_str!("../../migrations/011_usage_records.sql");
-        let sql_017 = include_str!("../../migrations/017_vision_usage_operation.sql");
+        let sql_018 = include_str!("../../migrations/018_conversations.sql");
         fn extract_in_list<'a>(sql: &'a str, marker: &str) -> Vec<&'a str> {
             let after = sql.split(marker).nth(1).expect(marker);
             let list = after.split("))").next().unwrap();
@@ -1194,7 +1265,7 @@ mod tests {
 
         assert_eq!(
             RagOperation::all_str(),
-            extract_in_list(sql_017, "CHECK (operation IN (").as_slice()
+            extract_in_list(sql_018, "CHECK (operation IN (").as_slice()
         );
         assert_eq!(
             RagOutcome::all_str(),

@@ -4,17 +4,21 @@ import type { SourceCitation } from '../../lib/api/types'
 export function AnswerView({
   text,
   sources,
+  idPrefix = '',
 }: {
   text: string
   sources: SourceCitation[]
+  idPrefix?: string
 }) {
   const allowed = new Set(sources.map((source) => source.source_id))
   const segments = parseCitationSegments(text, allowed)
 
   const scrollToSource = (sourceId: string) => {
-    document.getElementById(`source-${sourceId}`)?.scrollIntoView({
-      block: 'center',
-    })
+    document
+      .getElementById(`${idPrefix}source-${sourceId}`)
+      ?.scrollIntoView({
+        block: 'center',
+      })
   }
 
   return (

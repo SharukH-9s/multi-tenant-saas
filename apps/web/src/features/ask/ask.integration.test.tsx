@@ -24,49 +24,204 @@ afterEach(() => {
 })
 afterAll(() => server.close())
 
-function baseHandlers() {
-  return [
-    http.post('/api/v1/auth/refresh', () =>
-      HttpResponse.json({
-        access_token: 'tok-1',
-        token_type: 'Bearer',
-        expires_in: 900,
-      }),
+interface MockConv {
+  id: string
+  title: string
+  has_summary: boolean
+  summary_up_to_seq: number
+  next_seq: number
+  created_at: string
+  updated_at: string
+}
+
+interface MockMsg {
+  id: string
+  seq: number
+  role: 'user' | 'assistant'
+  content: string
+  citations: Array<typeof sourceS1>
+  retrieval_mode: 'hybrid' | 'lexical_only' | null
+  model: string | null
+  finish_reason: string | null
+  usage: {
+    input_tokens: number
+    output_tokens: number
+    embedding_tokens: number
+    estimated_cost_usd: number
+  } | null
+  created_at: string
+}
+
+function createConvStore() {
+  const convs: MockConv[] = []
+  const msgsByConv = new Map<string, MockMsg[]>()
+  let seqCounter = 0
+
+  const handlers = [
+    http.get('/api/v1/tenants/tenant-1/conversations', () =>
+      HttpResponse.json({ items: [...convs], next_cursor: null }),
     ),
-    http.get('/api/v1/auth/me', () =>
-      HttpResponse.json({
-        id: 'user-1',
-        email: 'user@example.com',
-        created_at: '2026-01-01T00:00:00Z',
-        memberships: [
-          {
-            tenant_id: 'tenant-1',
-            slug: 'acme',
-            name: 'Acme',
-            role: 'owner',
-          },
-        ],
-      }),
+    http.post('/api/v1/tenants/tenant-1/conversations', async ({ request }) => {
+      const body = (await request.json()) as { title?: string }
+      const id = `conv-${convs.length + 1}`
+      const now = new Date().toISOString()
+      const created: MockConv = {
+        id,
+        title: body.title ?? 'New chat',
+        has_summary: false,
+        summary_up_to_seq: 0,
+        next_seq: 0,
+        created_at: now,
+        updated_at: now,
+      }
+      convs.unshift(created)
+      msgsByConv.set(id, [])
+      return HttpResponse.json(created, { status: 201 })
+    }),
+    http.get(
+      '/api/v1/tenants/tenant-1/conversations/:convId',
+      ({ params }) => {
+        const conv = convs.find((c) => c.id === params.convId)
+        if (!conv) {
+          return HttpResponse.json(
+            { error: { code: 'NOT_FOUND', message: 'Not found' } },
+            { status: 404 },
+          )
+        }
+        return HttpResponse.json({
+          conversation: conv,
+          messages: msgsByConv.get(conv.id) ?? [],
+        })
+      },
     ),
-    http.get('/api/v1/tenants/tenant-1/documents', () =>
-      HttpResponse.json([
-        {
-          id: 'doc-1',
-          title: 'Security Policy',
-          original_filename: 'security.md',
-          content_hash: 'h1',
-          mime_type: 'text/markdown',
-          size_bytes: 1024,
-          status: 'ready',
-          chunk_count: 2,
-          uploaded_by: 'user-1',
-          failure_code: null,
-          created_at: '2026-01-01T00:00:00Z',
-          updated_at: '2026-01-01T00:00:00Z',
-        },
-      ]),
+    http.patch(
+      '/api/v1/tenants/tenant-1/conversations/:convId',
+      async ({ params, request }) => {
+        const conv = convs.find((c) => c.id === params.convId)
+        if (!conv) {
+          return HttpResponse.json(
+            { error: { code: 'NOT_FOUND', message: 'Not found' } },
+            { status: 404 },
+          )
+        }
+        const body = (await request.json()) as { title: string }
+        conv.title = body.title
+        return HttpResponse.json(conv)
+      },
+    ),
+    http.delete(
+      '/api/v1/tenants/tenant-1/conversations/:convId',
+      ({ params }) => {
+        const idx = convs.findIndex((c) => c.id === params.convId)
+        if (idx === -1) {
+          return HttpResponse.json(
+            { error: { code: 'NOT_FOUND', message: 'Not found' } },
+            { status: 404 },
+          )
+        }
+        convs.splice(idx, 1)
+        msgsByConv.delete(String(params.convId))
+        return new HttpResponse(null, { status: 204 })
+      },
     ),
   ]
+
+  const appendTurn = (
+    convId: string,
+    userText: string,
+    assistantText: string,
+    citations: Array<typeof sourceS1>,
+    retrievalMode: 'hybrid' | 'lexical_only' = 'hybrid',
+  ) => {
+    const conv = convs.find((c) => c.id === convId)
+    const list = msgsByConv.get(convId)
+    if (!conv || !list) return
+    const now = new Date().toISOString()
+    seqCounter += 1
+    list.push({
+      id: `m-${seqCounter}`,
+      seq: conv.next_seq + 1,
+      role: 'user',
+      content: userText,
+      citations: [],
+      retrieval_mode: null,
+      model: null,
+      finish_reason: null,
+      usage: null,
+      created_at: now,
+    })
+    seqCounter += 1
+    list.push({
+      id: `m-${seqCounter}`,
+      seq: conv.next_seq + 2,
+      role: 'assistant',
+      content: assistantText,
+      citations,
+      retrieval_mode: retrievalMode,
+      model: 'gpt-4o-mini',
+      finish_reason: 'stop',
+      usage: {
+        input_tokens: 120,
+        output_tokens: 18,
+        embedding_tokens: 8,
+        estimated_cost_usd: 0.00012,
+      },
+      created_at: now,
+    })
+    conv.next_seq += 2
+  }
+
+  return { convs, msgsByConv, handlers, appendTurn }
+}
+
+function baseHandlers() {
+  const store = createConvStore()
+  return {
+    store,
+    handlers: [
+      ...store.handlers,
+      http.post('/api/v1/auth/refresh', () =>
+        HttpResponse.json({
+          access_token: 'tok-1',
+          token_type: 'Bearer',
+          expires_in: 900,
+        }),
+      ),
+      http.get('/api/v1/auth/me', () =>
+        HttpResponse.json({
+          id: 'user-1',
+          email: 'user@example.com',
+          created_at: '2026-01-01T00:00:00Z',
+          memberships: [
+            {
+              tenant_id: 'tenant-1',
+              slug: 'acme',
+              name: 'Acme',
+              role: 'owner',
+            },
+          ],
+        }),
+      ),
+      http.get('/api/v1/tenants/tenant-1/documents', () =>
+        HttpResponse.json([
+          {
+            id: 'doc-1',
+            title: 'Security Policy',
+            original_filename: 'security.md',
+            content_hash: 'h1',
+            mime_type: 'text/markdown',
+            size_bytes: 1024,
+            status: 'ready',
+            chunk_count: 2,
+            uploaded_by: 'user-1',
+            failure_code: null,
+            created_at: '2026-01-01T00:00:00Z',
+            updated_at: '2026-01-01T00:00:00Z',
+          },
+        ]),
+      ),
+    ],
+  }
 }
 
 const sourceS1 = {
@@ -86,8 +241,9 @@ const sourceS1 = {
 describe('Search and RAG Ask integration', () => {
   it('renders hybrid search results and lexical_only notice', async () => {
     const user = userEvent.setup()
+    const base = baseHandlers()
     server.use(
-      ...baseHandlers(),
+      ...base.handlers,
       http.post('/api/v1/tenants/tenant-1/search', () =>
         HttpResponse.json({
           mode: 'lexical_only',
@@ -129,11 +285,13 @@ describe('Search and RAG Ask integration', () => {
   it('streams verified [S1] citations, leaves [S99] unlinked, and shows lexical_only banner', async () => {
     const user = userEvent.setup()
     const encoder = new TextEncoder()
+    const base = baseHandlers()
     const ssePayload =
       `event: message_start\ndata: ${JSON.stringify({
         request_id: 'req-rag-1',
+        conversation_id: 'conv-1',
         model: 'gpt-4o-mini',
-        prompt_version: 'rag-v2',
+        prompt_version: 'rag-v5',
         retrieval_mode: 'lexical_only',
         sources: [sourceS1],
       })}\n\n` +
@@ -148,15 +306,26 @@ describe('Search and RAG Ask integration', () => {
       `event: message_end\ndata: ${JSON.stringify({ finish_reason: 'stop' })}\n\n`
 
     server.use(
-      ...baseHandlers(),
-      http.post(
-        '/api/v1/tenants/tenant-1/rag/ask/stream',
-        () =>
-          new HttpResponse(encoder.encode(ssePayload), {
-            status: 200,
-            headers: { 'Content-Type': 'text/event-stream' },
-          }),
-      ),
+      ...base.handlers,
+      http.post('/api/v1/tenants/tenant-1/rag/ask/stream', async ({ request }) => {
+        const body = (await request.json()) as {
+          question: string
+          conversation_id?: string
+        }
+        if (body.conversation_id) {
+          base.store.appendTurn(
+            body.conversation_id,
+            body.question,
+            'MFA is required [S1] and see [S99].',
+            [sourceS1],
+            'lexical_only',
+          )
+        }
+        return new HttpResponse(encoder.encode(ssePayload), {
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream' },
+        })
+      }),
     )
 
     renderApp(['/t/tenant-1/ask'])
@@ -167,20 +336,23 @@ describe('Search and RAG Ask integration', () => {
     expect(
       await screen.findByText(/Using keyword-only retrieval/i),
     ).toBeTruthy()
+    const sourcesToggle = await screen.findByText('Sources (1)')
     expect(screen.getByRole('button', { name: '[S1]' })).toBeTruthy()
     expect(screen.queryByRole('button', { name: '[S99]' })).toBeNull()
     expect(screen.getByText(/\[S99\]/)).toBeTruthy()
+    await user.click(sourcesToggle)
     expect(screen.getByText('Access › MFA')).toBeTruthy()
   })
 
   it('does not show unverified previewSources when a completed answer has zero verified citations', async () => {
     const user = userEvent.setup()
     const encoder = new TextEncoder()
+    const base = baseHandlers()
     const ssePayload =
       `event: message_start\ndata: ${JSON.stringify({
         request_id: 'req-rag-2',
         model: 'gpt-4o-mini',
-        prompt_version: 'rag-v2',
+        prompt_version: 'rag-v5',
         retrieval_mode: 'hybrid',
         sources: [sourceS1],
       })}\n\n` +
@@ -188,14 +360,28 @@ describe('Search and RAG Ask integration', () => {
       `event: message_end\ndata: ${JSON.stringify({ finish_reason: 'stop' })}\n\n`
 
     server.use(
-      ...baseHandlers(),
+      ...base.handlers,
       http.post(
         '/api/v1/tenants/tenant-1/rag/ask/stream',
-        () =>
-          new HttpResponse(encoder.encode(ssePayload), {
+        async ({ request }) => {
+          const body = (await request.json()) as {
+            question: string
+            conversation_id?: string
+          }
+          if (body.conversation_id) {
+            base.store.appendTurn(
+              body.conversation_id,
+              body.question,
+              'General statement [S1].',
+              [],
+              'hybrid',
+            )
+          }
+          return new HttpResponse(encoder.encode(ssePayload), {
             status: 200,
             headers: { 'Content-Type': 'text/event-stream' },
-          }),
+          })
+        },
       ),
     )
 
@@ -213,9 +399,10 @@ describe('Search and RAG Ask integration', () => {
   it('renders pre-stream 429 quota ApiError via ErrorBanner with request ID and no Retry, and handles shutdown with Retry', async () => {
     const user = userEvent.setup()
     const encoder = new TextEncoder()
+    const base = baseHandlers()
 
     server.use(
-      ...baseHandlers(),
+      ...base.handlers,
       http.post('/api/v1/tenants/tenant-1/rag/ask/stream', () =>
         HttpResponse.json(
           {
@@ -248,7 +435,7 @@ describe('Search and RAG Ask integration', () => {
             `event: message_start\ndata: ${JSON.stringify({
               request_id: 'req-sd',
               model: 'gpt-4o-mini',
-              prompt_version: 'rag-v2',
+              prompt_version: 'rag-v5',
               retrieval_mode: 'hybrid',
               sources: [],
             })}\n\n` +
@@ -260,8 +447,10 @@ describe('Search and RAG Ask integration', () => {
       ),
     )
 
-    await user.click(screen.getByRole('button', { name: 'New question' }))
-    await user.type(await screen.findByLabelText('Question'), 'Shutdown check')
+    await user.click(screen.getByRole('button', { name: '+ New chat' }))
+    const input = await screen.findByLabelText('Question')
+    await user.clear(input)
+    await user.type(input, 'Shutdown check')
     await user.click(screen.getByRole('button', { name: 'Ask' }))
 
     expect(
@@ -273,25 +462,36 @@ describe('Search and RAG Ask integration', () => {
     expect(screen.getByRole('button', { name: 'Retry' })).toBeTruthy()
   })
 
-  it('sends search limit and supports Standard (verified JSON) RAG with top_k', async () => {
+  it('sends search limit and supports Standard (verified JSON) RAG with top_k, multi-turn follow-up, rename, and delete', async () => {
     const user = userEvent.setup()
     let capturedSearchBody: Record<string, unknown> | null = null
-    let capturedRagBody: Record<string, unknown> | null = null
+    const capturedRagBodies: Array<Record<string, unknown>> = []
+    const base = baseHandlers()
 
     server.use(
-      ...baseHandlers(),
+      ...base.handlers,
       http.post('/api/v1/tenants/tenant-1/search', async ({ request }) => {
         capturedSearchBody = (await request.json()) as Record<string, unknown>
         return HttpResponse.json({ mode: 'hybrid', results: [] })
       }),
       http.post('/api/v1/tenants/tenant-1/rag/ask', async ({ request }) => {
-        capturedRagBody = (await request.json()) as Record<string, unknown>
+        const body = (await request.json()) as Record<string, unknown>
+        capturedRagBodies.push(body)
+        const convId = String(body.conversation_id)
+        const answerText =
+          capturedRagBodies.length === 1
+            ? 'MFA is mandatory for all users [S1].'
+            : 'Contractors must also use MFA [S1].'
+        base.store.appendTurn(convId, String(body.question), answerText, [
+          sourceS1,
+        ])
         return HttpResponse.json({
-          request_id: 'req-std-1',
+          request_id: `req-std-${capturedRagBodies.length}`,
+          conversation_id: convId,
           model: 'gpt-4o-mini',
-          prompt_version: 'rag-v4',
+          prompt_version: 'rag-v5',
           retrieval_mode: 'hybrid',
-          answer: 'MFA is mandatory for all users [S1].',
+          answer: answerText,
           citations: [sourceS1],
           usage: {
             input_tokens: 200,
@@ -329,9 +529,39 @@ describe('Search and RAG Ask integration', () => {
 
     expect(await screen.findByText(/MFA is mandatory for all users/)).toBeTruthy()
     expect(screen.getByRole('button', { name: '[S1]' })).toBeTruthy()
-    expect(capturedRagBody).toEqual({
+    expect(capturedRagBodies[0]).toEqual({
       question: 'Verify MFA rule?',
       top_k: 12,
+      conversation_id: 'conv-1',
     })
+
+    // Turn 2 follow-up reuses the same conversation_id automatically
+    await user.type(screen.getByLabelText('Question'), 'What about contractors?')
+    await user.click(screen.getByRole('button', { name: 'Ask' }))
+    expect(await screen.findByText(/Contractors must also use MFA/)).toBeTruthy()
+    expect(capturedRagBodies[1]).toEqual({
+      question: 'What about contractors?',
+      top_k: 12,
+      conversation_id: 'conv-1',
+    })
+
+    // Rename conversation via sidebar
+    await user.click(screen.getByRole('button', { name: 'Rename Verify MFA rule?' }))
+    const renameInput = screen.getByLabelText('Conversation title')
+    await user.clear(renameInput)
+    await user.type(renameInput, 'MFA Policy Thread')
+    await user.click(screen.getByRole('button', { name: 'Save' }))
+    expect(await screen.findByText('MFA Policy Thread')).toBeTruthy()
+
+    // Delete conversation behind ConfirmDialog
+    await user.click(screen.getByRole('button', { name: 'Delete MFA Policy Thread' }))
+    const deleteButtons = screen.getAllByRole('button', {
+      name: 'Delete',
+      hidden: true,
+    })
+    await user.click(deleteButtons[deleteButtons.length - 1]!)
+    expect(
+      await screen.findByText(/No saved conversations yet/i),
+    ).toBeTruthy()
   })
 })

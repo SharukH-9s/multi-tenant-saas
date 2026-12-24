@@ -13,7 +13,7 @@ use crate::{
     ai::validate_vectors,
     app_state::AppState,
     auth::request_context::RequestContext,
-    domain::search::{build_ranked_or_query, rrf, SearchQuery},
+    domain::search::{build_ranked_or_query, rrf_all, select_balanced_fused, SearchQuery},
     repositories::search_repo,
     services::embedding_cache::CacheLookup,
 };
@@ -156,7 +156,8 @@ pub async fn search_with_options(
     )
     .await?;
 
-    let fused = rrf(&vector, &lexical, cfg.rrf_k, q.limit);
+    let fused_all = rrf_all(&vector, &lexical, cfg.rrf_k);
+    let fused = select_balanced_fused(fused_all, q.limit, filter);
     let ids: Vec<Uuid> = fused.iter().map(|f| f.chunk_id).collect();
     let rows = if ids.is_empty() {
         Vec::new()

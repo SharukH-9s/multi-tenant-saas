@@ -91,6 +91,8 @@ pub struct TestAppOptions {
     pub metrics_auth_token: Option<String>,
     pub shutdown_readiness_drain_secs: Option<u64>,
     pub shutdown_grace_secs: Option<u64>,
+    pub rag_history_max_tokens: Option<usize>,
+    pub rag_min_recent_messages: Option<usize>,
 }
 
 #[derive(Clone)]
@@ -159,6 +161,8 @@ impl TestApp {
                 options.rag_max_streams_per_tenant.map(|s| s.to_string())
             }
             "RAG_VERIFICATION_ENABLED" => Some("false".into()),
+            "RAG_HISTORY_MAX_TOKENS" => options.rag_history_max_tokens.map(|v| v.to_string()),
+            "RAG_MIN_RECENT_MESSAGES" => options.rag_min_recent_messages.map(|v| v.to_string()),
             "QUOTA_FREE_MAX_DOCUMENTS" => options.quota_free_max_documents.map(|v| v.to_string()),
             "QUOTA_FREE_MAX_STORAGE_BYTES" => {
                 options.quota_free_max_storage_bytes.map(|v| v.to_string())

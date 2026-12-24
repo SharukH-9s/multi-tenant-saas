@@ -41,6 +41,7 @@ struct RagAskRequest {
     question: String,
     top_k: Option<usize>,
     document_ids: Option<Vec<Uuid>>,
+    conversation_id: Option<Uuid>,
 }
 
 fn extract_request_id(headers: &HeaderMap) -> String {
@@ -68,10 +69,11 @@ async fn ask(
     };
 
     let res: Result<Json<RagAnswer>, AppError> = async {
-        let query = RagQuery::parse(
+        let query = RagQuery::parse_with_conversation(
             &body.question,
             body.top_k,
             body.document_ids,
+            body.conversation_id,
             &state.config.rag,
         )?;
         let request_id = extract_request_id(&headers);
@@ -99,10 +101,11 @@ async fn ask_stream(
     };
 
     let res = async {
-        let query = RagQuery::parse(
+        let query = RagQuery::parse_with_conversation(
             &body.question,
             body.top_k,
             body.document_ids,
+            body.conversation_id,
             &state.config.rag,
         )?;
         let request_id = extract_request_id(&headers);
