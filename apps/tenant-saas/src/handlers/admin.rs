@@ -13,11 +13,8 @@ use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::{
-    app_state::AppState,
-    auth::client_ip::RequestAuditMeta,
-    domain::quota::TenantPlan,
-    handlers::tenants::TenantResponse,
-    services::tenant_service,
+    app_state::AppState, auth::client_ip::RequestAuditMeta, domain::quota::TenantPlan,
+    handlers::tenants::TenantResponse, services::tenant_service,
 };
 
 const MAX_BODY_BYTES: usize = 8 * 1024;
@@ -87,7 +84,10 @@ mod tests {
     #[test]
     fn constant_time_eq_checks_exact_bytes() {
         assert!(constant_time_eq(b"secret-key-123456", b"secret-key-123456"));
-        assert!(!constant_time_eq(b"secret-key-123456", b"secret-key-123457"));
+        assert!(!constant_time_eq(
+            b"secret-key-123456",
+            b"secret-key-123457"
+        ));
         assert!(!constant_time_eq(b"secret-key-12345", b"secret-key-123456"));
         assert!(!constant_time_eq(b"", b"a"));
     }
@@ -95,7 +95,10 @@ mod tests {
     #[test]
     fn verify_admin_key_returns_not_found_when_unconfigured() {
         let headers = HeaderMap::new();
-        assert!(matches!(verify_admin_key(None, &headers), Err(AppError::NotFound)));
+        assert!(matches!(
+            verify_admin_key(None, &headers),
+            Err(AppError::NotFound)
+        ));
     }
 
     #[test]
