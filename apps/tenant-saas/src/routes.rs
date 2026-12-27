@@ -35,6 +35,7 @@ fn api_v1(state: &AppState) -> Router<AppState> {
 
     Router::new()
         .nest("/auth", handlers::auth::router())
+        .nest("/admin", handlers::admin::router())
         .nest(
             "/tenants",
             handlers::tenants::router().nest("/{tenant_id}", tenant_sub),
@@ -188,7 +189,7 @@ pub async fn shutdown_signal() {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::Arc;
 
     use axum::{
@@ -202,7 +203,7 @@ mod tests {
     use super::*;
 
     /// State whose database is unreachable, so tests need no running PostgreSQL.
-    fn state_without_database() -> AppState {
+    pub(crate) fn state_without_database() -> AppState {
         let env = |key: &str| match key {
             "DATABASE_URL" => Some("postgres://u:p@127.0.0.1:1/db".to_string()),
             "REDIS_URL" => Some("redis://127.0.0.1:1".to_string()),

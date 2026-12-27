@@ -181,3 +181,34 @@ pub async fn update_tenant(
 
     Ok(tenant)
 }
+
+/// Platform-admin only: updates a tenant's commercial `plan` (`free` / `pro` /
+/// `enterprise`) via `public.admin_set_tenant_plan` and commits the atomic
+/// `audit_logs` entry.
+pub async fn admin_set_plan(
+    state: &AppState,
+    tenant_id: Uuid,
+    plan: crate::domain::quota::TenantPlan,
+    meta: &AuditRequestMeta,
+) -> Result<TenantRow, AppError> {
+    let mut tx = state.db.begin().await?;
+    let tenant = tenant_repo::admin_set_plan(
+        &mut tx,
+        tenant_id,
+        plan.as_str(),
+        meta.request_id.as_deref(),
+        meta.source_ip.as_deref(),
+    )
+    .await?;
+    tx.commit().await?;
+
+    tracing::info!(
+        target: "audit",
+        event = "tenant.plan_updated",
+        actor_type = "platform_admin",
+        tenant_id = %tenant.id,
+        plan = %tenant.plan,
+    );
+
+    Ok(tenant)
+}

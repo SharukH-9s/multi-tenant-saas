@@ -215,6 +215,30 @@ pub async fn update(
     .ok_or(AppError::NotFound)
 }
 
+/// Platform-admin only: updates `tenants.plan` and records an audit log entry
+/// atomically via the narrow `SECURITY DEFINER` function `admin_set_tenant_plan`.
+pub async fn admin_set_plan(
+    tx: &mut Tx,
+    tenant_id: Uuid,
+    plan: &str,
+    request_id: Option<&str>,
+    source_ip: Option<&str>,
+) -> Result<TenantRow, AppError> {
+    sqlx::query_as::<_, TenantRow>(
+        "SELECT id, name, slug, plan, status, created_at, updated_at,
+                dedicated_schema, promotion_fenced
+           FROM public.admin_set_tenant_plan($1, $2, $3, $4)",
+    )
+    .bind(tenant_id)
+    .bind(plan)
+    .bind(request_id)
+    .bind(source_ip)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(map_db_error)?
+    .ok_or(AppError::NotFound)
+}
+
 // ── Schema routing (worker path) ─────────────────────────────────────────────
 
 /// Chunk write destination acquired under the tenant's shared promotion

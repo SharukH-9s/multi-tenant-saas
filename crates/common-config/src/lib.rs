@@ -27,12 +27,29 @@ pub struct AppConfig {
     pub shutdown: ShutdownConfig,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct AppSettings {
     pub env: String,
     pub host: String,
     pub port: u16,
     pub rust_log: String,
+    /// Optional platform-admin API key (`ADMIN_API_KEY`) for operator-only routes.
+    pub admin_api_key: Option<String>,
+}
+
+impl fmt::Debug for AppSettings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AppSettings")
+            .field("env", &self.env)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("rust_log", &self.rust_log)
+            .field(
+                "admin_api_key",
+                &self.admin_api_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1114,12 +1131,21 @@ impl AppConfig {
         }
 
         let app_env = text("APP_ENV", "development");
+        let admin_api_key = get_env("ADMIN_API_KEY").and_then(|v| {
+            let trimmed = v.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_owned())
+            }
+        });
         let config = AppConfig {
             app: AppSettings {
                 env: app_env.clone(),
                 host: text("APP_HOST", "0.0.0.0"),
                 port: number(&get_env, "APP_PORT", 8080)?,
                 rust_log: text("RUST_LOG", "info,tenant_saas=debug"),
+                admin_api_key,
             },
             database: DatabaseConfig {
                 url: required("DATABASE_URL")?,
@@ -1524,6 +1550,16 @@ impl AppConfig {
 
     /// Fails fast on unsafe values.
     pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.app.env == "production" {
+            if let Some(key) = self.app.admin_api_key.as_deref() {
+                if key.len() < 16 {
+                    return Err(ConfigError::Validation(
+                        "app.admin_api_key".into(),
+                        "must be at least 16 characters long in production".into(),
+                    ));
+                }
+            }
+        }
         if self.database.url.trim().is_empty() {
             return Err(ConfigError::Validation(
                 "database.url".into(),

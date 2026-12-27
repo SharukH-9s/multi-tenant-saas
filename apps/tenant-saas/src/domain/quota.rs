@@ -29,6 +29,18 @@ impl TenantPlan {
         }
     }
 
+    /// Strict parser for operator/API input. Rejects unknown plan names with `400`.
+    pub fn parse(raw: &str) -> Result<Self, AppError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "free" => Ok(Self::Free),
+            "pro" => Ok(Self::Pro),
+            "enterprise" => Ok(Self::Enterprise),
+            other => Err(AppError::Validation(format!(
+                "invalid tenant plan '{other}'; expected one of: free, pro, enterprise"
+            ))),
+        }
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Free => "free",

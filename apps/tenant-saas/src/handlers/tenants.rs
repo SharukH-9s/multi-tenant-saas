@@ -61,7 +61,7 @@ struct PatchTenantRequest {
 }
 
 #[derive(Serialize)]
-struct TenantResponse {
+pub(crate) struct TenantResponse {
     id: Uuid,
     name: String,
     slug: String,

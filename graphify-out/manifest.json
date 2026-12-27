@@ -234,10 +234,10 @@
     "semantic_hash": ""
   },
   "apps/tenant-saas/src/domain/quota.rs": {
-    "mtime": 1797338242.95139,
-    "seen": 1797919617.7333682,
-    "ast_hash": "a8c3faaa67f344b42267a1e883008c11",
-    "semantic_hash": "a8c3faaa67f344b42267a1e883008c11"
+    "mtime": 1798360313.784523,
+    "seen": 1798360622.809198,
+    "ast_hash": "3ea6ef2403c10075e8658a855a147e42",
+    "semantic_hash": ""
   },
   "apps/tenant-saas/src/domain/rag.rs": {
     "mtime": 1798094409.9290364,
@@ -306,9 +306,9 @@
     "semantic_hash": ""
   },
   "apps/tenant-saas/src/handlers/mod.rs": {
-    "mtime": 1798093724.1623616,
-    "seen": 1798095717.6979263,
-    "ast_hash": "33766524143da238b1bb9a9bed672384",
+    "mtime": 1798360324.6721687,
+    "seen": 1798360622.814126,
+    "ast_hash": "b514b651411f1d3644c7caa35a9a70ee",
     "semantic_hash": ""
   },
   "apps/tenant-saas/src/handlers/rag.rs": {
@@ -324,10 +324,10 @@
     "semantic_hash": "8d16bfd09290e58b8ee5a0f8242eda76"
   },
   "apps/tenant-saas/src/handlers/tenants.rs": {
-    "mtime": 1797859359.754219,
-    "seen": 1797919617.733417,
-    "ast_hash": "067fbca130bbaa474512167fb7eff605",
-    "semantic_hash": "067fbca130bbaa474512167fb7eff605"
+    "mtime": 1798360314.0326414,
+    "seen": 1798360622.815126,
+    "ast_hash": "2f5d82b474acf5904a40c09820062ce9",
+    "semantic_hash": ""
   },
   "apps/tenant-saas/src/handlers/usage.rs": {
     "mtime": 1797318789.7788968,
@@ -438,10 +438,10 @@
     "semantic_hash": ""
   },
   "apps/tenant-saas/src/repositories/tenant_repo.rs": {
-    "mtime": 1797859359.8643825,
-    "seen": 1797919617.733417,
-    "ast_hash": "e60ad8dd89d3c80e02c2bd266decdfd3",
-    "semantic_hash": "e60ad8dd89d3c80e02c2bd266decdfd3"
+    "mtime": 1798360313.810104,
+    "seen": 1798360622.8221273,
+    "ast_hash": "baf822ab87322cdf367b08aef0322b66",
+    "semantic_hash": ""
   },
   "apps/tenant-saas/src/repositories/usage_repo.rs": {
     "mtime": 1797336301.54625,
@@ -456,9 +456,9 @@
     "semantic_hash": "809327f1305d9ce00d427ed49aa8fce8"
   },
   "apps/tenant-saas/src/routes.rs": {
-    "mtime": 1798093724.2473702,
-    "seen": 1798095717.704928,
-    "ast_hash": "d9545a8e9fdfe44559ad2d671610d1c3",
+    "mtime": 1798360487.986575,
+    "seen": 1798360622.8231277,
+    "ast_hash": "71bc81410932153640a4dac25a1a6764",
     "semantic_hash": ""
   },
   "apps/tenant-saas/src/services/audit_service.rs": {
@@ -558,10 +558,10 @@
     "semantic_hash": "118d124fccdd5cba0b28efc4fb819b8a"
   },
   "apps/tenant-saas/src/services/tenant_service.rs": {
-    "mtime": 1797859359.9460237,
-    "seen": 1797919617.733417,
-    "ast_hash": "d9cf767e58c856c5b2e64db9c64060d0",
-    "semantic_hash": "d9cf767e58c856c5b2e64db9c64060d0"
+    "mtime": 1798360313.9315665,
+    "seen": 1798360622.8280425,
+    "ast_hash": "3b2ad5919d886e6ff0b84de615525fc3",
+    "semantic_hash": ""
   },
   "apps/tenant-saas/src/services/upload_validator.rs": {
     "mtime": 1794507363.6739435,
@@ -660,9 +660,9 @@
     "semantic_hash": "12795faa80ff59d7d37d87a7b8c85ecd"
   },
   "crates/common-config/src/lib.rs": {
-    "mtime": 1798093556.7472808,
-    "seen": 1798095717.7355711,
-    "ast_hash": "0e82d3992e2a656d0f1824258453f562",
+    "mtime": 1798360302.9108264,
+    "seen": 1798360622.8575509,
+    "ast_hash": "a65d034f8e9cdb278e3e4605b6cd0397",
     "semantic_hash": ""
   },
   "crates/common-database/Cargo.toml": {
@@ -1833,6 +1833,12 @@
     "mtime": 1798032024.7730317,
     "seen": 1798095717.7645726,
     "ast_hash": "116acf34e4e9bcc4d4d9e5cb4bb4af13",
+    "semantic_hash": ""
+  },
+  "apps/tenant-saas/src/handlers/admin.rs": {
+    "mtime": 1798360593.5866237,
+    "seen": 1798360622.8111277,
+    "ast_hash": "acfd77fdbfe6f64db9088097f5be3c05",
     "semantic_hash": ""
   },
   "apps/web/package-lock.json": {
